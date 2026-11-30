@@ -40,7 +40,7 @@ enum DACSwitchPolicy {
         return enabled && supported ? .pause : .direct
     }
 
-    // The pause script verifies the live track identity and rate immediately
+    // The playback worker verifies the live track identity and rate immediately
     // before pausing. A solo track change does not need a second rate query.
     static func allowsFastGate(
         enabled: Bool, initialSoloSwitch: Bool, player: String?, source: RateSource, rate: Double
@@ -50,13 +50,17 @@ enum DACSwitchPolicy {
         return player == PlayerProfile.appleMusic.bundleIdentifier && source == .appleMusicCurrentTrack
     }
 
-    static let scriptTimeout: TimeInterval = 2.5
+    static let playerEventTimeout: TimeInterval = 2.5
     static let confirmationPolls = 16
     static let confirmationInterval: TimeInterval = 0.05
     static let readbackRetries = 15
     static let readbackInterval: TimeInterval = 0.1
-    // Includes process startup and the player's asynchronous fade.
-    static let commandDeadline = scriptTimeout + Double(confirmationPolls) * confirmationInterval + 1
+    // Includes a bounded player reply and asynchronous pause confirmation.
+    static let commandDeadline = playerEventTimeout + Double(confirmationPolls) * confirmationInterval + 1
+
+    // Allow an in-flight command, a recovery, and a final read/set/verify of
+    // the saved volume before the application's last-resort logout deadline.
+    static let terminationDeadline = 2 * commandDeadline + 3 * playerEventTimeout
 
     // Starts *after* pause confirmation. Leave time for the write, all USB
     // readbacks, the selected settle delay and a complete restart command.
@@ -129,16 +133,8 @@ struct DACSwitchHistory<Track: Hashable> {
 
 struct DACSwitchState {
     enum Phase { case pausing, writing, settling, restarting, recovering, finished }
-    enum Event {
+    enum Event: Equatable {
         case paused(String), uncertainPause(String), skipped, written(Bool), settled, played(Bool), timeout, cancelled
-
-        static func pauseReply(_ reply: String, succeeded: Bool, issuedTrackID: String?) -> Self {
-            if succeeded && !reply.isEmpty && reply != "uncertain" { return .paused(reply) }
-            if (!succeeded || reply == "uncertain"), let id = issuedTrackID, !id.isEmpty {
-                return .uncertainPause(id)
-            }
-            return .skipped
-        }
     }
 
     private(set) var phase: Phase = .pausing

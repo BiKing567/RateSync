@@ -52,6 +52,9 @@ class OutputDevices: ObservableObject {
     
     let processQueue = DispatchQueue(label: "processQueue", qos: .userInitiated)
     let dacWriteQueue = DispatchQueue(label: "com.biking.RateSync.dac-write", qos: .userInitiated)
+    let dacPlayback = DACPlaybackWorker()
+    var authorizingDACProbe: DACPlaybackSession?
+    var dacTerminationCompletion: (() -> Void)?
     var dacSwitch: DACSwitchOperation?
     var dacHistory = DACSwitchHistory<MediaTrack>()
     var lastDACPauseGeneration: UInt64?
@@ -160,6 +163,8 @@ class OutputDevices: ObservableObject {
         self.audioProcessMonitor = audioProcessMonitor
         self.outputDevices = self.coreAudio.allOutputDevices
         self.defaultOutputDevice = self.coreAudio.defaultOutputDevice
+        // Order orphaned mute restoration before any track/route monitoring.
+        dacPlayback.restorePending()
         // Restore the device the user picked in a previous session.
         // The UID is persisted but was never read back, so the selection
         // silently reverted to "Default Device" on every launch.
