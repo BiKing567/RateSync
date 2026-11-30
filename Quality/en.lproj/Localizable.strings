@@ -7,6 +7,9 @@
 "Prefer Closest Sample Rate Multiple" = "Prefer Closest Sample Rate Multiple";
 "Auto EQ by Genre (Apple Music)" = "Auto EQ by Genre (Apple Music)";
 "Experimental Features" = "Experimental Features";
+"Pause Before Switching (External DAC)" = "Pause Before Switching and Restart Track (External DAC)";
+"DAC Settle Delay" = "DAC Settle Delay";
+"%.1f s" = "%.1f s";
 
 /* Device selection */
 "Default Device" = "Default Device";

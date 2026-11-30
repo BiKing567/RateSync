@@ -138,6 +138,7 @@ extension OutputDevices {
         generation: UInt64,
         recursion: Bool
     ) {
+        guard dacSwitch == nil else { return }
         guard isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
         let targetTrack = expectedTrack ?? currentTrack
         let now = Date()
@@ -418,6 +419,7 @@ extension OutputDevices {
         generation: UInt64,
         recursion: Bool
     ) {
+        guard dacSwitch == nil else { return }
         guard !isMultiPlayerConflictActive && !arbitrationTracker.isStabilizationScheduled else {
             RateSyncLog.switching.info("[MultiPlayer] active conflict or stabilization scheduled, skipping applyStats")
             return
@@ -492,7 +494,16 @@ extension OutputDevices {
                 Date().timeIntervalSince($0)
             } ?? .infinity
             let rateDiffersFromDevice = defaultDevice?.nominalSampleRate != sampleRate
-            if rateDiffersFromDevice {
+            let fastGate = DACSwitchPolicy.allowsFastGate(
+                enabled: Defaults.shared.pauseBeforeSampleRateSwitch,
+                initialSoloSwitch: activePlayers.count == 1 && lastDACPauseGeneration != generation
+                    && sinceTrackChange < RateGatePolicy.standard.boundary && targetTrack.flatMap { trackAndSample[$0] } == nil,
+                player: targetBundleID, source: source, rate: sampleRate,
+                scannedForAtmos: appleMusicAtmosScannedGeneration == generation,
+                repeatedScriptRate: dacScriptRateEvidence.confirms(sampleRate, generation: generation),
+                formatEvidence: appleMusicFormatEvidence, trackID: targetTrack?.id, title: targetTrack?.title
+            )
+            if rateDiffersFromDevice && !fastGate {
                 let alreadyConfirmedForTrack = currentTrack.map { track in
                     trackAndSample[track] == sampleRate
                         || (sinceTrackChange >= policy.boundary && trackDeviceMatch[track]?.sourceSampleRate == sampleRate)
@@ -639,7 +650,9 @@ extension OutputDevices {
                 // when the first read is stale data from the previous
                 // track). Leave `trackAndSample` uncached, and record the confirmed device
                 // match separately so steady-state polling stops after the settling window.
-                if !formatChanged {
+                let mode = DACSwitchPolicy.mode(enabled: Defaults.shared.pauseBeforeSampleRateSwitch,
+                                                formatChanged: formatChanged, player: targetBundleID)
+                if mode == .unchanged {
                     if let currentTrack = currentTrack {
                         let matchedRate = currentDeviceSampleRate ?? suitableFormat.mSampleRate
                         self.cacheConfirmedDeviceMatch(
@@ -672,83 +685,26 @@ extension OutputDevices {
                 } else {
                     RateSyncLog.switching.info("APPLYING rate \(suitableFormat.mSampleRate, privacy: .public) Hz; bit depth unknown, preserving current depth")
                 }
-                var applySucceeded = true
-                if enableBitDepthDetection && first.bitDepth != nil {
-                    self.setFormats(device: defaultDevice, format: suitableFormat)
-                    let appliedPhysicalFormat = defaultDevice.streams(scope: .output)?.first?.physicalFormat
-                    applySucceeded = DeviceFormatVerification.isPhysicalFormatApplied(
-                        targetRate: suitableFormat.mSampleRate,
-                        targetBitDepth: suitableFormat.mBitsPerChannel,
-                        streamPhysicalFormat: appliedPhysicalFormat,
-                        nominalRate: defaultDevice.nominalSampleRate
-                    )
-                } else if sampleRateChanged { // Keep the current depth when the source did not report one.
-                    let rateSetOk = defaultDevice.setNominalSampleRate(suitableFormat.mSampleRate)
-                    let confirmedNominal = defaultDevice.nominalSampleRate
-                    applySucceeded = DeviceFormatVerification.isSampleRateApplied(
-                        targetRate: suitableFormat.mSampleRate,
-                        nominalRate: confirmedNominal,
-                        rateSetOk: rateSetOk
-                    )
+                let change = DeviceFormatChange(device: defaultDevice, format: suitableFormat,
+                                                writesBitDepth: enableBitDepthDetection && first.bitDepth != nil)
+                let recordResult: (Bool) -> Void = { [weak self] success in
+                    self?.recordFormatWrite(success, change: change, source: first,
+                                            currentOutputBitDepth: currentOutputBitDepth, generation: generation)
                 }
-
-                if !applySucceeded {
-                    if let currentTrack = currentTrack {
-                        self.trackDeviceMatch.removeValue(forKey: currentTrack)
-                        self.trackAndSample.removeValue(forKey: currentTrack)
-                        self.trackAndBitDepth.removeValue(forKey: currentTrack)
-                        self.trackLockedDeviceUID.removeValue(forKey: currentTrack)
-                    }
-                    let streams = defaultDevice.streams(scope: .output)
-                    let currentStreamFormat = streams?.first?.physicalFormat
-                    let fallback = DeviceFormatVerification.fallbackStateOnFailure(
-                        nominalRate: defaultDevice.nominalSampleRate,
-                        streamPhysicalFormat: currentStreamFormat,
-                        currentOutputBitDepth: currentOutputBitDepth,
-                        previousSampleRate: previousSampleRate,
-                        previousBitDepth: previousBitDepth
-                    )
-                    RateSyncLog.switching.error("Device '\(defaultDevice.name, privacy: .public)' rejected format target=(\(suitableFormat.mSampleRate, privacy: .public) Hz, \(suitableFormat.mBitsPerChannel, privacy: .public) bit) nominal=(\(defaultDevice.nominalSampleRate ?? -1, privacy: .public) Hz)")
-                    if let fallbackRate = fallback.sampleRate {
-                        self.updateSampleRate(
-                            fallbackRate,
-                            bitDepth: fallback.bitDepth,
-                            runUserScript: false,
-                            preserveCandidate: true
-                        )
-                    } else {
-                        self.previousSampleRate = nil
-                        self.previousBitDepth = fallback.bitDepth
-                    }
-                    self.pendingCandidate = RateGateDecisionPolicy.CandidateTracking(
-                        rate: suitableFormat.mSampleRate,
-                        generation: generation,
-                        firstSeen: Date()
-                    )
-                    return
-                }
-
-                let postApplyReadBackBitDepth = defaultDevice.streams(scope: .output)?.first?.physicalFormat
-                    .map { Int($0.mBitsPerChannel) }
-                    .flatMap { $0 > 0 ? $0 : nil }
-                let finalAppliedBitDepth = DeviceFormatVerification.resolveAppliedBitDepth(
-                    isBitDepthDetectionEnabled: enableBitDepthDetection,
-                    sourceReportedBitDepth: first.bitDepth,
-                    targetBitDepth: suitableFormat.mBitsPerChannel,
-                    readBackBitDepth: postApplyReadBackBitDepth,
-                    currentOutputBitDepth: currentOutputBitDepth,
-                    previousBitDepth: previousBitDepth
-                )
-                self.updateSampleRate(suitableFormat.mSampleRate, bitDepth: finalAppliedBitDepth, runUserScript: formatChanged)
-                if let currentTrack = currentTrack {
-                    self.cacheTrackResult(
-                        currentTrack,
-                        deviceUID: defaultDevice.uid,
-                        sampleRate: suitableFormat.mSampleRate,
-                        bitDepth: finalAppliedBitDepth,
-                        sourceSampleRate: sampleRate,
-                        sourceBitDepth: first.bitDepth
-                    )
+                // Several HAL clients can stay open when arbitration has
+                // verified only one player. Keep that legacy write path when
+                // we cannot safely attribute the silence to one client.
+                if mode == .pause, activePlayers.count == 1 {
+                    guard let track = targetTrack, let player = targetBundleID,
+                          let uid = defaultDevice.uid else { return }
+                    let token = DACSwitchToken(track: track, generation: generation, player: player,
+                                               deviceUID: uid, sampleRate: suitableFormat.mSampleRate,
+                                               bitDepth: change.writesBitDepth ? Int(suitableFormat.mBitsPerChannel) : nil)
+                    beginDACSwitch(token, change: change,
+                                   scriptRate: source == .appleMusicCurrentTrack ? sampleRate : nil,
+                                   recordResult: recordResult)
+                } else {
+                    recordResult(change.apply())
                 }
             }
         }

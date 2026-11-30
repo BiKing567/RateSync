@@ -277,3 +277,111 @@ final class AppleMusicService {
         return output
     }
 }
+
+/// Run only while a DAC switch owns the player. A separate osascript process
+/// lets the transaction cancel a permission prompt or an unresponsive app
+/// without blocking either the main thread or the audio processing queue.
+enum DACPlaybackCommand: String {
+    case identify, pause, restart, recover
+
+    private static let pauseReceipt = "RateSync issuing pause"
+
+    @discardableResult
+    func run(token: DACSwitchToken<MediaTrack>, playerTrackID: String?, scriptRate: Double?,
+             completion: @escaping (String?) -> Void) -> Process? {
+        guard let title = token.track.title, !title.isEmpty,
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: token.player).first,
+              token.track.pid == nil || token.track.pid == app.processIdentifier else {
+            completion(nil)
+            return nil
+        }
+
+        let idProperty: String
+        let checkRate: String
+        switch token.player {
+        case PlayerProfile.appleMusic.bundleIdentifier:
+            idProperty = "persistent ID"
+            checkRate = """
+                if expectedRate is not "" then
+                    if sample rate of current track is not (expectedRate as integer) then return ""
+                end if
+            """
+        case PlayerProfile.spotify.bundleIdentifier:
+            idProperty = "id"
+            checkRate = ""
+        default:
+            completion(nil)
+            return nil
+        }
+
+        // Metadata and IDs travel as arguments, never as AppleScript source.
+        // Recheck the native track ID in the same script as each action, even
+        // when MediaRemote has not yet delivered a skip or stop notification.
+        let script = """
+        on run argv
+            set {cmd, expectedTitle, expectedArtist, expectedAlbum, expectedID, expectedRate} to argv
+            if application id "\(token.player)" is not running then return ""
+            with timeout of 1 second
+                tell application id "\(token.player)"
+                    set nativeID to (\(idProperty) of current track) as text
+                    if nativeID is "" or nativeID is "missing value" then return ""
+                    if cmd is "identify" or cmd is "pause" then
+                        if player state is not playing then return ""
+                        if name of current track is not expectedTitle then return ""
+                        if expectedArtist is not "" and artist of current track is not expectedArtist then return ""
+                        if expectedAlbum is not "" and album of current track is not expectedAlbum then return ""
+                        \(checkRate)
+                        if cmd is "identify" then return nativeID
+                        if nativeID is not expectedID then return ""
+                        try
+                            log "\(Self.pauseReceipt)"
+                            pause
+                            if player state is paused then return "ok"
+                        on error
+                            return "uncertain"
+                        end try
+                        return "uncertain"
+                    end if
+                    if nativeID is not expectedID or player state is not paused then return ""
+                    if cmd is "restart" then set player position to 0
+                    play
+                    if player state is paused then return "unconfirmed"
+                    return "ok"
+                end tell
+            end timeout
+        end run
+        """
+        let process = Process()
+        let output = Pipe()
+        let receipt = self == .pause ? Pipe() : nil
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script, rawValue, title, token.track.artist ?? "", token.track.album ?? "",
+                             playerTrackID ?? "", scriptRate.map { String(Int($0)) } ?? ""]
+        process.standardOutput = output
+        if let receipt {
+            process.standardError = receipt
+        } else {
+            process.standardError = FileHandle.nullDevice
+        }
+        process.terminationHandler = { finished in
+            guard finished.terminationStatus == 0 else {
+                RateSyncLog.switching.error("[DAC] \(self.rawValue, privacy: .public) AppleScript failed")
+                // If the watchdog killed a hung script, distinguish an
+                // outstanding pause from a timeout in its read-only guards.
+                let data = receipt?.fileHandleForReading.readDataToEndOfFile() ?? Data()
+                let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
+                completion(lines.contains(Substring(Self.pauseReceipt)) ? "uncertain" : nil)
+                return
+            }
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            completion(String(data: data, encoding: .utf8)?.trimmingCharacters(in: .newlines))
+        }
+        do {
+            try process.run()
+            return process
+        } catch {
+            completion(nil)
+            return nil
+        }
+    }
+}

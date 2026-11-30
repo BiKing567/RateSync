@@ -29,6 +29,9 @@ class Defaults: ObservableObject {
     private let kTemporarySourceLockBundleIdentifier = "com.biking.RateSync-Key-TemporarySourceLockBundleIdentifier"
     private let kTemporarySourceLockExpiresAt = "com.biking.RateSync-Key-TemporarySourceLockExpiresAt"
     private let kAutoEQEnabled = "com.biking.RateSync-Key-AutoEQEnabled"
+    private let kPauseBeforeSampleRateSwitch = "PauseBeforeSampleRateSwitch"
+    private let kDACSettleDelay = "DACSettleDelay"
+    static let dacSettleDelays: [TimeInterval] = [0.3, 0.5, 0.8, 1.0]
     
     private init() {
         UserDefaults.standard.register(defaults: [
@@ -36,7 +39,9 @@ class Defaults: ObservableObject {
             kUserPreferBitDepthDetection : false,
             kUserPreferSampleRateMultiples : false,
             kMonitoredBundleIdentifier : PlayerProfile.appleMusic.bundleIdentifier,
-            kAutoEQEnabled : false
+            kAutoEQEnabled : false,
+            kPauseBeforeSampleRateSwitch : false,
+            kDACSettleDelay : 0.5
         ])
 
         if let path = UserDefaults.standard.string(forKey: kShellScriptPath),
@@ -58,6 +63,17 @@ class Defaults: ObservableObject {
         self.playerPriorityBundleIdentifiers = PlayerProfile.defaultPriorityBundleIdentifiers
         self.temporarySourceLock = nil
         self.autoEQEnabled = UserDefaults.standard.bool(forKey: kAutoEQEnabled)
+        self.pauseBeforeSampleRateSwitch = UserDefaults.standard.bool(forKey: kPauseBeforeSampleRateSwitch)
+        let delay = UserDefaults.standard.double(forKey: kDACSettleDelay)
+        self.dacSettleDelay = Self.dacSettleDelays.contains(delay) ? delay : 0.5
+    }
+
+    @Published var pauseBeforeSampleRateSwitch: Bool {
+        didSet { UserDefaults.standard.set(pauseBeforeSampleRateSwitch, forKey: kPauseBeforeSampleRateSwitch) }
+    }
+
+    @Published var dacSettleDelay: TimeInterval {
+        didSet { UserDefaults.standard.set(dacSettleDelay, forKey: kDACSettleDelay) }
     }
     
     @Published var userPreferSampleRateMultiples: Bool {

@@ -74,3 +74,6 @@
 /* Script validation */
 "Invalid Script" = "脚本无效";
 "The selected file is not executable, is a symlink, or is not owned by you. Please select a valid executable script." = "所选文件不可执行、是符号链接，或不属于您。请选择有效的可执行脚本。";
+"Pause Before Switching (External DAC)" = "切换前暂停，就绪后从头播放（外接 DAC）";
+"DAC Settle Delay" = "DAC 稳定等待时长";
+"%.1f s" = "%.1f 秒";

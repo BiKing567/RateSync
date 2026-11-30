@@ -30,6 +30,124 @@ struct RateGatePolicy {
     static let audioQueue = RateGatePolicy(boundary: 0, stability: 0.6, lockedOverride: 0.6)
 }
 
+enum DACSwitchPolicy {
+    enum Mode { case unchanged, direct, pause }
+
+    static func mode(enabled: Bool, formatChanged: Bool, player: String?) -> Mode {
+        guard formatChanged else { return .unchanged }
+        let supported = player == PlayerProfile.appleMusic.bundleIdentifier
+            || player == PlayerProfile.spotify.bundleIdentifier
+        return enabled && supported ? .pause : .direct
+    }
+
+    // Music can temporarily report 44.1/48 kHz while loading an Atmos or
+    // lossless stream. Only accelerate these rates with matching track evidence.
+    static func allowsFastGate(
+        enabled: Bool, initialSoloSwitch: Bool, player: String?, source: RateSource, rate: Double,
+        scannedForAtmos: Bool, repeatedScriptRate: Bool, formatEvidence: CMPlayerStats?,
+        trackID: String?, title: String?
+    ) -> Bool {
+        guard enabled, initialSoloSwitch else { return false }
+        if player == PlayerProfile.spotify.bundleIdentifier {
+            return rate == PlayerProfile.spotify.fallbackSampleRate
+        }
+        guard player == PlayerProfile.appleMusic.bundleIdentifier,
+              source == .appleMusicCurrentTrack, scannedForAtmos,
+              formatEvidence?.isPriorityAppleMusicFormat != true else { return false }
+        if let formatEvidence {
+            guard !formatEvidence.isMismatched(trackID: trackID, title: title),
+                  formatEvidence.sampleRate == rate else { return false }
+            if formatEvidence.isAttributed(trackID: trackID, title: title) { return true }
+        }
+        return rate > 48_000 || repeatedScriptRate
+    }
+}
+
+/// Only fresh AppleScript replies count. Re-evaluating a cached answer on a
+/// timer must never promote it to independent evidence for a fast switch.
+struct DACScriptRateEvidence {
+    private var generation: UInt64?
+    private var rate: Double?
+    private var repeated = false
+
+    mutating func observe(_ rate: Double, generation: UInt64) {
+        repeated = self.generation == generation && self.rate == rate
+        self.rate = rate
+        self.generation = generation
+    }
+
+    func confirms(_ rate: Double, generation: UInt64) -> Bool {
+        repeated && self.generation == generation && self.rate == rate
+    }
+}
+
+/// The track, playback generation and physical format a pause is authorized for.
+struct DACSwitchToken<Track: Equatable>: Equatable {
+    let track: Track
+    let generation: UInt64
+    let player: String
+    let deviceUID: String
+    let sampleRate: Double
+    let bitDepth: Int?
+
+    func isCurrent(track: Track?, generation: UInt64, deviceUID: String?,
+                   activePlayers: Set<String>, conflict: Bool) -> Bool {
+        self.track == track && self.generation == generation && self.deviceUID == deviceUID
+            && !conflict && activePlayers.isSubset(of: [player])
+    }
+}
+
+struct DACSwitchState {
+    enum Phase { case inspecting, pausing, writing, settling, restarting, recovering, finished }
+    enum Event {
+        case identified(String), paused, skipped, written(Bool), settled, played(Bool), timeout, cancelled
+    }
+
+    private(set) var phase: Phase = .inspecting
+    private(set) var playerTrackID: String?
+    private var receivedPause = false
+
+    var ownsPause: Bool {
+        phase != .inspecting && phase != .finished
+    }
+
+    mutating func consumesTrackEvent(isCurrent: Bool, isPlaying: Bool?) -> Bool {
+        guard isCurrent, phase != .finished else { return false }
+        if isPlaying == false {
+            receivedPause = ownsPause
+            return receivedPause
+        }
+        // After our pause notification, a new play before our restart belongs
+        // to the user. Relinquish ownership even if they immediately pause again.
+        return !(receivedPause && isPlaying == true && phase != .restarting && phase != .recovering)
+    }
+
+    /// Returns false for out-of-order timers and completions. A failed write
+    /// or an uncertain command restores playback at its existing position.
+    mutating func advance(_ event: Event, enabled: Bool = true) -> Bool {
+        switch (phase, event) {
+        case (.finished, _): return false
+        case (_, .cancelled), (_, .skipped): phase = .finished
+        case (.inspecting, .identified(let id)):
+            if id.isEmpty || !enabled {
+                phase = .finished
+            } else {
+                playerTrackID = id
+                phase = .pausing
+            }
+        case (.pausing, .paused): phase = enabled ? .writing : .recovering
+        case (.writing, .written(let success)): phase = success ? .settling : .recovering
+        case (.settling, .settled): phase = enabled ? .restarting : .recovering
+        case (.restarting, .played(let success)): phase = success ? .finished : .recovering
+        case (.recovering, .played): phase = .finished
+        case (.inspecting, .timeout), (.recovering, .timeout): phase = .finished
+        case (_, .timeout): phase = .recovering
+        default: return false
+        }
+        return true
+    }
+}
+
 enum RateGateDecisionPolicy {
     struct CandidateTracking: Equatable {
         var rate: Float64

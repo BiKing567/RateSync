@@ -66,8 +66,13 @@ class MediaRemoteController {
             return
         }
         let source = Self.sourceIdentity(for: trackInfo, preferredBundleIdentifier: nil)
-        guard let bundleID = source.bundleIdentifier,
-              PlayerProfile.registeredBundleIdentifiers.contains(bundleID) else {
+        guard let bundleID = source.bundleIdentifier else { return }
+        guard PlayerProfile.registeredBundleIdentifiers.contains(bundleID) else {
+            if trackInfo.payload.isPlaying == true {
+                self.outputDevices?.processQueue.async { [weak target = self.outputDevices] in
+                    target?.cancelDACSwitch()
+                }
+            }
             return
         }
 

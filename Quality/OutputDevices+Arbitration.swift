@@ -27,12 +27,14 @@ extension OutputDevices {
     }
 
     func handlePlayerPauseOrStop(_ trackInfo: TrackInfo, eventDate: Date?) {
+        let newMediaTrack = MediaTrack(trackInfo: trackInfo)
+        if consumesDACTrackEvent(newMediaTrack, player: Self.resolveBundleIdentifier(track: newMediaTrack),
+                                 isPlaying: false) { return }
         // Invalidate current single-track generation & pending candidate so in-flight queries are discarded
         self.cancelRetryTimer()
         self.currentTrackGeneration &+= 1
         self.pendingCandidate = nil
 
-        let newMediaTrack = MediaTrack(trackInfo: trackInfo)
         let trackChanged = (self.currentTrack != newMediaTrack)
 
         let isAppleMusic = (trackInfo.payload.bundleIdentifier ?? self.currentTrack.flatMap { Self.resolveBundleIdentifier(track: $0) }) == PlayerProfile.appleMusic.bundleIdentifier
@@ -99,11 +101,16 @@ extension OutputDevices {
         processQueue.async { [weak self] in
             guard let self else { return }
 
+            let newMediaTrack = MediaTrack(trackInfo: trackInfo)
+            if let op = self.dacSwitch, op.token.player != bundleID, trackInfo.payload.isPlaying == true {
+                self.cancelDACSwitch()
+            }
+            if self.consumesDACTrackEvent(newMediaTrack, player: bundleID,
+                                          isPlaying: trackInfo.payload.isPlaying) { return }
             let previousRecord = self.latestPlayerRecords[bundleID]
             let previousRecordTrack = previousRecord.map { MediaTrack(trackInfo: $0.trackInfo) }
             self.latestPlayerRecords[bundleID] = record
 
-            let newMediaTrack = MediaTrack(trackInfo: trackInfo)
             let isSameSong = (previousRecordTrack == newMediaTrack)
                 && (self.lastTrackChangeDatesByPlayer[bundleID] != nil)
 
@@ -205,6 +212,10 @@ extension OutputDevices {
         processes: [AudioProcessSnapshot],
         activeOutputPlayers: Set<String>
     ) {
+        if let op = dacSwitch {
+            if dacContextIsCurrent(op, processes: processes) { return }
+            cancelDACSwitch()
+        }
         // Increment query generation UPFRONT via tracker so any pending previous async query results are discarded!
         let queryGen = self.arbitrationTracker.beginQuery()
 
@@ -269,6 +280,10 @@ extension OutputDevices {
 
         group.notify(queue: self.processQueue) { [weak self] in
             guard let self else { return }
+            guard self.dacSwitch == nil else { return }
+            // A query begun before the internal pause can outlive the whole
+            // transaction. Its result must not refresh playback authority.
+            if let cutoff = self.dacArbitrationCutoff, queryGen < cutoff { return }
             for (player, status) in statuses where status == .playing {
                 self.confirmedPlayingDatesByPlayer[player] = Date()
             }

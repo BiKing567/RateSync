@@ -185,6 +185,7 @@ extension OutputDevices {
 
                 switch resolution {
                 case .apply(let sampleRate):
+                    self.dacScriptRateEvidence.observe(sampleRate, generation: generation)
                     self.applyAppleMusicCurrentTrackSampleRate(
                         sampleRate,
                         expectedTrack: expectedTrack,
@@ -476,6 +477,7 @@ extension OutputDevices {
                 guard let self else { return }
                 guard self.isExpectedTrackCurrent(expectedTrack, generation: generation),
                       self.isAppleMusicSource else { return }
+                self.appleMusicAtmosScannedGeneration = generation
                 self.rememberAppleMusicFormat(from: stats, for: expectedTrack)
                 self.rememberAppleMusicDecoderFormat(from: stats, for: expectedTrack)
                 if let preferredFormat = self.appleMusicFormatEvidence,

@@ -51,6 +51,11 @@ class OutputDevices: ObservableObject {
     private var pollCancellable: AnyCancellable?
     
     let processQueue = DispatchQueue(label: "processQueue", qos: .userInitiated)
+    let dacWriteQueue = DispatchQueue(label: "com.biking.RateSync.dac-write", qos: .userInitiated)
+    var dacSwitch: DACSwitchOperation?
+    var failedDACWrite: DACSwitchToken<MediaTrack>?
+    var lastDACPauseGeneration: UInt64?
+    var dacArbitrationCutoff: UInt64?
     
     var previousSampleRate: Float64?
     var previousBitDepth: Int?
@@ -75,6 +80,8 @@ class OutputDevices: ObservableObject {
     var appleMusicLastKnownCurrentTrackSampleRate: Double?
     /// Latches a generation while its current scan or delayed retry is pending.
     var appleMusicAtmosProbeScheduledGeneration: UInt64?
+    var appleMusicAtmosScannedGeneration: UInt64?
+    var dacScriptRateEvidence = DACScriptRateEvidence()
     var appleMusicAtmosProbeCompletedGeneration: UInt64?
     var appleMusicAtmosProbeLastCompletedAt: Date?
     var appleMusicResumeRetryWorkItem: DispatchWorkItem?
@@ -416,6 +423,7 @@ class OutputDevices: ObservableObject {
         recursion: Bool = false,
         generation: UInt64? = nil
     ) {
+        guard dacSwitch == nil else { return }
         let requestGeneration = generation ?? currentTrackGeneration
         let requestTrack = expectedTrack ?? currentTrack
         // P1: stale-task guard. The switch task is queued on the serial processQueue
@@ -688,10 +696,14 @@ class OutputDevices: ObservableObject {
     }
 
     func handleTrackDidChange(_ newTrack: TrackInfo, eventDate: Date?, hasResumedFromPause: Bool = false) {
+        let incomingTrack = MediaTrack(trackInfo: newTrack)
+        if consumesDACTrackEvent(incomingTrack, player: Self.resolveBundleIdentifier(track: incomingTrack),
+                                 isPlaying: newTrack.payload.isPlaying) { return }
+        if dacSwitch != nil { cancelDACSwitch() }
         pendingNowPlayingClear?.cancel()
         pendingNowPlayingClear = nil
         self.previousTrack = self.currentTrack
-        self.currentTrack = MediaTrack(trackInfo: newTrack)
+        self.currentTrack = incomingTrack
         let trackChanged = self.previousTrack != self.currentTrack
         let sharedTrack = RateSyncWidgetConfiguration.loadNowPlayingTrack()
         let widgetMetadataChanged = sharedTrack?.title != newTrack.payload.title
@@ -871,7 +883,15 @@ class OutputDevices: ObservableObject {
         }
     }
 
-    private func handleClearNowPlayingTrack() {
+    func handleClearNowPlayingTrack() {
+        // MediaRemote may briefly emit NIL as our paused player relinquishes
+        // Now Playing. Its native track ID and paused/stopped state decide
+        // whether we can restore it. Deliver a genuine clear after that check.
+        if let op = dacSwitch, op.state.ownsPause {
+            op.deferredNowPlayingClear = true
+            return
+        }
+        cancelDACSwitch()
         self.currentTrackGeneration &+= 1
         self.appleMusic.invalidatePlaybackStateCache()
         self.appleMusicSampleRateState = .inactive

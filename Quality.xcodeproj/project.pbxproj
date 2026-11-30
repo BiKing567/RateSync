@@ -13,6 +13,7 @@
 		BFD000122E10000100320001 /* OutputDevices+AudioLogs.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFD000022E10000100320001 /* OutputDevices+AudioLogs.swift */; };
 		BFD000132E10000100320001 /* OutputDevices+Arbitration.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFD000032E10000100320001 /* OutputDevices+Arbitration.swift */; };
 		BFD000142E10000100320001 /* OutputDevices+CoreAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFD000042E10000100320001 /* OutputDevices+CoreAudio.swift */; };
+		BFD000152E10000100320001 /* OutputDevices+DACSwitch.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFD000052E10000100320001 /* OutputDevices+DACSwitch.swift */; };
 		1234F50E281E8F07007EC9F5 /* MediaTrack.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1234F50D281E8F07007EC9F5 /* MediaTrack.swift */; };
 		1234F510281E9520007EC9F5 /* MediaRemoteController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1234F50F281E9520007EC9F5 /* MediaRemoteController.swift */; };
 		1254A79C2813FB9400241107 /* Defaults.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1254A79B2813FB9400241107 /* Defaults.swift */; };
@@ -43,6 +44,7 @@
 		BFA000122E10000100320001 /* AppleMusicService.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFA000022E10000100320001 /* AppleMusicService.swift */; };
 		BFB000022E10000100320001 /* AudioProcessMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFB000012E10000100320001 /* AudioProcessMonitor.swift */; };
 		BFC000022E10000100320001 /* MultiPlayerArbitrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFC000012E10000100320001 /* MultiPlayerArbitrationTests.swift */; };
+		BFC000042E10000100320001 /* DACSwitchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFC000032E10000100320001 /* DACSwitchTests.swift */; };
 		BFA000132E10000100320001 /* UserScriptRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFA000032E10000100320001 /* UserScriptRunner.swift */; };
 		BFA000142E10000100320001 /* AudioFormatSelectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFA000042E10000100320001 /* AudioFormatSelectorTests.swift */; };
 		BFA000152E10000100320001 /* RateSwitchingPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFA000012E10000100320001 /* RateSwitchingPolicy.swift */; };
@@ -111,6 +113,7 @@
 		BFD000022E10000100320001 /* OutputDevices+AudioLogs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OutputDevices+AudioLogs.swift"; sourceTree = "<group>"; };
 		BFD000032E10000100320001 /* OutputDevices+Arbitration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OutputDevices+Arbitration.swift"; sourceTree = "<group>"; };
 		BFD000042E10000100320001 /* OutputDevices+CoreAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OutputDevices+CoreAudio.swift"; sourceTree = "<group>"; };
+		BFD000052E10000100320001 /* OutputDevices+DACSwitch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OutputDevices+DACSwitch.swift"; sourceTree = "<group>"; };
 		1234F50D281E8F07007EC9F5 /* MediaTrack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaTrack.swift; sourceTree = "<group>"; };
 		1234F50F281E9520007EC9F5 /* MediaRemoteController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaRemoteController.swift; sourceTree = "<group>"; };
 		1254A79B2813FB9400241107 /* Defaults.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Defaults.swift; sourceTree = "<group>"; };
@@ -142,6 +145,7 @@
 		BFA000022E10000100320001 /* AppleMusicService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleMusicService.swift; sourceTree = "<group>"; };
 		BFB000012E10000100320001 /* AudioProcessMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioProcessMonitor.swift; sourceTree = "<group>"; };
 		BFC000012E10000100320001 /* MultiPlayerArbitrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultiPlayerArbitrationTests.swift; sourceTree = "<group>"; };
+		BFC000032E10000100320001 /* DACSwitchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DACSwitchTests.swift; sourceTree = "<group>"; };
 		BFA000032E10000100320001 /* UserScriptRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserScriptRunner.swift; sourceTree = "<group>"; };
 		BFA000042E10000100320001 /* AudioFormatSelectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioFormatSelectorTests.swift; sourceTree = "<group>"; };
 		BFA000052E10000100320001 /* RateSyncTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = RateSyncTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -244,6 +248,7 @@
 				BFD000022E10000100320001 /* OutputDevices+AudioLogs.swift */,
 				BFD000032E10000100320001 /* OutputDevices+Arbitration.swift */,
 				BFD000042E10000100320001 /* OutputDevices+CoreAudio.swift */,
+				BFD000052E10000100320001 /* OutputDevices+DACSwitch.swift */,
 				BFA000012E10000100320001 /* RateSwitchingPolicy.swift */,
 				BFA000022E10000100320001 /* AppleMusicService.swift */,
 				BFB000012E10000100320001 /* AudioProcessMonitor.swift */,
@@ -290,6 +295,7 @@
 				BFA000042E10000100320001 /* AudioFormatSelectorTests.swift */,
 				D1A700000000000000000002 /* RateSyncLoggingTests.swift */,
 				BFC000012E10000100320001 /* MultiPlayerArbitrationTests.swift */,
+				BFC000032E10000100320001 /* DACSwitchTests.swift */,
 				BFA000172E10000100320001 /* SwitchingSupportTests.swift */,
 			);
 			path = RateSyncTests;
@@ -458,6 +464,7 @@
 				BFD000122E10000100320001 /* OutputDevices+AudioLogs.swift in Sources */,
 				BFD000132E10000100320001 /* OutputDevices+Arbitration.swift in Sources */,
 				BFD000142E10000100320001 /* OutputDevices+CoreAudio.swift in Sources */,
+				BFD000152E10000100320001 /* OutputDevices+DACSwitch.swift in Sources */,
 				1272AAAE280DC68A00FD72BA /* CMPlayerStuff.swift in Sources */,
 				1272AAAC280DC5E900FD72BA /* Console.swift in Sources */,
 				D1A600000000000000000001 /* RateSyncLogging.swift in Sources */,
@@ -497,6 +504,7 @@
 				D1A600000000000000000002 /* RateSyncLogging.swift in RateSyncTests Sources */,
 				D1A700000000000000000001 /* RateSyncLoggingTests.swift in Sources */,
 				BFC000022E10000100320001 /* MultiPlayerArbitrationTests.swift in Sources */,
+				BFC000042E10000100320001 /* DACSwitchTests.swift in Sources */,
 				ED4BD2FD8D97481D96BD2EA3 /* CMPlayerStuff.swift in RateSyncTests Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -674,7 +682,7 @@
 				INFOPLIST_FILE = Quality/Info.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
 				INFOPLIST_KEY_LSUIElement = YES;
-				INFOPLIST_KEY_NSAppleEventsUsageDescription = "This permission is required for local file sample rate detection.";
+				INFOPLIST_KEY_NSAppleEventsUsageDescription = "RateSync reads the current track format and can pause and restart playback when External DAC mode is enabled.";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "2022-2025 Vincent Neo";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -709,7 +717,7 @@
 				INFOPLIST_FILE = Quality/Info.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
 				INFOPLIST_KEY_LSUIElement = YES;
-				INFOPLIST_KEY_NSAppleEventsUsageDescription = "This permission is required for local file sample rate detection.";
+				INFOPLIST_KEY_NSAppleEventsUsageDescription = "RateSync reads the current track format and can pause and restart playback when External DAC mode is enabled.";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "2022-2025 Vincent Neo";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
