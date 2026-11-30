@@ -5,8 +5,11 @@ protocol DACPlayerAccess {
     func snapshot() throws -> DACPlayerSnapshot
     func trackID() throws -> String?
     func state() throws -> PlayerPlaybackStatus
+    /// The player's sound-volume slider (0...100), independent of mute.
     func level() throws -> Int
     func setLevel(_ level: Int) throws
+    func isMuted() throws -> Bool
+    func clearMute() throws
     func pause() throws
     func play() throws
     func rewind() throws
@@ -45,6 +48,7 @@ final class DACSilenceJournal {
         let owner: String
         let level: Int
         let processID: Int32
+        let legacyMusicMute: Bool
     }
     private let defaults: UserDefaults
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
@@ -55,14 +59,17 @@ final class DACSilenceJournal {
         guard let entry = defaults.dictionary(forKey: key(player)),
               let owner = entry["owner"] as? String, let level = entry["level"] as? Int,
               (1...100).contains(level), let pid = entry["pid"] as? Int32 else { return nil }
-        return Receipt(owner: owner, level: level, processID: pid)
+        // Older Music receipts stored 1 for "unmuted", with no slider value.
+        let legacyMusicMute = player == PlayerProfile.appleMusic.bundleIdentifier && entry["property"] == nil
+        return Receipt(owner: owner, level: level, processID: pid, legacyMusicMute: legacyMusicMute)
     }
 
     func silence(_ player: DACPlayerAccess, owner: String) throws -> Bool {
         guard receipt(for: player.bundleID) == nil else { throw CocoaError(.fileLocking) }
+        guard try !player.isMuted() else { return false }
         let original = try player.level()
         guard original > 0 else { return false }
-        defaults.set(["owner": owner, "level": original, "pid": ProcessInfo.processInfo.processIdentifier],
+        defaults.set(["owner": owner, "level": original, "property": "pVol", "pid": ProcessInfo.processInfo.processIdentifier],
                      forKey: key(player.bundleID))
         guard defaults.synchronize() else { throw CocoaError(.fileWriteUnknown) }
         try player.setLevel(0)
@@ -71,10 +78,18 @@ final class DACSilenceJournal {
 
     func restore(_ player: DACPlayerAccess, owner: String) throws {
         guard let receipt = receipt(for: player.bundleID), receipt.owner == owner else { return }
-        // Preserve a volume the user has already raised while we held silence.
-        if try player.level() == 0 {
-            try player.setLevel(receipt.level)
-            guard try player.level() != 0 else { throw CocoaError(.fileWriteUnknown) }
+        // A raised slider belongs to the user, even if Music now reports mute.
+        let muted = try player.isMuted()
+        if try receipt.legacyMusicMute || player.level() == 0 {
+            if muted {
+                // Release a latched mute before restoring the saved slider.
+                try player.clearMute()
+                guard try !player.isMuted() else { throw CocoaError(.fileWriteUnknown) }
+            }
+            if !receipt.legacyMusicMute {
+                try player.setLevel(receipt.level)
+                guard try player.level() > 0 else { throw CocoaError(.fileWriteUnknown) }
+            }
         }
         defaults.removeObject(forKey: key(player.bundleID))
         defaults.synchronize()
@@ -185,6 +200,8 @@ final class DACPlaybackSession {
             }
             guard !ticket.isCancelled, try player.trackID() == id else { return .skipped }
             try player.play()
+            // Music stays silent through seek and play. Verify its slider as
+            // soon as play replies, including recovery at the current position.
             try journal.restore(player, owner: owner)
             return .played(try confirm(.playing, id: id, ticket: ticket))
         } catch {

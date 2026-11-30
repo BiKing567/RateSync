@@ -18,7 +18,8 @@ struct DACPlayerSnapshot {
 /// avoids launching a stopped player and avoids script compilation or helpers.
 struct DACNativePlayer: DACPlayerAccess {
     let bundleID: String
-    private let app: NSRunningApplication
+    private let processID: pid_t
+    private let sendEvent: (NSAppleEventDescriptor) throws -> NSAppleEventDescriptor
     private var isMusic: Bool { bundleID == PlayerProfile.appleMusic.bundleIdentifier }
     private var idCode: OSType { isMusic ? code("pPIS") : code("ID  ") }
     private var track: NSAppleEventDescriptor {
@@ -29,8 +30,17 @@ struct DACNativePlayer: DACPlayerAccess {
         guard bundleID == PlayerProfile.appleMusic.bundleIdentifier || bundleID == PlayerProfile.spotify.bundleIdentifier,
               let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
                 .first(where: { pid == nil || $0.processIdentifier == pid }) else { return nil }
-        self.app = app
+        self.init(bundleID: bundleID, processID: app.processIdentifier) { event in
+            guard !app.isTerminated else { throw CocoaError(.userCancelled) }
+            return try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: DACSwitchPolicy.playerEventTimeout)
+        }
+    }
+
+    init(bundleID: String, processID: pid_t,
+         sendEvent: @escaping (NSAppleEventDescriptor) throws -> NSAppleEventDescriptor) {
+        self.processID = processID
         self.bundleID = bundleID
+        self.sendEvent = sendEvent
     }
 
     private func property(_ key: OSType, of container: NSAppleEventDescriptor = .null()) throws -> NSAppleEventDescriptor {
@@ -48,13 +58,12 @@ struct DACNativePlayer: DACPlayerAccess {
     @discardableResult
     private func send(_ eventClass: OSType, _ id: OSType, object: NSAppleEventDescriptor? = nil,
                       value: NSAppleEventDescriptor? = nil) throws -> NSAppleEventDescriptor {
-        guard !app.isTerminated else { throw CocoaError(.userCancelled) }
         let event = NSAppleEventDescriptor(eventClass: eventClass, eventID: id,
-            targetDescriptor: .init(processIdentifier: app.processIdentifier), returnID: Int16(kAutoGenerateReturnID),
+            targetDescriptor: .init(processIdentifier: processID), returnID: Int16(kAutoGenerateReturnID),
             transactionID: Int32(kAnyTransactionID))
         if let object { event.setParam(object, forKeyword: keyDirectObject) }
         if let value { event.setParam(value, forKeyword: keyAEData) }
-        let reply = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: DACSwitchPolicy.playerEventTimeout)
+        let reply = try sendEvent(event)
         if let error = reply.paramDescriptor(forKeyword: keyErrorNumber), error.int32Value != 0 {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(error.int32Value),
                           userInfo: [NSLocalizedDescriptionKey: reply.paramDescriptor(forKeyword: keyErrorString)?.stringValue
@@ -98,19 +107,27 @@ struct DACNativePlayer: DACPlayerAccess {
         }
     }
 
-    // A level of zero means muted. Music has a separate boolean mute control,
-    // so its sound volume is never changed.
     func level() throws -> Int {
-        let value = try get(isMusic ? code("pMut") : code("pVol"))
-        if isMusic, let boolean = value.coerce(toDescriptorType: typeBoolean) { return boolean.booleanValue ? 0 : 1 }
-        if !isMusic, let integer = value.coerce(toDescriptorType: typeSInt32),
-           (0...100).contains(integer.int32Value) { return Int(integer.int32Value) }
-        throw CocoaError(.coderInvalidValue)
+        guard let volume = try get(code("pVol")).coerce(toDescriptorType: typeSInt32),
+              (0...100).contains(volume.int32Value) else { throw CocoaError(.coderInvalidValue) }
+        return Int(volume.int32Value)
     }
 
     func setLevel(_ level: Int) throws {
-        try send(kAECoreSuite, kAESetData, object: property(isMusic ? code("pMut") : code("pVol")),
-                 value: isMusic ? .init(boolean: level == 0) : .init(int32: Int32(level)))
+        guard (0...100).contains(level) else { throw CocoaError(.coderInvalidValue) }
+        try send(kAECoreSuite, kAESetData, object: property(code("pVol")), value: .init(int32: Int32(level)))
+    }
+
+    func isMuted() throws -> Bool {
+        guard isMusic else { return false }
+        guard let mute = try get(code("pMut")).coerce(toDescriptorType: typeBoolean) else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        return mute.booleanValue
+    }
+
+    func clearMute() throws {
+        try send(kAECoreSuite, kAESetData, object: property(code("pMut")), value: .init(boolean: false))
     }
 
     func pause() throws { try send(isMusic ? code("hook") : code("spfy"), code("Paus")) }

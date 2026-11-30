@@ -1,3 +1,4 @@
+import Carbon
 import CoreAudio
 import XCTest
 
@@ -276,6 +277,7 @@ final class DACSwitchTests: XCTestCase {
 private final class TestDACPlayer: DACPlayerAccess {
     let bundleID: String
     var volume: Int
+    var muted = false
     var currentID = "id"
     var title = "Song"
     var sampleRate = 192_000.0
@@ -298,6 +300,11 @@ private final class TestDACPlayer: DACPlayerAccess {
     func trackID() -> String? { currentID }
     func state() -> PlayerPlaybackStatus { playback }
     func level() -> Int { volume }
+    func isMuted() -> Bool { muted }
+    func clearMute() {
+        actions.append("unmute")
+        muted = false
+    }
     func setLevel(_ level: Int) throws {
         actions.append("level \(level)")
         volume = level
@@ -334,32 +341,79 @@ extension DACSwitchTests {
         worker.queue.sync {}
     }
 
+    func testNativeMusicSilenceUsesIntegerSoundVolumeAndHonorsMuteFlag() throws {
+        let pVol = NSHFSTypeCodeFromFileType("'pVol'")
+        let pMut = NSHFSTypeCodeFromFileType("'pMut'")
+        for (initiallyMuted, muteAtZero) in [(false, false), (false, true), (true, false)] {
+            var volume: Int32 = 41
+            var muted = initiallyMuted
+            var volumeWrites: [Int32] = []
+            let player = DACNativePlayer(bundleID: music, processID: getpid()) { event in
+                let object = event.paramDescriptor(forKeyword: keyDirectObject)
+                let property = object?.forKeyword(OSType(keyAEKeyData))?.typeCodeValue
+                let data = event.paramDescriptor(forKeyword: keyAEData)
+                switch (event.eventID, property) {
+                case (kAEGetData, pVol):
+                    event.setParam(.init(int32: volume), forKeyword: keyDirectObject)
+                case (kAEGetData, pMut):
+                    event.setParam(.init(boolean: muted), forKeyword: keyDirectObject)
+                case (kAESetData, pVol):
+                    let data = try XCTUnwrap(data)
+                    XCTAssertEqual(data.descriptorType, typeSInt32)
+                    volume = data.int32Value
+                    volumeWrites.append(volume)
+                    if volume == 0 { muted = muteAtZero }
+                case (kAESetData, pMut):
+                    let data = try XCTUnwrap(data)
+                    XCTAssertFalse(data.booleanValue)
+                    muted = data.booleanValue
+                default:
+                    XCTFail("Unexpected Music event \(event)")
+                }
+                return event
+            }
+            let journal = DACSilenceJournal(defaults: makeDefaults())
+            XCTAssertEqual(try journal.silence(player, owner: "switch"), !initiallyMuted)
+            XCTAssertEqual(journal.receipt(for: music)?.level, initiallyMuted ? nil : 41)
+            try journal.restore(player, owner: "switch")
+            XCTAssertEqual(volumeWrites, initiallyMuted ? [] : [0, 41])
+            XCTAssertEqual(volume, 41)
+            XCTAssertEqual(muted, initiallyMuted)
+            XCTAssertNil(journal.receipt(for: music))
+        }
+    }
+
     func testOwnedSilenceBracketsRestartInPlayerSpecificOrder() {
-        for (bundle, volume) in [(music, 1), (spotify, 63)] {
+        for (bundle, volume) in [(music, 1), (music, 41), (music, 100), (spotify, 63)] {
             let player = TestDACPlayer(bundle, volume: volume)
             let session = session(player)
             XCTAssertEqual(session.pause(snapshot: nil, scriptRate: nil, ticket: .init()), .paused("id"))
             XCTAssertEqual(session.journal.receipt(for: bundle)?.level, volume)
+            XCTAssertEqual(player.volume, 0)
             XCTAssertEqual(session.resume(id: "id", rewind: true, ticket: .init()), .played(true))
+            XCTAssertEqual(player.volume, volume)
             finish(session)
-            let resume = bundle == music ? ["rewind", "play", "level 1"] : ["level 63", "rewind", "play"]
+            let resume = bundle == music ? ["rewind", "play", "level \(volume)"] : ["level 63", "rewind", "play"]
             XCTAssertEqual(player.actions, ["level 0", "pause"] + resume)
             XCTAssertNil(session.journal.receipt(for: bundle))
         }
     }
 
     func testExistingMuteOrZeroVolumeIsPreservedOnRestartRecoveryAndCancel() {
-        for bundle in [music, spotify] {
+        for (bundle, volume, muted) in [(music, 41, true), (music, 0, false), (spotify, 0, false)] {
             for end in [DACSwitchState.Event.settled, .written(false), .cancelled] {
-                let player = TestDACPlayer(bundle, volume: 0)
+                let player = TestDACPlayer(bundle, volume: volume)
+                player.muted = muted
                 let session = session(player)
                 XCTAssertEqual(session.pause(snapshot: nil, scriptRate: nil, ticket: .init()), .paused("id"))
+                XCTAssertNil(session.journal.receipt(for: bundle))
                 if end != .cancelled {
                     XCTAssertEqual(session.resume(id: "id", rewind: end == .settled, ticket: .init()), .played(true))
                 }
                 finish(session)
                 XCTAssertFalse(player.actions.contains { $0.hasPrefix("level") })
-                XCTAssertEqual(player.volume, 0)
+                XCTAssertEqual(player.volume, volume)
+                XCTAssertEqual(player.muted, muted)
                 XCTAssertNil(session.journal.receipt(for: bundle))
             }
         }
@@ -367,7 +421,7 @@ extension DACSwitchTests {
 
     func testWriteFailureAndTimeoutRestoreSilenceAndRecoverWithoutSeeking() {
         for failure in [DACSwitchState.Event.written(false), .timeout] {
-            for (bundle, volume) in [(music, 1), (spotify, 48)] {
+            for (bundle, volume) in [(music, 41), (spotify, 48)] {
                 let player = TestDACPlayer(bundle, volume: volume)
                 let session = session(player)
                 var state = DACSwitchState()
@@ -378,13 +432,14 @@ extension DACSwitchTests {
                 finish(session)
                 XCTAssertEqual(player.playback, .playing)
                 XCTAssertEqual(player.volume, volume)
+                XCTAssertNil(session.journal.receipt(for: bundle))
                 XCTAssertFalse(player.actions.contains("rewind"))
             }
         }
     }
 
     func testSkipDeviceChangeAndManualResumeRestoreGuardWithoutRestarting() {
-        for (bundle, volume) in [(music, 1), (spotify, 41)] {
+        for (bundle, volume) in [(music, 57), (spotify, 41)] {
             for reason in ["skip", "device", "manual play"] {
                 let player = TestDACPlayer(bundle, volume: volume)
                 let session = session(player)
@@ -436,20 +491,22 @@ extension DACSwitchTests {
     }
 
     func testShutdownRestoresOwnedGuardEvenWhenTrackAndPlaybackHaveChanged() {
-        let player = TestDACPlayer(spotify, volume: 45)
-        let session = session(player)
-        let worker = DACPlaybackWorker(journal: session.journal, runningPlayer: { _ in player })
-        XCTAssertEqual(session.pause(snapshot: nil, scriptRate: nil, ticket: .init()), .paused("id"))
-        player.currentID = "next"
-        player.playback = .playing
-        let restored = expectation(description: "Restored before quit")
-        worker.restoreBeforeQuit {
-            XCTAssertEqual(player.volume, 45)
-            XCTAssertNil(session.journal.receipt(for: self.spotify))
-            restored.fulfill()
+        for bundle in [music, spotify] {
+            let player = TestDACPlayer(bundle, volume: 45)
+            let session = session(player)
+            let worker = DACPlaybackWorker(journal: session.journal, runningPlayer: { _ in player })
+            XCTAssertEqual(session.pause(snapshot: nil, scriptRate: nil, ticket: .init()), .paused("id"))
+            player.currentID = "next"
+            player.playback = .playing
+            let restored = expectation(description: "Restored before quit")
+            worker.restoreBeforeQuit {
+                XCTAssertEqual(player.volume, 45)
+                XCTAssertNil(session.journal.receipt(for: bundle))
+                restored.fulfill()
+            }
+            wait(for: [restored], timeout: 1)
+            XCTAssertEqual(player.actions, ["level 0", "pause", "level 45"])
         }
-        wait(for: [restored], timeout: 1)
-        XCTAssertEqual(player.actions, ["level 0", "pause", "level 45"])
     }
 
     func testUncertainPauseRestoresAndRetainsFailureReservation() {
@@ -469,20 +526,77 @@ extension DACSwitchTests {
     }
 
     func testDurableReceiptSurvivesWorkerReplacementAndPreservesManualVolume() throws {
-        for userVolume in [0, 33] {
+        for (bundle, userVolume) in [(music, 0), (music, 33), (spotify, 0), (spotify, 33)] {
             let defaults = makeDefaults()
-            let player = TestDACPlayer(spotify, volume: 76)
+            let player = TestDACPlayer(bundle, volume: 76)
             let session = session(player, defaults: defaults)
             XCTAssertEqual(session.pause(snapshot: nil, scriptRate: nil, ticket: .init()), .paused("id"))
             player.volume = userVolume
             let journal = DACSilenceJournal(defaults: defaults)
             try journal.restore(player, owner: "stale owner")
-            XCTAssertNotNil(journal.receipt(for: spotify))
+            XCTAssertNotNil(journal.receipt(for: bundle))
             let worker = DACPlaybackWorker(journal: journal, runningPlayer: { _ in player })
             worker.restorePending()
             worker.queue.sync {}
             XCTAssertEqual(player.volume, userVolume == 0 ? 76 : userVolume)
-            XCTAssertNil(journal.receipt(for: spotify))
+            XCTAssertNil(journal.receipt(for: bundle))
+        }
+    }
+
+    func testMusicMuteLatchedByZeroVolumeIsClearedOnlyDuringOwnedRestore() throws {
+        let player = TestDACPlayer(music, volume: 41)
+        let journal = DACSilenceJournal(defaults: makeDefaults())
+        XCTAssertTrue(try journal.silence(player, owner: "current"))
+        player.muted = true
+        try journal.restore(player, owner: "other")
+        XCTAssertTrue(player.muted)
+        XCTAssertEqual(player.volume, 0)
+        try journal.restore(player, owner: "current")
+        XCTAssertFalse(player.muted)
+        XCTAssertEqual(player.volume, 41)
+        XCTAssertNil(journal.receipt(for: music))
+    }
+
+    func testMusicRestorePreservesManualVolumeEvenWhenMuteFlagIsSet() throws {
+        let player = TestDACPlayer(music, volume: 41)
+        let journal = DACSilenceJournal(defaults: makeDefaults())
+        XCTAssertTrue(try journal.silence(player, owner: "session"))
+        player.volume = 33
+        player.muted = true
+        try journal.restore(player, owner: "session")
+        XCTAssertTrue(player.muted)
+        XCTAssertEqual(player.volume, 33)
+        XCTAssertEqual(player.actions, ["level 0"])
+        XCTAssertNil(journal.receipt(for: music))
+    }
+
+    func testMusicRestoreWithZeroReadbackKeepsReceiptForRelaunch() throws {
+        let player = TestDACPlayer(music, volume: 53)
+        let defaults = makeDefaults()
+        let journal = DACSilenceJournal(defaults: defaults)
+        XCTAssertTrue(try journal.silence(player, owner: "session"))
+        player.afterRestoring = { player.volume = 0 }
+        XCTAssertThrowsError(try journal.restore(player, owner: "session"))
+        XCTAssertEqual(journal.receipt(for: music)?.level, 53)
+        player.afterRestoring = nil
+        try DACSilenceJournal(defaults: defaults).restore(player, owner: "session")
+        XCTAssertEqual(player.volume, 53)
+        XCTAssertNil(journal.receipt(for: music))
+    }
+
+    func testLegacyMusicReceiptOwnsOnlyMuteAndLegacySpotifyReceiptOwnsVolume() throws {
+        for (bundle, muted) in [(music, false), (music, true), (spotify, false)] {
+            let defaults = makeDefaults()
+            let legacyLevel = bundle == music ? 1 : 61
+            defaults.set(["owner": "previous", "level": legacyLevel, "pid": Int32(123)],
+                         forKey: "RateSync.DACPendingVolume.\(bundle)")
+            let player = TestDACPlayer(bundle, volume: 0)
+            player.muted = muted
+            let journal = DACSilenceJournal(defaults: defaults)
+            try journal.restore(player, owner: "previous")
+            XCTAssertFalse(player.muted)
+            XCTAssertEqual(player.volume, bundle == music ? 0 : 61)
+            XCTAssertNil(journal.receipt(for: bundle))
         }
     }
 
