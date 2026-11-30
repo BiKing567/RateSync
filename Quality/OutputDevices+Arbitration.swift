@@ -216,6 +216,13 @@ extension OutputDevices {
             if dacContextIsCurrent(op, processes: processes) { return }
             cancelDACSwitch()
         }
+        // HAL can still report silence just after Music acknowledges play.
+        // Preserve the generation (and its write/failure record) until output
+        // returns. A pause event, takeover or changed device retains authority.
+        if activeOutputPlayers.isEmpty, dacHistory.awaitingPlaybackEcho(
+            track: currentTrack, generation: currentTrackGeneration, player: Self.resolveBundleIdentifier(track: currentTrack),
+            deviceUID: (selectedOutputDevice ?? defaultOutputDevice)?.uid, now: Date()
+        ) { return }
         // Increment query generation UPFRONT via tracker so any pending previous async query results are discarded!
         let queryGen = self.arbitrationTracker.beginQuery()
 

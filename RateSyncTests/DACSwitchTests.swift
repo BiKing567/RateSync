@@ -5,12 +5,9 @@ final class DACSwitchTests: XCTestCase {
     private let spotify = PlayerProfile.spotify.bundleIdentifier
 
     private func fastGate(_ player: String, rate: Double = 96_000, source: RateSource = .appleMusicCurrentTrack,
-                          enabled: Bool = true, initial: Bool = true, scanned: Bool = true,
-                          repeated: Bool = false, evidence: CMPlayerStats? = nil) -> Bool {
+                          enabled: Bool = true, initial: Bool = true) -> Bool {
         DACSwitchPolicy.allowsFastGate(enabled: enabled, initialSoloSwitch: initial, player: player,
-                                      source: source, rate: rate, scannedForAtmos: scanned,
-                                      repeatedScriptRate: repeated, formatEvidence: evidence,
-                                      trackID: "current", title: "Current song")
+                                      source: source, rate: rate)
     }
 
     func testDisabledUsesLegacyGateAndDirectWriteForBothPlayers() {
@@ -50,47 +47,29 @@ final class DACSwitchTests: XCTestCase {
         XCTAssertFalse(fastGate(spotify, rate: 48_000, source: .mediaRemoteProbe))
         XCTAssertTrue(fastGate(music))
         XCTAssertFalse(fastGate(music, initial: false))
-        XCTAssertFalse(fastGate(music, scanned: false))
         XCTAssertFalse(fastGate(music, source: .decoderLog))
-        XCTAssertFalse(fastGate(music, rate: 44_100))
-        XCTAssertTrue(fastGate(music, rate: 44_100, repeated: true))
+        XCTAssertFalse(fastGate(music, rate: .infinity))
     }
 
-    func testAtmosConflictingAndMismatchedEvidenceKeepNormalGate() {
-        func evidence(_ id: String, rate: Double = 44_100, atmos: Bool = false) -> CMPlayerStats {
-            CMPlayerStats(sampleRate: rate, bitDepth: nil, date: Date(), isAppleMusicFormat: true,
-                          isDolbyAtmos: atmos, trackIdentifier: id)
+    func testFirstAppleMusicScriptReplyImmediatelyAllows44100And48000InEitherDirection() {
+        for (device, target) in [(44_100.0, 48_000.0), (48_000.0, 44_100.0)] {
+            XCTAssertTrue(fastGate(music, rate: target))
+            XCTAssertEqual(DACSwitchPolicy.mode(enabled: true, formatChanged: target != device, player: music), .pause)
+            XCTAssertFalse(fastGate(music, rate: target, enabled: false))
+            XCTAssertFalse(fastGate(music, rate: target, initial: false))
         }
-        XCTAssertFalse(fastGate(music, rate: 44_100, repeated: true, evidence: evidence("previous")))
-        XCTAssertFalse(fastGate(music, rate: 44_100, repeated: true, evidence: evidence("current", atmos: true)))
-        XCTAssertFalse(fastGate(music, rate: 44_100, repeated: true, evidence: evidence("current", rate: 96_000)))
-        XCTAssertTrue(fastGate(music, rate: 44_100, evidence: evidence("current")))
-    }
-
-    func testRepeatedScriptRateRequiresTwoFreshRepliesInSameGeneration() {
-        var evidence = DACScriptRateEvidence()
-        evidence.observe(44_100, generation: 1)
-        XCTAssertFalse(evidence.confirms(44_100, generation: 1))
-        evidence.observe(44_100, generation: 2)
-        XCTAssertFalse(evidence.confirms(44_100, generation: 2))
-        evidence.observe(44_100, generation: 2)
-        XCTAssertTrue(evidence.confirms(44_100, generation: 2))
-        evidence.observe(96_000, generation: 2)
-        XCTAssertFalse(evidence.confirms(44_100, generation: 2))
-        XCTAssertFalse(evidence.confirms(96_000, generation: 2))
     }
 
     func testPauseWriteSettleRewindAndPlayExactlyOnce() {
         var state = DACSwitchState()
-        XCTAssertFalse(state.ownsPause)
+        XCTAssertNil(state.playerTrackID)
         XCTAssertFalse(state.advance(.settled))
-        XCTAssertTrue(state.advance(.identified("native ID")))
-        XCTAssertEqual(state.playerTrackID, "native ID")
         XCTAssertEqual(state.phase, .pausing)
         XCTAssertTrue(state.ownsPause)
-        XCTAssertTrue(state.advance(.paused))
+        XCTAssertTrue(state.advance(.paused("native ID")))
+        XCTAssertEqual(state.playerTrackID, "native ID")
         XCTAssertEqual(state.phase, .writing)
-        XCTAssertFalse(state.advance(.paused))
+        XCTAssertFalse(state.advance(.paused("native ID")))
         XCTAssertTrue(state.advance(.written(true)))
         XCTAssertEqual(state.phase, .settling)
         XCTAssertTrue(state.advance(.settled))
@@ -103,9 +82,7 @@ final class DACSwitchTests: XCTestCase {
 
     func testOnlyOwnedMatchingPauseNotificationsAreConsumed() {
         var state = DACSwitchState()
-        XCTAssertFalse(state.consumesTrackEvent(isCurrent: true, isPlaying: false))
-        XCTAssertTrue(state.advance(.identified("native ID")))
-        for event in [DACSwitchState.Event.paused, .written(true), .settled] {
+        for event in [DACSwitchState.Event.paused("native ID"), .written(true), .settled] {
             XCTAssertTrue(state.consumesTrackEvent(isCurrent: true, isPlaying: false))
             XCTAssertFalse(state.consumesTrackEvent(isCurrent: false, isPlaying: false))
             XCTAssertTrue(state.advance(event))
@@ -129,7 +106,7 @@ final class DACSwitchTests: XCTestCase {
                       current(conflict: true)] {
             XCTAssertFalse(valid)
             var state = DACSwitchState()
-            for event in [DACSwitchState.Event.identified("native ID"), .paused, .written(true)] {
+            for event in [DACSwitchState.Event.paused("native ID"), .written(true)] {
                 XCTAssertTrue(state.advance(event))
             }
             XCTAssertTrue(state.advance(valid ? .settled : .cancelled))
@@ -140,9 +117,8 @@ final class DACSwitchTests: XCTestCase {
 
     func testManualPlayAfterInternalPauseRelinquishesOwnership() {
         var state = DACSwitchState()
-        XCTAssertTrue(state.advance(.identified("native ID")))
         XCTAssertTrue(state.consumesTrackEvent(isCurrent: true, isPlaying: false))
-        XCTAssertTrue(state.advance(.paused))
+        XCTAssertTrue(state.advance(.paused("native ID")))
         XCTAssertFalse(state.consumesTrackEvent(isCurrent: true, isPlaying: true))
         XCTAssertTrue(state.advance(.cancelled))
         XCTAssertFalse(state.advance(.written(true)))
@@ -150,38 +126,110 @@ final class DACSwitchTests: XCTestCase {
 
     func testTurningOffModeDuringAnAttemptRestoresPlaybackWithoutRewinding() {
         var state = DACSwitchState()
-        XCTAssertTrue(state.advance(.identified("native ID"), enabled: false))
-        XCTAssertEqual(state.phase, .finished)
-        state = DACSwitchState()
-        XCTAssertTrue(state.advance(.identified("native ID")))
-        XCTAssertTrue(state.advance(.paused, enabled: false))
+        XCTAssertTrue(state.advance(.paused("native ID"), enabled: false))
         XCTAssertEqual(state.phase, .recovering)
         state = DACSwitchState()
-        for event in [DACSwitchState.Event.identified("native ID"), .paused, .written(true)] {
+        for event in [DACSwitchState.Event.paused("native ID"), .written(true)] {
             XCTAssertTrue(state.advance(event))
         }
         XCTAssertTrue(state.advance(.settled, enabled: false))
         XCTAssertEqual(state.phase, .recovering)
     }
 
-    func testUnsuccessfulIdentifyOrRefusedPauseNeverPlays() {
-        for event in [DACSwitchState.Event.identified(""), .timeout] {
+    func testRefusedPauseAndTimeoutWithoutReceiptNeverPlay() {
+        for event in [DACSwitchState.Event.skipped, .timeout] {
             var state = DACSwitchState()
             XCTAssertTrue(state.advance(event))
             XCTAssertEqual(state.phase, .finished)
-            XCTAssertFalse(state.advance(.paused))
+            XCTAssertFalse(state.advance(.paused("native ID")))
         }
+    }
+
+    private func token(generation: UInt64 = 1, rate: Double = 44_100) -> DACSwitchToken<String> {
+        DACSwitchToken(track: "song", generation: generation, player: music,
+                       deviceUID: "ZD3", sampleRate: rate, bitDepth: 24)
+    }
+
+    func testUncertainPauseRecoversOnceAndFailedTargetsStayBlockedOnEveryPoll() {
+        let failures: [[DACSwitchState.Event]] = [
+            [.pauseReply("uncertain", succeeded: true, issuedTrackID: "native ID"), .played(true)],
+            [.pauseReply("", succeeded: false, issuedTrackID: "native ID"), .played(true)],
+            [.pauseReply("", succeeded: false, issuedTrackID: nil)], [.timeout],
+            [.paused("native ID"), .written(false), .played(true)]
+        ]
+        for path in failures {
+            var history = DACSwitchHistory<String>()
+            var state = DACSwitchState()
+            XCTAssertTrue(history.begin(token(), formatAlreadyApplied: false))
+            for event in path {
+                XCTAssertTrue(state.advance(event))
+                if case .uncertainPause = event {
+                    XCTAssertEqual(state.phase, .recovering)
+                    XCTAssertEqual(state.playerTrackID, "native ID")
+                }
+            }
+            XCTAssertEqual(state.phase, .finished)
+            // Another candidate in the same generation cannot overwrite the
+            // original failure and re-enable the pause/recover loop.
+            XCTAssertTrue(history.begin(token(rate: 48_000), formatAlreadyApplied: false))
+            for _ in 0..<4 {
+                XCTAssertFalse(history.begin(token(), formatAlreadyApplied: false))
+            }
+            XCTAssertTrue(history.begin(token(generation: 2), formatAlreadyApplied: false))
+        }
+    }
+
+    func testLateRestartNotificationPreservesGenerationAndVerifiedFormat() {
+        var history = DACSwitchHistory<String>()
         var state = DACSwitchState()
-        XCTAssertTrue(state.advance(.identified("native ID")))
-        XCTAssertTrue(state.advance(.skipped))
-        XCTAssertEqual(state.phase, .finished)
-        XCTAssertFalse(state.ownsPause)
+        let now = Date()
+        let target = token()
+        XCTAssertTrue(history.begin(target, formatAlreadyApplied: false))
+        for event in [DACSwitchState.Event.paused("native ID"), .written(true), .settled, .played(true)] {
+            XCTAssertTrue(state.advance(event))
+        }
+        history.verifiedWrite(target)
+        history.didResume(target, at: now)
+        func consumes(_ playing: Bool, after delay: TimeInterval, track: String = "song") -> Bool {
+            history.consumesPlaybackEcho(track: track, generation: target.generation, player: music,
+                                         deviceUID: "ZD3", isPlaying: playing, now: now.addingTimeInterval(delay))
+        }
+        XCTAssertTrue(history.awaitingPlaybackEcho(track: "song", generation: 1, player: music,
+                                                   deviceUID: "ZD3", now: now))
+        XCTAssertTrue(consumes(true, after: 0.2))
+        XCTAssertTrue(consumes(true, after: 0.5))
+        XCTAssertFalse(consumes(true, after: 0.5, track: "next"))
+        XCTAssertFalse(consumes(true, after: 3))
+        XCTAssertFalse(history.begin(target, formatAlreadyApplied: true))
+        XCTAssertFalse(consumes(false, after: 0.8))
+        XCTAssertFalse(consumes(true, after: 0.9))
+    }
+
+    func testWatchdogAllowsFullReadbackSettleAndPlaybackConfirmation() {
+        let readback = Double(DACSwitchPolicy.readbackRetries) * DACSwitchPolicy.readbackInterval
+        XCTAssertEqual(readback, 1.5, accuracy: 0.001)
+        XCTAssertGreaterThan(DACSwitchPolicy.commandDeadline, 2.5 + 0.8)
+        for delay in [0.3, 0.5, 0.8, 1.0] {
+            let deadline = DACSwitchPolicy.writeThroughRestartDeadline(settleDelay: delay)
+            XCTAssertGreaterThan(deadline, readback + delay + DACSwitchPolicy.commandDeadline)
+            XCTAssertEqual(deadline - DACSwitchPolicy.writeThroughRestartDeadline(settleDelay: 0),
+                           delay, accuracy: 0.001)
+        }
+    }
+
+    func testAcceptedUSBWriteWaitsForDelayedReadback() {
+        for attempt in 0..<15 {
+            XCTAssertTrue(DACSwitchPolicy.shouldRetryReadback(accepted: true, applied: false, attempt: attempt))
+        }
+        XCTAssertFalse(DACSwitchPolicy.shouldRetryReadback(accepted: true, applied: false, attempt: 15))
+        XCTAssertFalse(DACSwitchPolicy.shouldRetryReadback(accepted: true, applied: true, attempt: 12))
+        XCTAssertFalse(DACSwitchPolicy.shouldRetryReadback(accepted: false, applied: false, attempt: 0))
     }
 
     func testFailedWriteAndTimeoutRecoverWithoutRewindingAndClearOwnership() {
         for failure in [DACSwitchState.Event.written(false), .timeout] {
             var state = DACSwitchState()
-            for event in [DACSwitchState.Event.identified("native ID"), .paused, failure] {
+            for event in [DACSwitchState.Event.paused("native ID"), failure] {
                 XCTAssertTrue(state.advance(event))
             }
             XCTAssertEqual(state.phase, .recovering)
@@ -195,7 +243,7 @@ final class DACSwitchTests: XCTestCase {
     func testFailedRestartGetsOneBoundedRecovery() {
         for end in [DACSwitchState.Event.played(false), .timeout, .skipped] {
             var state = DACSwitchState()
-            for event in [DACSwitchState.Event.identified("native ID"), .paused, .written(true),
+            for event in [DACSwitchState.Event.paused("native ID"), .written(true),
                           .settled, .played(false)] {
                 XCTAssertTrue(state.advance(event))
             }
@@ -208,16 +256,15 @@ final class DACSwitchTests: XCTestCase {
 
     func testTimeoutDuringAnIssuedPauseOrSettleRecoversAndIgnoresLateCallbacks() {
         let paths: [[DACSwitchState.Event]] = [
-            [.identified("id")],
-            [.identified("id"), .paused, .written(true)],
-            [.identified("id"), .paused, .written(true), .settled]
+            [.paused("id"), .written(true)],
+            [.paused("id"), .written(true), .settled]
         ]
         for path in paths {
             var state = DACSwitchState()
             for event in path { XCTAssertTrue(state.advance(event)) }
             XCTAssertTrue(state.advance(.timeout))
             XCTAssertEqual(state.phase, .recovering)
-            XCTAssertFalse(state.advance(.paused))
+            XCTAssertFalse(state.advance(.paused("native ID")))
             XCTAssertFalse(state.advance(.settled))
             XCTAssertTrue(state.advance(.timeout))
             XCTAssertFalse(state.ownsPause)

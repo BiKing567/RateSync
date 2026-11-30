@@ -40,49 +40,37 @@ enum DACSwitchPolicy {
         return enabled && supported ? .pause : .direct
     }
 
-    // Music can temporarily report 44.1/48 kHz while loading an Atmos or
-    // lossless stream. Only accelerate these rates with matching track evidence.
+    // The pause script verifies the live track identity and rate immediately
+    // before pausing. A solo track change does not need a second rate query.
     static func allowsFastGate(
-        enabled: Bool, initialSoloSwitch: Bool, player: String?, source: RateSource, rate: Double,
-        scannedForAtmos: Bool, repeatedScriptRate: Bool, formatEvidence: CMPlayerStats?,
-        trackID: String?, title: String?
+        enabled: Bool, initialSoloSwitch: Bool, player: String?, source: RateSource, rate: Double
     ) -> Bool {
-        guard enabled, initialSoloSwitch else { return false }
-        if player == PlayerProfile.spotify.bundleIdentifier {
-            return rate == PlayerProfile.spotify.fallbackSampleRate
-        }
-        guard player == PlayerProfile.appleMusic.bundleIdentifier,
-              source == .appleMusicCurrentTrack, scannedForAtmos,
-              formatEvidence?.isPriorityAppleMusicFormat != true else { return false }
-        if let formatEvidence {
-            guard !formatEvidence.isMismatched(trackID: trackID, title: title),
-                  formatEvidence.sampleRate == rate else { return false }
-            if formatEvidence.isAttributed(trackID: trackID, title: title) { return true }
-        }
-        return rate > 48_000 || repeatedScriptRate
-    }
-}
-
-/// Only fresh AppleScript replies count. Re-evaluating a cached answer on a
-/// timer must never promote it to independent evidence for a fast switch.
-struct DACScriptRateEvidence {
-    private var generation: UInt64?
-    private var rate: Double?
-    private var repeated = false
-
-    mutating func observe(_ rate: Double, generation: UInt64) {
-        repeated = self.generation == generation && self.rate == rate
-        self.rate = rate
-        self.generation = generation
+        guard enabled, initialSoloSwitch, TrackFormatResolutionPolicy.validSampleRate(rate) != nil else { return false }
+        if player == PlayerProfile.spotify.bundleIdentifier { return rate == PlayerProfile.spotify.fallbackSampleRate }
+        return player == PlayerProfile.appleMusic.bundleIdentifier && source == .appleMusicCurrentTrack
     }
 
-    func confirms(_ rate: Double, generation: UInt64) -> Bool {
-        repeated && self.generation == generation && self.rate == rate
+    static let scriptTimeout: TimeInterval = 2.5
+    static let confirmationPolls = 16
+    static let confirmationInterval: TimeInterval = 0.05
+    static let readbackRetries = 15
+    static let readbackInterval: TimeInterval = 0.1
+    // Includes process startup and the player's asynchronous fade.
+    static let commandDeadline = scriptTimeout + Double(confirmationPolls) * confirmationInterval + 1
+
+    // Starts *after* pause confirmation. Leave time for the write, all USB
+    // readbacks, the selected settle delay and a complete restart command.
+    static func writeThroughRestartDeadline(settleDelay: TimeInterval) -> TimeInterval {
+        1 + Double(readbackRetries) * readbackInterval + settleDelay + commandDeadline
+    }
+
+    static func shouldRetryReadback(accepted: Bool, applied: Bool, attempt: Int) -> Bool {
+        accepted && !applied && attempt < readbackRetries
     }
 }
 
 /// The track, playback generation and physical format a pause is authorized for.
-struct DACSwitchToken<Track: Equatable>: Equatable {
+struct DACSwitchToken<Track: Hashable>: Hashable {
     let track: Track
     let generation: UInt64
     let player: String
@@ -97,18 +85,68 @@ struct DACSwitchToken<Track: Equatable>: Equatable {
     }
 }
 
-struct DACSwitchState {
-    enum Phase { case inspecting, pausing, writing, settling, restarting, recovering, finished }
-    enum Event {
-        case identified(String), paused, skipped, written(Bool), settled, played(Bool), timeout, cancelled
+/// Reserve before sending the first Apple event. Every exit before verified
+/// readback keeps the reservation, including timeouts and unacknowledged pauses.
+struct DACSwitchHistory<Track: Hashable> {
+    private var generation: UInt64?
+    private var attempts: Set<DACSwitchToken<Track>> = []
+    private var resumed: (token: DACSwitchToken<Track>, at: Date)?
+
+    mutating func begin(_ token: DACSwitchToken<Track>, formatAlreadyApplied: Bool) -> Bool {
+        guard !formatAlreadyApplied else { return false }
+        if generation != token.generation {
+            attempts.removeAll()
+            generation = token.generation
+        }
+        guard attempts.insert(token).inserted else { return false }
+        resumed = nil
+        return true
     }
 
-    private(set) var phase: Phase = .inspecting
+    mutating func verifiedWrite(_ token: DACSwitchToken<Track>) {
+        attempts.remove(token)
+    }
+
+    mutating func didResume(_ token: DACSwitchToken<Track>, at now: Date) {
+        resumed = (token, now)
+    }
+
+    func awaitingPlaybackEcho(track: Track?, generation: UInt64, player: String?, deviceUID: String?,
+                              now: Date) -> Bool {
+        guard let resumed, (0..<2).contains(now.timeIntervalSince(resumed.at)) else { return false }
+        return resumed.token.track == track && resumed.token.generation == generation
+            && resumed.token.player == player && resumed.token.deviceUID == deviceUID
+    }
+
+    mutating func consumesPlaybackEcho(track: Track, generation: UInt64, player: String?, deviceUID: String?,
+                                       isPlaying: Bool?, now: Date) -> Bool {
+        guard awaitingPlaybackEcho(track: track, generation: generation, player: player,
+                                   deviceUID: deviceUID, now: now) else { return false }
+        if isPlaying == false { resumed = nil }
+        return isPlaying == true
+    }
+}
+
+struct DACSwitchState {
+    enum Phase { case pausing, writing, settling, restarting, recovering, finished }
+    enum Event {
+        case paused(String), uncertainPause(String), skipped, written(Bool), settled, played(Bool), timeout, cancelled
+
+        static func pauseReply(_ reply: String, succeeded: Bool, issuedTrackID: String?) -> Self {
+            if succeeded && !reply.isEmpty && reply != "uncertain" { return .paused(reply) }
+            if (!succeeded || reply == "uncertain"), let id = issuedTrackID, !id.isEmpty {
+                return .uncertainPause(id)
+            }
+            return .skipped
+        }
+    }
+
+    private(set) var phase: Phase = .pausing
     private(set) var playerTrackID: String?
     private var receivedPause = false
 
     var ownsPause: Bool {
-        phase != .inspecting && phase != .finished
+        phase != .finished
     }
 
     mutating func consumesTrackEvent(isCurrent: Bool, isPlaying: Bool?) -> Bool {
@@ -128,19 +166,17 @@ struct DACSwitchState {
         switch (phase, event) {
         case (.finished, _): return false
         case (_, .cancelled), (_, .skipped): phase = .finished
-        case (.inspecting, .identified(let id)):
-            if id.isEmpty || !enabled {
-                phase = .finished
-            } else {
-                playerTrackID = id
-                phase = .pausing
-            }
-        case (.pausing, .paused): phase = enabled ? .writing : .recovering
+        case (.pausing, .paused(let id)):
+            playerTrackID = id
+            phase = enabled ? .writing : .recovering
+        case (.pausing, .uncertainPause(let id)):
+            playerTrackID = id
+            phase = .recovering
         case (.writing, .written(let success)): phase = success ? .settling : .recovering
         case (.settling, .settled): phase = enabled ? .restarting : .recovering
         case (.restarting, .played(let success)): phase = success ? .finished : .recovering
         case (.recovering, .played): phase = .finished
-        case (.inspecting, .timeout), (.recovering, .timeout): phase = .finished
+        case (.pausing, .timeout), (.recovering, .timeout): phase = .finished
         case (_, .timeout): phase = .recovering
         default: return false
         }

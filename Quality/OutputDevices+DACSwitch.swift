@@ -29,7 +29,7 @@ final class DACSwitchOperation {
 extension OutputDevices {
     func beginDACSwitch(_ token: DACSwitchToken<MediaTrack>, change: DeviceFormatChange,
                         scriptRate: Double?, recordResult: @escaping (Bool) -> Void) {
-        guard dacSwitch == nil, token != failedDACWrite else { return }
+        guard dacSwitch == nil, dacHistory.begin(token, formatAlreadyApplied: change.isApplied()) else { return }
         let op = DACSwitchOperation(token: token, change: change, scriptRate: scriptRate,
                                     delay: Defaults.shared.dacSettleDelay, recordResult: recordResult)
         dacSwitch = op
@@ -42,7 +42,6 @@ extension OutputDevices {
                 .resolved($0)
             } ?? .waiting
         }
-        armDACTimeout(op)
         runDACPhase(op)
     }
 
@@ -67,7 +66,12 @@ extension OutputDevices {
     }
 
     func consumesDACTrackEvent(_ track: MediaTrack, player: String?, isPlaying: Bool?) -> Bool {
-        guard let op = dacSwitch, player == op.token.player else { return false }
+        guard let op = dacSwitch else {
+            return dacHistory.consumesPlaybackEcho(track: track, generation: currentTrackGeneration,
+                                                   player: player, deviceUID: (selectedOutputDevice ?? defaultOutputDevice)?.uid,
+                                                   isPlaying: isPlaying, now: Date())
+        }
+        guard player == op.token.player else { return false }
         let current = track == op.token.track && dacContextIsCurrent(op)
         guard op.state.consumesTrackEvent(isCurrent: current, isPlaying: isPlaying) else {
             cancelDACSwitch()
@@ -77,10 +81,11 @@ extension OutputDevices {
         return true
     }
 
-    private func armDACTimeout(_ op: DACSwitchOperation) {
+    private func armDACTimeout(_ op: DACSwitchOperation, after interval: TimeInterval) {
         op.timeout?.cancel()
         let timeout = DispatchWorkItem { [weak self, weak op] in
-            guard let self, let op else { return }
+            guard let self, let op, self.dacSwitch === op else { return }
+            RateSyncLog.switching.error("[DAC] watchdog expired in \(String(describing: op.state.phase), privacy: .public) after \(interval)s")
             if op.state.phase == .pausing, let process = op.script {
                 // The child reports whether it reached the pause command
                 // before the deadline. Only that receipt authorizes recovery.
@@ -91,7 +96,7 @@ extension OutputDevices {
             self.advanceDACSwitch(op, .timeout)
         }
         op.timeout = timeout
-        processQueue.asyncAfter(deadline: .now() + 3, execute: timeout)
+        processQueue.asyncAfter(deadline: .now() + interval, execute: timeout)
     }
 
     private func advanceDACSwitch(_ op: DACSwitchOperation, _ event: DACSwitchState.Event) {
@@ -99,7 +104,6 @@ extension OutputDevices {
         let next: DACSwitchState.Event
         switch event {
         case .cancelled: next = .cancelled
-        case .identified where op.change.isApplied(): next = .skipped
         default: next = dacContextIsCurrent(op) ? event : .cancelled
         }
         // A newly attributed Atmos format can arrive while the AppleScript
@@ -111,13 +115,14 @@ extension OutputDevices {
                 trackStartedAt: currentTrackStartedAt)
         } == true
         guard op.state.advance(next, enabled: Defaults.shared.pauseBeforeSampleRateSwitch && !superseded) else { return }
-        if case .played(true) = next { op.deferredNowPlayingClear = false }
+        if case .played(true) = next {
+            op.deferredNowPlayingClear = false
+            dacHistory.didResume(op.token, at: Date())
+        }
         if op.script?.isRunning == true { op.script?.terminate() }
         op.script = nil
         if case .written(let success) = next {
-            // A rejected driver format should not interrupt the same song on
-            // every poll. A new track, generation, device or target can retry.
-            failedDACWrite = success ? nil : op.token
+            if success { dacHistory.verifiedWrite(op.token) }
             op.recordResult(success)
         }
         runDACPhase(op)
@@ -128,12 +133,12 @@ extension OutputDevices {
         RateSyncLog.switching.info("[DAC] \(op.token.player, privacy: .public) target \(op.token.sampleRate, privacy: .public) Hz: \(String(describing: phase), privacy: .public)")
         let command: DACPlaybackCommand
         switch phase {
-        case .inspecting: command = .identify
         case .pausing:
-            armDACTimeout(op) // The entire pause/write/settle/restart owns one three-second deadline.
+            armDACTimeout(op, after: DACSwitchPolicy.commandDeadline)
             command = .pause
         case .writing:
             lastDACPauseGeneration = op.token.generation
+            armDACTimeout(op, after: DACSwitchPolicy.writeThroughRestartDeadline(settleDelay: op.delay))
             applyDACFormat(op)
             return
         case .settling:
@@ -144,7 +149,7 @@ extension OutputDevices {
         case .restarting: command = .restart
         case .recovering:
             op.write?.cancel()
-            armDACTimeout(op) // Give the guarded recovery command its own deadline.
+            armDACTimeout(op, after: DACSwitchPolicy.commandDeadline)
             command = .recover
         case .finished:
             op.timeout?.cancel()
@@ -160,24 +165,14 @@ extension OutputDevices {
             return
         }
         op.script = command.run(token: op.token, playerTrackID: op.state.playerTrackID,
-                                scriptRate: op.scriptRate) { [weak self, weak op] result in
+                                scriptRate: op.scriptRate) { [weak self, weak op] event in
             self?.processQueue.async { [weak self, weak op] in
                 guard let self, let op, self.dacSwitch === op, op.state.phase == phase else { return }
-                let event: DACSwitchState.Event
-                switch command {
-                case .identify: event = .identified(result ?? "")
-                case .pause:
-                    if result == "uncertain" || (result == "ok" && op.pauseTimedOut) {
-                        event = .timeout
-                    } else {
-                        event = result == "ok" ? .paused : .skipped
-                    }
-                case .restart, .recover:
-                    // Empty output is a positive refusal (user stopped,
-                    // resumed or skipped). An execution error gets one retry.
-                    event = result == "" ? .skipped : .played(result == "ok")
+                if case .paused(let id) = event, op.pauseTimedOut {
+                    self.advanceDACSwitch(op, .uncertainPause(id))
+                } else {
+                    self.advanceDACSwitch(op, event)
                 }
-                self.advanceDACSwitch(op, event)
             }
         }
     }
@@ -190,7 +185,8 @@ extension OutputDevices {
             let applied = accepted && op.change.isApplied()
             self?.processQueue.async { [weak self] in
                 guard let self, self.dacSwitch === op, op.state.phase == .writing else { return }
-                if accepted && !applied && readbackAttempt < 5 && self.dacContextIsCurrent(op) {
+                if DACSwitchPolicy.shouldRetryReadback(accepted: accepted, applied: applied, attempt: readbackAttempt),
+                   self.dacContextIsCurrent(op) {
                     self.applyDACFormat(op, readbackAttempt: readbackAttempt + 1)
                 } else {
                     self.advanceDACSwitch(op, .written(applied))
@@ -201,7 +197,7 @@ extension OutputDevices {
         if readbackAttempt == 0 {
             dacWriteQueue.async(execute: work)
         } else {
-            dacWriteQueue.asyncAfter(deadline: .now() + 0.1, execute: work)
+            dacWriteQueue.asyncAfter(deadline: .now() + DACSwitchPolicy.readbackInterval, execute: work)
         }
     }
 }

@@ -185,7 +185,6 @@ extension OutputDevices {
 
                 switch resolution {
                 case .apply(let sampleRate):
-                    self.dacScriptRateEvidence.observe(sampleRate, generation: generation)
                     self.applyAppleMusicCurrentTrackSampleRate(
                         sampleRate,
                         expectedTrack: expectedTrack,
@@ -355,7 +354,7 @@ extension OutputDevices {
             expectedTrackID: expectedTrack.id,
             expectedTrackTitle: expectedTrack.title
         )
-        RateSyncLog.switching.info("[AM RateDecision] source=AppleScript/Decoder action=stabilityGate sampleRate=\(effectiveRate, privacy: .public) bitDepth=\(bitDepthEvidence.map { "\($0)bit" } ?? "nil", privacy: .public) atmosProbe=\(atmosProbeStatus, privacy: .public)")
+        RateSyncLog.switching.info("[AM RateDecision] source=AppleScript/Decoder action=evaluateRate sampleRate=\(effectiveRate, privacy: .public) bitDepth=\(bitDepthEvidence.map { "\($0)bit" } ?? "nil", privacy: .public) atmosProbe=\(atmosProbeStatus, privacy: .public)")
 
         let stat = CMPlayerStats.sampleRateOnly(
             sampleRate: effectiveRate,
@@ -477,7 +476,6 @@ extension OutputDevices {
                 guard let self else { return }
                 guard self.isExpectedTrackCurrent(expectedTrack, generation: generation),
                       self.isAppleMusicSource else { return }
-                self.appleMusicAtmosScannedGeneration = generation
                 self.rememberAppleMusicFormat(from: stats, for: expectedTrack)
                 self.rememberAppleMusicDecoderFormat(from: stats, for: expectedTrack)
                 if let preferredFormat = self.appleMusicFormatEvidence,

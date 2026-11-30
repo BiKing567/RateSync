@@ -53,7 +53,7 @@ class OutputDevices: ObservableObject {
     let processQueue = DispatchQueue(label: "processQueue", qos: .userInitiated)
     let dacWriteQueue = DispatchQueue(label: "com.biking.RateSync.dac-write", qos: .userInitiated)
     var dacSwitch: DACSwitchOperation?
-    var failedDACWrite: DACSwitchToken<MediaTrack>?
+    var dacHistory = DACSwitchHistory<MediaTrack>()
     var lastDACPauseGeneration: UInt64?
     var dacArbitrationCutoff: UInt64?
     
@@ -80,8 +80,6 @@ class OutputDevices: ObservableObject {
     var appleMusicLastKnownCurrentTrackSampleRate: Double?
     /// Latches a generation while its current scan or delayed retry is pending.
     var appleMusicAtmosProbeScheduledGeneration: UInt64?
-    var appleMusicAtmosScannedGeneration: UInt64?
-    var dacScriptRateEvidence = DACScriptRateEvidence()
     var appleMusicAtmosProbeCompletedGeneration: UInt64?
     var appleMusicAtmosProbeLastCompletedAt: Date?
     var appleMusicResumeRetryWorkItem: DispatchWorkItem?

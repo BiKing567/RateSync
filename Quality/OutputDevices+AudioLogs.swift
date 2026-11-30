@@ -497,11 +497,8 @@ extension OutputDevices {
             let fastGate = DACSwitchPolicy.allowsFastGate(
                 enabled: Defaults.shared.pauseBeforeSampleRateSwitch,
                 initialSoloSwitch: activePlayers.count == 1 && lastDACPauseGeneration != generation
-                    && sinceTrackChange < RateGatePolicy.standard.boundary && targetTrack.flatMap { trackAndSample[$0] } == nil,
-                player: targetBundleID, source: source, rate: sampleRate,
-                scannedForAtmos: appleMusicAtmosScannedGeneration == generation,
-                repeatedScriptRate: dacScriptRateEvidence.confirms(sampleRate, generation: generation),
-                formatEvidence: appleMusicFormatEvidence, trackID: targetTrack?.id, title: targetTrack?.title
+                    && targetTrack.flatMap { trackAndSample[$0] } == nil,
+                player: targetBundleID, source: source, rate: sampleRate
             )
             if rateDiffersFromDevice && !fastGate {
                 let alreadyConfirmedForTrack = currentTrack.map { track in
