@@ -138,6 +138,7 @@ extension OutputDevices {
         generation: UInt64,
         recursion: Bool
     ) {
+        guard dacSwitch == nil else { return }
         guard isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
         let targetTrack = expectedTrack ?? currentTrack
         let now = Date()
@@ -447,6 +448,7 @@ extension OutputDevices {
         generation: UInt64,
         recursion: Bool
     ) {
+        guard dacSwitch == nil else { return }
         guard !isMultiPlayerConflictActiveOnProcessQueue && !arbitrationTracker.isStabilizationScheduled else {
             RateSyncLog.switching.info("[MultiPlayer] active conflict or stabilization scheduled, skipping applyStats")
             return
@@ -514,11 +516,21 @@ extension OutputDevices {
             // AND (b) the same candidate has persisted across evaluations.
             // Both windows count down concurrently from the candidate's first observation.
             // Equal-rate candidates pass through untouched.
+            let hasOtherAudioSource = processes.contains {
+                $0.isRunningOutput && $0.outputDeviceIDs.contains(defaultDeviceID) && $0.bundleIdentifier != bundleID
+            }
             let sinceTrackChange = lastTrackChangeDate.map {
                 Date().timeIntervalSince($0)
             } ?? .infinity
             let rateDiffersFromDevice = defaultDevice?.nominalSampleRate != sampleRate
-            if rateDiffersFromDevice {
+            let fastGate = DACSwitchPolicy.allowsFastGate(
+                enabled: isPauseBeforeSwitchEnabledOnProcessQueue,
+                initialSoloSwitch: activePlayers.count == 1 && !hasOtherAudioSource
+                    && lastDACPauseGeneration != generation
+                    && targetTrack.flatMap { trackAndSample[$0] } == nil,
+                player: targetBundleID, source: source, rate: sampleRate
+            )
+            if rateDiffersFromDevice && !fastGate {
                 let alreadyConfirmedForTrack = currentTrack.map { track in
                     trackAndSample[track] == sampleRate
                         || (sinceTrackChange >= policy.boundary && trackDeviceMatch[track]?.sourceSampleRate == sampleRate)
@@ -665,7 +677,12 @@ extension OutputDevices {
                 // when the first read is stale data from the previous
                 // track). Leave `trackAndSample` uncached, and record the confirmed device
                 // match separately so steady-state polling stops after the settling window.
-                if !formatChanged {
+                let mode = DACSwitchPolicy.mode(
+                    enabled: isPauseBeforeSwitchEnabledOnProcessQueue,
+                    formatChanged: formatChanged,
+                    player: targetBundleID
+                )
+                if mode == .unchanged {
                     if let currentTrack = currentTrack {
                         let matchedRate = currentDeviceSampleRate ?? suitableFormat.mSampleRate
                         self.cacheConfirmedDeviceMatch(
@@ -717,19 +734,72 @@ extension OutputDevices {
                         ?? self.latestPlayerRecords[bundleID]?.trackIdentifier
                 }
 
-                self.confirmPlaybackBeforeFormatWrite(
-                    bundleID: bundleID,
-                    deviceID: defaultDeviceID,
-                    expectedTrack: targetTrack,
-                    generation: generation,
-                    sourceFormat: first,
-                    expectedTrackIdentifier: expectedTrackIdentifier,
-                    sampleRateMatchMode: sampleRateMatchMode
-                ) { [weak self] in
-                    self?.applyConfirmedFormat(
-                        suitableFormat, to: defaultDevice, sourceRate: sampleRate,
-                        sourceBitDepth: first.bitDepth, generation: generation
+                // Several HAL clients can stay open when arbitration has
+                // verified only one player. Keep the standard write path when
+                // we cannot safely attribute the silence to one client.
+                let useDACPause = (mode == .pause && activePlayers.count == 1 && !hasOtherAudioSource)
+                if useDACPause, let uid = defaultDevice.uid, let track = targetTrack {
+                    let change = DeviceFormatChange(
+                        device: defaultDevice,
+                        format: suitableFormat,
+                        writesBitDepth: isBitDepthDetectionEnabledOnProcessQueue && first.bitDepth != nil
                     )
+                    let token = DACSwitchToken(
+                        track: track,
+                        generation: generation,
+                        player: bundleID,
+                        deviceUID: uid,
+                        sampleRate: suitableFormat.mSampleRate,
+                        bitDepth: change.writesBitDepth ? Int(suitableFormat.mBitsPerChannel) : nil
+                    )
+                    let scriptRate: Double? = (source == .appleMusicCurrentTrack ? sampleRate : nil)
+                    let beginPauseSwitch: () -> Void = { [weak self] in
+                        guard let self else { return }
+                        self.beginDACSwitch(
+                            token,
+                            change: change,
+                            scriptRate: scriptRate,
+                            expectedTrackIdentifier: expectedTrackIdentifier,
+                            sampleRateMatchMode: sampleRateMatchMode
+                        ) { [weak self] success in
+                            self?.recordFormatWrite(
+                                success,
+                                change: change,
+                                source: first,
+                                currentOutputBitDepth: currentOutputBitDepth,
+                                generation: generation
+                            )
+                        }
+                    }
+                    if self.authorizingDACProbe != nil {
+                        beginPauseSwitch()
+                    } else {
+                        self.confirmPlaybackBeforeFormatWrite(
+                            bundleID: bundleID,
+                            deviceID: defaultDeviceID,
+                            expectedTrack: targetTrack,
+                            generation: generation,
+                            sourceFormat: first,
+                            expectedTrackIdentifier: expectedTrackIdentifier,
+                            sampleRateMatchMode: sampleRateMatchMode,
+                            write: beginPauseSwitch
+                        )
+                    }
+                } else {
+                    self.confirmPlaybackBeforeFormatWrite(
+                        bundleID: bundleID,
+                        deviceID: defaultDeviceID,
+                        expectedTrack: targetTrack,
+                        generation: generation,
+                        sourceFormat: first,
+                        expectedTrackIdentifier: expectedTrackIdentifier,
+                        sampleRateMatchMode: sampleRateMatchMode
+                    ) { [weak self] in
+                        self?.applyConfirmedFormat(
+                            suitableFormat, to: defaultDevice, sourceRate: sampleRate,
+                            sourceBitDepth: first.bitDepth, generation: generation
+                        )
+                    }
                 }
             }
         }

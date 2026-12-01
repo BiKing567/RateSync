@@ -149,134 +149,135 @@ extension OutputDevices {
                 )
             }
         }
-        appleMusic.fetchCurrentTrackState { [weak self] result, state in
+        let finishQuery: (AppleMusicSampleRateQueryResult, AppleMusicService.PlaybackState?) -> Void = { [weak self] result, state in
             guard let self else { return }
-            self.processQueue.async { [weak self] in
-                guard let self else { return }
-                guard AppleMusicSampleRateQueryPolicy.isCurrent(
-                    expectedQueryID: queryID,
-                    currentQueryID: self.appleMusicSampleRateQueryID
-                ) else { return }
-                guard self.isExpectedTrackCurrent(expectedTrack, generation: generation) else {
-                    RateSyncLog.switching.info("[AM CurrentTrackRate] stale AppleScript result discarded")
-                    if case .querying = self.appleMusicSampleRateState {
-                        if let lastKnown = self.appleMusicLastKnownCurrentTrackSampleRate {
-                            self.appleMusicSampleRateState = .resolved(lastKnown)
-                        } else {
-                            self.appleMusicSampleRateState = .waiting
-                        }
+            guard AppleMusicSampleRateQueryPolicy.isCurrent(
+                expectedQueryID: queryID,
+                currentQueryID: self.appleMusicSampleRateQueryID
+            ) else { return }
+            guard self.isExpectedTrackCurrent(expectedTrack, generation: generation) else {
+                RateSyncLog.switching.info("[AM CurrentTrackRate] stale AppleScript result discarded")
+                if case .querying = self.appleMusicSampleRateState {
+                    if let lastKnown = self.appleMusicLastKnownCurrentTrackSampleRate {
+                        self.appleMusicSampleRateState = .resolved(lastKnown)
+                    } else {
+                        self.appleMusicSampleRateState = .waiting
                     }
-                    return
                 }
-                guard case .querying = self.appleMusicSampleRateState else { return }
+                return
+            }
+            guard case .querying = self.appleMusicSampleRateState else { return }
 
-                let elapsed = Date().timeIntervalSince(startedAt)
-                let resolution = elapsed >= AppleMusicSampleRatePolicy.maximumWait
-                    ? AppleMusicSampleRateResolution.fallbackToLogs
-                    : AppleMusicSampleRatePolicy.resolution(for: result, elapsed: elapsed)
-                self.logAppleMusicSampleRateDecision(
-                    track: expectedTrack,
-                    elapsed: elapsed,
-                    result: result.logLabel,
-                    fallback: resolution == .fallbackToLogs
-                        ? (elapsed >= AppleMusicSampleRatePolicy.maximumWait || result == .missingValue ? "timeout" : "unavailable")
-                        : nil
-                )
+            let elapsed = Date().timeIntervalSince(startedAt)
+            let resolution = elapsed >= AppleMusicSampleRatePolicy.maximumWait
+                ? AppleMusicSampleRateResolution.fallbackToLogs
+                : AppleMusicSampleRatePolicy.resolution(for: result, elapsed: elapsed)
+            self.logAppleMusicSampleRateDecision(
+                track: expectedTrack,
+                elapsed: elapsed,
+                result: result.logLabel,
+                fallback: resolution == .fallbackToLogs
+                    ? (elapsed >= AppleMusicSampleRatePolicy.maximumWait || result == .missingValue ? "timeout" : "unavailable")
+                    : nil
+            )
 
-                switch resolution {
-                case .apply(let sampleRate):
-                    if let state, state.title != nil || state.artist != nil || state.album != nil {
-                        let expectedIdentity = PlayerTrackIdentity(
-                            title: expectedTrack.title,
-                            artist: expectedTrack.artist,
-                            album: expectedTrack.album
-                        )
-                        let liveIdentity = PlayerTrackIdentity(
-                            playerTrackID: state.trackIdentifier,
-                            title: state.title,
-                            artist: state.artist,
-                            album: state.album
-                        )
-                        guard PlayerTrackIdentity.matches(
-                            expected: expectedIdentity,
-                            live: liveIdentity,
-                            sampleRateMatchMode: .ignore
-                        ) else {
-                            RateSyncLog.switching.info("[AM CurrentTrackRate] AppleScript returned metadata for a different track, retrying shortly")
-                            self.appleMusicSampleRateState = .waiting
-                            if case .retry(let delay) = AppleMusicSampleRatePolicy.resolution(for: .missingValue, elapsed: elapsed) {
-                                self.processQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                                    guard let self,
-                                          AppleMusicSampleRateQueryPolicy.isCurrent(
-                                              expectedQueryID: queryID,
-                                              currentQueryID: self.appleMusicSampleRateQueryID
-                                          ),
-                                          self.isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
-                                    self.switchLatestSampleRate(for: expectedTrack, recursion: true, generation: generation)
-                                }
-                            } else if !self.preserveAppleMusicCurrentTrackRateOrFallback(
-                                expectedTrack: expectedTrack,
-                                generation: generation,
-                                recursion: true
-                            ) {
-                                self.appleMusicSampleRateState = .fallbackToLogs
-                                self.runAppleMusicLogFallback(
-                                    expectedTrack: expectedTrack,
-                                    generation: generation,
-                                    recursion: true
-                                )
+            switch resolution {
+            case .apply(let sampleRate):
+                if let state, state.title != nil || state.artist != nil || state.album != nil {
+                    let expectedIdentity = PlayerTrackIdentity(
+                        title: expectedTrack.title,
+                        artist: expectedTrack.artist,
+                        album: expectedTrack.album
+                    )
+                    let liveIdentity = PlayerTrackIdentity(
+                        playerTrackID: state.trackIdentifier,
+                        title: state.title,
+                        artist: state.artist,
+                        album: state.album
+                    )
+                    guard PlayerTrackIdentity.matches(
+                        expected: expectedIdentity,
+                        live: liveIdentity,
+                        sampleRateMatchMode: .ignore
+                    ) else {
+                        RateSyncLog.switching.info("[AM CurrentTrackRate] AppleScript returned metadata for a different track, retrying shortly")
+                        self.appleMusicSampleRateState = .waiting
+                        if case .retry(let delay) = AppleMusicSampleRatePolicy.resolution(for: .missingValue, elapsed: elapsed) {
+                            self.processQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                                guard let self,
+                                      AppleMusicSampleRateQueryPolicy.isCurrent(
+                                          expectedQueryID: queryID,
+                                          currentQueryID: self.appleMusicSampleRateQueryID
+                                      ),
+                                      self.isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
+                                self.switchLatestSampleRate(for: expectedTrack, recursion: true, generation: generation)
                             }
-                            return
-                        }
-                    }
-                    self.appleMusicRateBoundTrack = (
-                        generation: generation,
-                        trackIdentifier: state?.trackIdentifier,
-                        sampleRate: sampleRate
-                    )
-                    if let trackID = state?.trackIdentifier {
-                        self.confirmedPlayerTrackIdentifiers[PlayerProfile.appleMusic.bundleIdentifier] = trackID
-                    }
-                    self.applyAppleMusicCurrentTrackSampleRate(
-                        sampleRate,
-                        expectedTrack: expectedTrack,
-                        generation: generation,
-                        recursion: recursion
-                    )
-                case .retry(let delay):
-                    self.appleMusicSampleRateState = .waiting
-                    self.processQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        guard let self,
-                              AppleMusicSampleRateQueryPolicy.isCurrent(
-                                  expectedQueryID: queryID,
-                                  currentQueryID: self.appleMusicSampleRateQueryID
-                              ),
-                              self.isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
-                        self.switchLatestSampleRate(for: expectedTrack, recursion: true, generation: generation)
-                    }
-                case .fallbackToLogs:
-                    if !self.preserveAppleMusicCurrentTrackRateOrFallback(
-                        expectedTrack: expectedTrack,
-                        generation: generation,
-                        recursion: true
-                    ) {
-                        self.appleMusicSampleRateState = .fallbackToLogs
-                        self.runAppleMusicLogFallback(
+                        } else if !self.preserveAppleMusicCurrentTrackRateOrFallback(
                             expectedTrack: expectedTrack,
                             generation: generation,
                             recursion: true
-                        )
+                        ) {
+                            self.appleMusicSampleRateState = .fallbackToLogs
+                            self.runAppleMusicLogFallback(
+                                expectedTrack: expectedTrack,
+                                generation: generation,
+                                recursion: true
+                            )
+                        }
+                        return
                     }
-                case .noPlayback:
-                    self.appleMusicRateBoundTrack = nil
-                    self.appleMusicSampleRateState = .notPlaying
-                    self.appleMusicSampleRateWaitStartedAt = nil
-                    self.scheduleAppleMusicResumeCheck(
+                }
+                self.appleMusicRateBoundTrack = (
+                    generation: generation,
+                    trackIdentifier: state?.trackIdentifier,
+                    sampleRate: sampleRate
+                )
+                if let trackID = state?.trackIdentifier {
+                    self.confirmedPlayerTrackIdentifiers[PlayerProfile.appleMusic.bundleIdentifier] = trackID
+                }
+                self.applyAppleMusicCurrentTrackSampleRate(
+                    sampleRate,
+                    expectedTrack: expectedTrack,
+                    generation: generation,
+                    recursion: recursion
+                )
+            case .retry(let delay):
+                self.appleMusicSampleRateState = .waiting
+                self.processQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self,
+                          AppleMusicSampleRateQueryPolicy.isCurrent(
+                              expectedQueryID: queryID,
+                              currentQueryID: self.appleMusicSampleRateQueryID
+                          ),
+                          self.isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
+                    self.switchLatestSampleRate(for: expectedTrack, recursion: true, generation: generation)
+                }
+            case .fallbackToLogs:
+                if !self.preserveAppleMusicCurrentTrackRateOrFallback(
+                    expectedTrack: expectedTrack,
+                    generation: generation,
+                    recursion: true
+                ) {
+                    self.appleMusicSampleRateState = .fallbackToLogs
+                    self.runAppleMusicLogFallback(
                         expectedTrack: expectedTrack,
-                        generation: generation
+                        generation: generation,
+                        recursion: true
                     )
                 }
+            case .noPlayback:
+                self.appleMusicRateBoundTrack = nil
+                self.appleMusicSampleRateState = .notPlaying
+                self.appleMusicSampleRateWaitStartedAt = nil
+                self.scheduleAppleMusicResumeCheck(
+                    expectedTrack: expectedTrack,
+                    generation: generation
+                )
             }
+        }
+        if queryInitialDACRate(track: expectedTrack, generation: generation, finish: finishQuery) { return }
+        appleMusic.fetchCurrentTrackState { [weak self] result, state in
+            self?.processQueue.async { finishQuery(result, state) }
         }
     }
 
@@ -407,7 +408,7 @@ extension OutputDevices {
             expectedTrackID: expectedTrack.id,
             expectedTrackTitle: expectedTrack.title
         )
-        RateSyncLog.switching.info("[AM RateDecision] source=AppleScript/Decoder action=stabilityGate sampleRate=\(effectiveRate, privacy: .public) bitDepth=\(bitDepthEvidence.map { "\($0)bit" } ?? "nil", privacy: .public) atmosProbe=\(atmosProbeStatus, privacy: .public)")
+        RateSyncLog.switching.info("[AM RateDecision] source=AppleScript/Decoder action=evaluateRate sampleRate=\(effectiveRate, privacy: .public) bitDepth=\(bitDepthEvidence.map { "\($0)bit" } ?? "nil", privacy: .public) atmosProbe=\(atmosProbeStatus, privacy: .public)")
 
         let stat = CMPlayerStats.sampleRateOnly(
             sampleRate: effectiveRate,

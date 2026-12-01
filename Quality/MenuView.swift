@@ -40,6 +40,15 @@ struct MenuView: View {
             }
 
             Menu {
+                Toggle("Pause Before Switching (External DAC)", isOn: $defaults.pauseBeforeSampleRateSwitch)
+                if defaults.pauseBeforeSampleRateSwitch {
+                    Picker("DAC Settle Delay", selection: $defaults.dacSettleDelay) {
+                        ForEach(Defaults.dacSettleDelays, id: \.self) { delay in
+                            Text("\(delay, specifier: "%.1f") s").tag(delay)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
                 Toggle(isOn: $defaults.autoEQEnabled) {
                     Text("Auto EQ by Genre (Apple Music)", comment: "Menu toggle: auto-switch Apple Music EQ preset by genre")
                 }

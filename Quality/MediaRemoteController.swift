@@ -49,11 +49,15 @@ class MediaRemoteController {
             }
             return
         }
-
         guard let pid = trackInfo.payload.PID, pid > 0 else { return }
         guard let bundleID = trackInfo.payload.bundleIdentifier
-                ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
-              PlayerProfile.registeredBundleIdentifiers.contains(bundleID) else {
+                ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else {
+            return
+        }
+        guard PlayerProfile.registeredBundleIdentifiers.contains(bundleID) else {
+            if trackInfo.payload.isPlaying == true {
+                outputDevices?.externalPlaybackDidBecomeActive()
+            }
             return
         }
 

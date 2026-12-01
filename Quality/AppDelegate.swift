@@ -44,6 +44,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         checkPermissions()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let outputDevices else { return .terminateNow }
+        let reply = OneShotCompletion<Void> { _ in
+            DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }
+        }
+        outputDevices.prepareDACForTermination { reply.complete(()) }
+        // A player can be unresponsive during logout. An unacknowledged
+        // restore remains journaled and is retried at the next launch.
+        DispatchQueue.main.asyncAfter(deadline: .now() + DACSwitchPolicy.terminationDeadline) { reply.complete(()) }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         if RateSyncDiagnosticLogging.localFileEnabled {
             LocalDiagnosticLog.shared.flush()

@@ -28,6 +28,12 @@ extension OutputDevices {
             if let updatedDefaultDevice {
                 self.activeDefaultOutputDevice = updatedDefaultDevice
             }
+            if let op = self.dacSwitch {
+                // A change to the system default leaves a manually selected
+                // DAC in control, and should not invalidate its generation.
+                if self.dacContextIsCurrent(op) { return }
+                self.cancelDACSwitch()
+            }
             self.refreshCurrentOutputFormat()
             self.cancelRetryTimer()
             self.currentTrackGeneration &+= 1
@@ -150,12 +156,77 @@ extension OutputDevices {
         let supportedRates = device.nominalSampleRates ?? []
         return AudioFormatSelector.expandRangedFormats(rangedFormats, supportedSampleRates: supportedRates)
     }
-    
+
     func setFormats(device: AudioDevice?, format: AudioStreamBasicDescription?) {
         guard let device, let format else { return }
         let streams = device.streams(scope: .output)
         if streams?.first?.physicalFormat != format {
             streams?.first?.physicalFormat = format
+        }
+    }
+
+    func recordFormatWrite(_ applySucceeded: Bool, change: DeviceFormatChange, source first: CMPlayerStats,
+                           currentOutputBitDepth: Int?, generation: UInt64) {
+        let defaultDevice = change.device
+        let suitableFormat = change.format
+        let sampleRate = first.sampleRate
+        if !applySucceeded {
+            if let currentTrack = currentTrack {
+                self.trackDeviceMatch.removeValue(forKey: currentTrack)
+                self.trackAndSample.removeValue(forKey: currentTrack)
+                self.trackAndBitDepth.removeValue(forKey: currentTrack)
+                self.trackLockedDeviceUID.removeValue(forKey: currentTrack)
+            }
+            let streams = defaultDevice.streams(scope: .output)
+            let currentStreamFormat = streams?.first?.physicalFormat
+            let fallback = DeviceFormatVerification.fallbackStateOnFailure(
+                nominalRate: defaultDevice.nominalSampleRate,
+                streamPhysicalFormat: currentStreamFormat,
+                currentOutputBitDepth: currentOutputBitDepth,
+                previousSampleRate: previousSampleRate,
+                previousBitDepth: previousBitDepth
+            )
+            RateSyncLog.switching.error("Device '\(defaultDevice.name, privacy: .public)' rejected format target=(\(suitableFormat.mSampleRate, privacy: .public) Hz, \(suitableFormat.mBitsPerChannel, privacy: .public) bit) nominal=(\(defaultDevice.nominalSampleRate ?? -1, privacy: .public) Hz)")
+            if let fallbackRate = fallback.sampleRate {
+                self.updateSampleRate(
+                    fallbackRate,
+                    bitDepth: fallback.bitDepth,
+                    runUserScript: false,
+                    preserveCandidate: true
+                )
+            } else {
+                self.previousSampleRate = nil
+                self.previousBitDepth = fallback.bitDepth
+            }
+            self.pendingCandidate = RateGateDecisionPolicy.CandidateTracking(
+                rate: suitableFormat.mSampleRate,
+                generation: generation,
+                firstSeen: Date()
+            )
+            return
+        }
+
+        let postApplyReadBackBitDepth = defaultDevice.streams(scope: .output)?.first?.physicalFormat
+            .map { Int($0.mBitsPerChannel) }
+            .flatMap { $0 > 0 ? $0 : nil }
+        let finalAppliedBitDepth = DeviceFormatVerification.resolveAppliedBitDepth(
+            isBitDepthDetectionEnabled: isBitDepthDetectionEnabledOnProcessQueue,
+            sourceReportedBitDepth: first.bitDepth,
+            targetBitDepth: suitableFormat.mBitsPerChannel,
+            readBackBitDepth: postApplyReadBackBitDepth,
+            currentOutputBitDepth: currentOutputBitDepth,
+            previousBitDepth: previousBitDepth
+        )
+        self.updateSampleRate(suitableFormat.mSampleRate, bitDepth: finalAppliedBitDepth, runUserScript: true)
+        if let currentTrack = currentTrack {
+            self.cacheTrackResult(
+                currentTrack,
+                deviceUID: defaultDevice.uid,
+                sampleRate: suitableFormat.mSampleRate,
+                bitDepth: finalAppliedBitDepth,
+                sourceSampleRate: sampleRate,
+                sourceBitDepth: first.bitDepth
+            )
         }
     }
     
@@ -183,4 +254,37 @@ extension OutputDevices {
         }
     }
 
+}
+
+/// All CoreAudio access for a write uses the device and format selected before
+/// pausing. Bookkeeping stays on processQueue after the result is validated.
+struct DeviceFormatChange {
+    let device: AudioDevice
+    let format: AudioStreamBasicDescription
+    let writesBitDepth: Bool
+
+    func apply() -> Bool {
+        write() && isApplied()
+    }
+
+    func write() -> Bool {
+        if writesBitDepth {
+            guard let stream = device.streams(scope: .output)?.first else { return false }
+            if stream.physicalFormat != format { stream.physicalFormat = format }
+            return true
+        }
+        return device.setNominalSampleRate(format.mSampleRate)
+    }
+
+    func isApplied() -> Bool {
+        if writesBitDepth {
+            return DeviceFormatVerification.isPhysicalFormatApplied(
+                targetRate: format.mSampleRate, targetBitDepth: format.mBitsPerChannel,
+                streamPhysicalFormat: device.streams(scope: .output)?.first?.physicalFormat,
+                nominalRate: device.nominalSampleRate
+            )
+        }
+        return DeviceFormatVerification.isSampleRateApplied(targetRate: format.mSampleRate,
+                                                          nominalRate: device.nominalSampleRate, rateSetOk: true)
+    }
 }

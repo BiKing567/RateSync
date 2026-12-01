@@ -27,12 +27,14 @@ extension OutputDevices {
     }
 
     func handlePlayerPauseOrStop(_ trackInfo: TrackInfo, eventDate: Date?) {
+        let newMediaTrack = MediaTrack(trackInfo: trackInfo)
+        if consumesDACTrackEvent(newMediaTrack, player: Self.resolveBundleIdentifier(track: newMediaTrack),
+                                 isPlaying: false) { return }
         // A pause/stop revokes every in-flight format write, including work
         // that belongs to a different player but is still queued on the
         // serial process queue.
         self.invalidatePendingFormatWrites(reason: "current player paused or stopped")
 
-        let newMediaTrack = MediaTrack(trackInfo: trackInfo)
         let trackChanged = (self.currentTrack != newMediaTrack)
 
         let isAppleMusic = (trackInfo.payload.bundleIdentifier ?? self.currentTrack.flatMap { Self.resolveBundleIdentifier(track: $0) }) == PlayerProfile.appleMusic.bundleIdentifier
@@ -99,11 +101,16 @@ extension OutputDevices {
         processQueue.async { [weak self] in
             guard let self else { return }
 
+            let newMediaTrack = MediaTrack(trackInfo: trackInfo)
+            if let op = self.dacSwitch, op.token.player != bundleID, trackInfo.payload.isPlaying == true {
+                self.cancelDACSwitch()
+            }
+            if self.consumesDACTrackEvent(newMediaTrack, player: bundleID,
+                                          isPlaying: trackInfo.payload.isPlaying) { return }
             let previousRecord = self.latestPlayerRecords[bundleID]
             let previousRecordTrack = previousRecord.map { MediaTrack(trackInfo: $0.trackInfo) }
             self.latestPlayerRecords[bundleID] = record
 
-            let newMediaTrack = MediaTrack(trackInfo: trackInfo)
             let isSameSong = (previousRecordTrack == newMediaTrack)
                 && (self.lastTrackChangeDatesByPlayer[bundleID] != nil)
 
@@ -212,6 +219,17 @@ extension OutputDevices {
         requiresLiveEvidence: Bool = false,
         fromSteadyStatePolling: Bool = false
     ) {
+        if let op = dacSwitch {
+            if dacContextIsCurrent(op, processes: processes) { return }
+            cancelDACSwitch()
+        }
+        // HAL can still report silence just after Music acknowledges play.
+        // Preserve the generation (and its write/failure record) until output
+        // returns. A pause event, takeover or changed device retains authority.
+        if activeOutputPlayers.isEmpty, dacHistory.awaitingPlaybackEcho(
+            track: currentTrack, generation: currentTrackGeneration, player: Self.resolveBundleIdentifier(track: currentTrack),
+            deviceUID: self.controlledOutputDevice?.uid, now: Date()
+        ) { return }
         let evaluatedAt = Date()
         let outputPIDs = PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: processes, on: controlledDeviceID)
         let outputChanged = self.arbitrationEvaluatedDeviceID == controlledDeviceID
@@ -293,6 +311,10 @@ extension OutputDevices {
 
         group.notify(queue: self.processQueue) { [weak self] in
             guard let self else { return }
+            guard self.dacSwitch == nil else { return }
+            // A query begun before the internal pause can outlive the whole
+            // transaction. Its result must not refresh playback authority.
+            if let cutoff = self.dacArbitrationCutoff, queryGen < cutoff { return }
             // Stale query guard: must match the query generation recorded at start
             guard self.arbitrationTracker.isQueryResultValid(queryGen: queryGen) else {
                 RateSyncLog.switching.info("[MultiPlayer] stale query result generation \(queryGen) vs current \(self.arbitrationTracker.queryGeneration), discarded")

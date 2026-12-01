@@ -68,6 +68,7 @@ final class OutputDevices {
 
     func clearNowPlayingTrack() { events.put("clear") }
     func evaluateMultiPlayerActivity() {}
+    func externalPlaybackDidBecomeActive() {}
 
     func playerTrackInfoDidChange(_ track: TrackInfo, bundleIdentifier: String?, eventDate: Date?) {
         events.put("\(bundleIdentifier ?? "?"):\(track.payload.title ?? "?"):\(String(describing: track.payload.isPlaying))")
