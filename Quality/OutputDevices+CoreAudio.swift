@@ -16,9 +16,18 @@ extension OutputDevices {
         }
     }
 
-    func outputDeviceDidChange() {
+    func outputDeviceDidChange(
+        updatedSelectedDevice: AudioDevice?? = nil,
+        updatedDefaultDevice: AudioDevice?? = nil
+    ) {
         processQueue.async { [weak self] in
             guard let self else { return }
+            if let updatedSelectedDevice {
+                self.activeSelectedOutputDevice = updatedSelectedDevice
+            }
+            if let updatedDefaultDevice {
+                self.activeDefaultOutputDevice = updatedDefaultDevice
+            }
             if let op = self.dacSwitch {
                 // A change to the system default leaves a manually selected
                 // DAC in control, and should not invalidate its generation.
@@ -29,10 +38,12 @@ extension OutputDevices {
             self.cancelRetryTimer()
             self.currentTrackGeneration &+= 1
             self.pendingCandidate = nil
+            self.pendingFormatWriteCheck = nil
             self.arbitrationTracker.resetConflict()
-            self.isMultiPlayerConflictActive = false
+            self.setMultiPlayerConflictActive(false)
             self.isArbitrationPending = false
             self.arbitrationConfirmedSinglePlayer = nil
+            self.arbitrationEvaluatedAt = nil
             self.multiPlayerStabilizationWorkItem?.cancel()
             self.multiPlayerStabilizationWorkItem = nil
             // Preserve the current track's verified format evidence across output device
@@ -46,7 +57,7 @@ extension OutputDevices {
                 }
             }
 
-            let controlledDevice = self.selectedOutputDevice ?? self.defaultOutputDevice
+            let controlledDevice = self.controlledOutputDevice
             guard let controlledDeviceID = controlledDevice?.id else { return }
 
             let processes = self.audioProcessMonitor.currentAudioProcesses()
@@ -61,18 +72,11 @@ extension OutputDevices {
                 return
             }
 
-            if activeOutputPlayers.count == 1,
-               let activePlayer = activeOutputPlayers.first,
-               let currentTrack = self.currentTrack,
-               Self.resolveBundleIdentifier(track: currentTrack) == activePlayer,
-               self.isPlayerEffectivelyPlaying(activePlayer) {
-                self.switchLatestSampleRate(for: currentTrack, generation: self.currentTrackGeneration)
-            }
-
             self.evaluateMultiPlayerActivityInternal(
                 controlledDeviceID: controlledDeviceID,
                 processes: processes,
-                activeOutputPlayers: activeOutputPlayers
+                activeOutputPlayers: activeOutputPlayers,
+                requiresLiveEvidence: activeOutputPlayers.count == 1
             )
         }
     }
@@ -107,12 +111,12 @@ extension OutputDevices {
             currentDeviceUID: device?.uid,
             currentDeviceSampleRate: device?.nominalSampleRate,
             currentDeviceBitDepth: currentBitDepth,
-            enableBitDepthDetection: enableBitDepthDetection
+            enableBitDepthDetection: isBitDepthDetectionEnabledOnProcessQueue
         )
     }
 
     func refreshCurrentOutputFormat() {
-        let device = selectedOutputDevice ?? defaultOutputDevice
+        let device = controlledOutputDevice
         guard let sampleRate = device?.nominalSampleRate,
               sampleRate.isFinite,
               sampleRate > 0 else {
@@ -152,7 +156,15 @@ extension OutputDevices {
         let supportedRates = device.nominalSampleRates ?? []
         return AudioFormatSelector.expandRangedFormats(rangedFormats, supportedSampleRates: supportedRates)
     }
-    
+
+    func setFormats(device: AudioDevice?, format: AudioStreamBasicDescription?) {
+        guard let device, let format else { return }
+        let streams = device.streams(scope: .output)
+        if streams?.first?.physicalFormat != format {
+            streams?.first?.physicalFormat = format
+        }
+    }
+
     func recordFormatWrite(_ applySucceeded: Bool, change: DeviceFormatChange, source first: CMPlayerStats,
                            currentOutputBitDepth: Int?, generation: UInt64) {
         let defaultDevice = change.device
@@ -198,7 +210,7 @@ extension OutputDevices {
             .map { Int($0.mBitsPerChannel) }
             .flatMap { $0 > 0 ? $0 : nil }
         let finalAppliedBitDepth = DeviceFormatVerification.resolveAppliedBitDepth(
-            isBitDepthDetectionEnabled: enableBitDepthDetection,
+            isBitDepthDetectionEnabled: isBitDepthDetectionEnabledOnProcessQueue,
             sourceReportedBitDepth: first.bitDepth,
             targetBitDepth: suitableFormat.mBitsPerChannel,
             readBackBitDepth: postApplyReadBackBitDepth,
@@ -231,7 +243,8 @@ extension OutputDevices {
         self.previousBitDepth = bitDepth
         RateSyncWidgetConfiguration.saveAudioFormat(sampleRate: sampleRate, bitDepth: bitDepth)
         reloadWidgetTimeline(reason: "RateSync applied format")
-        DispatchQueue.main.async { [self] in
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             let readableSampleRate = sampleRate / 1000
             self.currentSampleRate = readableSampleRate
             self.currentBitDepth = bitDepth

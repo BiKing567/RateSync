@@ -6,190 +6,100 @@
 //
 
 import Cocoa
-import Combine
+import Foundation
 import OSLog
 import MediaRemoteAdapter
 
 class MediaRemoteController {
-    
+    typealias DirectTrackVerifier = (
+        _ bundleIdentifier: String,
+        _ expectedPID: pid_t,
+        _ completion: @escaping (TrackInfo?) -> Void
+    ) -> Void
+
     private let controller: MediaController
     private let stateQueue = DispatchQueue(label: "MediaRemoteController.state")
-    // MediaRemote emits 2-5x duplicate bursts per track change; suppress
-    // those so delivery is immediate without re-triggering the pipeline.
-    // Store only the compact TrackEventIdentity (which hashes artwork instead
-    // of retaining the full Base64 string) so multi-megabyte artwork is freed immediately.
+    private weak var outputDevices: OutputDevices?
+    private let directTrackVerifier: DirectTrackVerifier?
+    private var generation = 0
+    private var latestGenerationByBundleID: [String: Int] = [:]
     private var lastDeliveredIdentity: TrackEventIdentity?
     private var lastDeliveredAt: Date?
-    private var currentSource: SourceIdentity?
-    private var sourceLastSeen: [String: Date] = [:]
-    private var eventGeneration = 0
-    private var defaultsCancellables = Set<AnyCancellable>()
-    private var lockExpiryWorkItem: DispatchWorkItem?
-    private weak var outputDevices: OutputDevices?
 
-    private struct IncomingEvent {
-        let trackInfo: TrackInfo?
-        let source: SourceIdentity?
-    }
-    private let pendingEventCoalescer = PendingTrackEventCoalescer<IncomingEvent>()
-    private let pendingCoalescersLock = NSLock()
-    private var pendingCoalescersByBundleID: [String: PendingTrackEventCoalescer<IncomingEvent>] = [:]
-
-    private struct SourceIdentity: Equatable {
-        let key: String
-        let bundleIdentifier: String?
-        let processID: pid_t?
-    }
-    
-    init(outputDevices: OutputDevices) {
+    init(outputDevices: OutputDevices, directTrackVerifier: DirectTrackVerifier? = nil) {
         self.outputDevices = outputDevices
+        self.directTrackVerifier = directTrackVerifier
         let controller = MediaController()
         self.controller = controller
+        controller.onTrackInfoReceived = { [weak self] trackInfo in
+            self?.handleNotification(trackInfo)
+        }
         controller.startListening()
-        
-        controller.onTrackInfoReceived = { [weak self, weak outputDevices] trackInfo in
-            self?.handle(trackInfo, outputDevices: outputDevices)
-        }
     }
 
-    func handleIncomingTrackInfoForTesting(_ trackInfo: TrackInfo?, outputDevices: OutputDevices? = nil) {
-        handle(trackInfo, outputDevices: outputDevices)
-    }
-
-    private func handle(_ trackInfo: TrackInfo?, outputDevices: OutputDevices? = nil) {
-        if let target = outputDevices {
-            self.outputDevices = target
-        }
+    private func handleNotification(_ trackInfo: TrackInfo?) {
         guard let trackInfo else {
-            self.outputDevices?.clearNowPlayingTrack()
-            self.outputDevices?.evaluateMultiPlayerActivity()
+            stateQueue.async { [weak self] in
+                guard let self else { return }
+                self.latestGenerationByBundleID.removeAll()
+                self.lastDeliveredIdentity = nil
+                self.lastDeliveredAt = nil
+                self.outputDevices?.clearNowPlayingTrack()
+                self.outputDevices?.evaluateMultiPlayerActivity()
+            }
             return
         }
-        let source = Self.sourceIdentity(for: trackInfo, preferredBundleIdentifier: nil)
-        guard let bundleID = source.bundleIdentifier else { return }
+        guard let pid = trackInfo.payload.PID, pid > 0 else { return }
+        guard let bundleID = trackInfo.payload.bundleIdentifier
+                ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else {
+            return
+        }
         guard PlayerProfile.registeredBundleIdentifiers.contains(bundleID) else {
             if trackInfo.payload.isPlaying == true {
-                self.outputDevices?.processQueue.async { [weak target = self.outputDevices] in
-                    target?.cancelDACSwitch()
-                }
+                outputDevices?.externalPlaybackDidBecomeActive()
             }
             return
         }
 
-        let incoming = IncomingEvent(trackInfo: trackInfo, source: source)
-        let coalescer: PendingTrackEventCoalescer<IncomingEvent> = {
-            pendingCoalescersLock.lock()
-            defer { pendingCoalescersLock.unlock() }
-            if let existing = pendingCoalescersByBundleID[bundleID] {
-                return existing
-            }
-            let c = PendingTrackEventCoalescer<IncomingEvent>()
-            pendingCoalescersByBundleID[bundleID] = c
-            return c
-        }()
-
-        guard coalescer.enqueue(incoming, shouldOverwrite: { _, _ in true }) else {
-            return
-        }
+        let receivedAt = Date()
         stateQueue.async { [weak self] in
-            self?.drainPendingEvents()
-        }
-    }
+            guard let self else { return }
+            self.generation &+= 1
+            let generation = self.generation
+            self.latestGenerationByBundleID[bundleID] = generation
 
-    private func shouldAcceptTrackInfoBeforeEnqueue(_ trackInfo: TrackInfo?, source: SourceIdentity?) -> Bool {
-        guard let source, let bundleIdentifier = source.bundleIdentifier else { return false }
-        return PlayerProfile.registeredBundleIdentifiers.contains(bundleIdentifier)
-    }
-
-    private func drainPendingEvents() {
-        while let action = pendingEventCoalescer.takeNextAction() {
-            autoreleasepool {
-                switch action {
-                case .clear:
-                    self.eventGeneration += 1
-                    self.resetStateOnQueue()
-                    self.outputDevices?.clearNowPlayingTrack()
-                case .clearThenEvent(let incoming):
-                    self.eventGeneration += 1
-                    self.resetStateOnQueue()
-                    self.outputDevices?.clearNowPlayingTrack()
-                    self.processTrackInfoOnQueue(incoming.trackInfo, outputDevices: self.outputDevices)
-                case .resetArbitration:
-                    self.eventGeneration += 1
-                    self.resetStateOnQueue()
-                case .resetArbitrationThenEvent(let incoming):
-                    self.eventGeneration += 1
-                    self.resetStateOnQueue()
-                    self.processTrackInfoOnQueue(incoming.trackInfo, outputDevices: self.outputDevices)
-                case .event(let incoming):
-                    self.processTrackInfoOnQueue(incoming.trackInfo, outputDevices: self.outputDevices)
+            // The adapter can attach the notification's PID to metadata read
+            // after the active source changed. Use the PID-bracketed global
+            // re-read when it matches; otherwise ask the target player directly
+            // when a verifier is configured instead of trusting the notification.
+            MediaRemoteSampleRateProbe.fetchNowPlayingInfo(includeArtwork: true) { [weak self] snapshot in
+                guard let self else { return }
+                if let snapshot,
+                   snapshot.payload.PID == pid,
+                   snapshot.payload.bundleIdentifier == bundleID,
+                   let title = snapshot.payload.title, !title.isEmpty {
+                    self.stateQueue.async { [weak self] in
+                        guard let self, self.latestGenerationByBundleID[bundleID] == generation else { return }
+                        self.deliver(snapshot, bundleID: bundleID, receivedAt: receivedAt)
+                    }
+                    return
                 }
-            }
-        }
-
-        let playerCoalescers: [PendingTrackEventCoalescer<IncomingEvent>] = {
-            pendingCoalescersLock.lock()
-            defer { pendingCoalescersLock.unlock() }
-            return Array(pendingCoalescersByBundleID.values)
-        }()
-
-        for coalescer in playerCoalescers {
-            while let action = coalescer.takeNextAction() {
-                autoreleasepool {
-                    switch action {
-                    case .clear:
-                        self.eventGeneration += 1
-                        self.resetStateOnQueue()
-                        self.outputDevices?.clearNowPlayingTrack()
-                    case .clearThenEvent(let incoming):
-                        self.eventGeneration += 1
-                        self.resetStateOnQueue()
-                        self.outputDevices?.clearNowPlayingTrack()
-                        self.processTrackInfoOnQueue(incoming.trackInfo, outputDevices: self.outputDevices)
-                    case .resetArbitration:
-                        self.eventGeneration += 1
-                        self.resetStateOnQueue()
-                    case .resetArbitrationThenEvent(let incoming):
-                        self.eventGeneration += 1
-                        self.resetStateOnQueue()
-                        self.processTrackInfoOnQueue(incoming.trackInfo, outputDevices: self.outputDevices)
-                    case .event(let incoming):
-                        self.processTrackInfoOnQueue(incoming.trackInfo, outputDevices: self.outputDevices)
+                guard let directTrackVerifier = self.directTrackVerifier else { return }
+                directTrackVerifier(bundleID, pid) { [weak self] directSnapshot in
+                    guard let self, let directSnapshot,
+                          directSnapshot.payload.PID == pid,
+                          directSnapshot.payload.bundleIdentifier == bundleID,
+                          let title = directSnapshot.payload.title, !title.isEmpty else { return }
+                    self.stateQueue.async { [weak self] in
+                        guard let self, self.latestGenerationByBundleID[bundleID] == generation else { return }
+                        self.deliver(directSnapshot, bundleID: bundleID, receivedAt: receivedAt)
                     }
                 }
             }
         }
     }
 
-    private func processTrackInfoOnQueue(_ trackInfo: TrackInfo?, outputDevices: OutputDevices?) {
-        self.eventGeneration += 1
-
-        guard let trackInfo else {
-            self.resetStateOnQueue()
-            outputDevices?.reevaluateNowPlaying()
-            return
-        }
-
-        let source = Self.sourceIdentity(
-            for: trackInfo,
-            preferredBundleIdentifier: nil
-        )
-        guard let bundleID = source.bundleIdentifier,
-              PlayerProfile.registeredBundleIdentifiers.contains(bundleID) else {
-            return
-        }
-
-        let receivedAt = Date()
-        self.sourceLastSeen[source.key] = receivedAt
-        self.deliver(trackInfo, source: source, receivedAt: receivedAt, outputDevices: outputDevices)
-    }
-
-    private func deliver(
-        _ trackInfo: TrackInfo,
-        source: SourceIdentity,
-        receivedAt: Date,
-        outputDevices: OutputDevices?
-    ) {
+    private func deliver(_ trackInfo: TrackInfo, bundleID: String, receivedAt: Date) {
         let currentIdentity = Self.eventIdentity(trackInfo)
         guard !TrackEventIdentity.shouldSuppressDuplicate(
             previous: lastDeliveredIdentity,
@@ -199,36 +109,10 @@ class MediaRemoteController {
         ) else { return }
         lastDeliveredIdentity = currentIdentity
         lastDeliveredAt = receivedAt
-        currentSource = source
-        RateSyncLog.switching.info("[Takeover] accepted \(trackInfo.payload.uniqueIdentifier) from \(source.bundleIdentifier ?? "unknown", privacy: .public)")
-        outputDevices?.playerTrackInfoDidChange(trackInfo, bundleIdentifier: source.bundleIdentifier, eventDate: receivedAt)
+        RateSyncLog.switching.info("[Takeover] accepted \(trackInfo.payload.uniqueIdentifier) from \(bundleID, privacy: .public)")
+        outputDevices?.playerTrackInfoDidChange(trackInfo, bundleIdentifier: bundleID, eventDate: receivedAt)
     }
 
-    private func pruneInactiveSources(now: Date) {
-        sourceLastSeen = sourceLastSeen.filter {
-            now.timeIntervalSince($0.value) <= PlayerTakeoverPolicy.defaultActivityWindow
-        }
-    }
-
-    private func resetStateOnQueue() {
-        lastDeliveredIdentity = nil
-        lastDeliveredAt = nil
-        currentSource = nil
-        sourceLastSeen.removeAll()
-    }
-
-    private func resetArbitrationState() {
-        guard pendingEventCoalescer.enqueueResetArbitration() else {
-            return
-        }
-        stateQueue.async { [weak self] in
-            self?.drainPendingEvents()
-        }
-    }
-
-    /// `TrackInfo` is not `Equatable`; compare the identity fields and the
-    /// MediaRemote snapshot timestamp. The timestamp distinguishes a replay
-    /// of the same metadata from a burst of the same callback payload.
     static func shouldSuppressDuplicate(
         previous: TrackInfo?,
         current: TrackInfo,
@@ -257,32 +141,7 @@ class MediaRemoteController {
         )
     }
 
-    private static func sourceIdentity(
-        for trackInfo: TrackInfo,
-        preferredBundleIdentifier: String?
-    ) -> SourceIdentity {
-        let processID = trackInfo.payload.PID
-        let resolvedBundleIdentifier: String?
-        if let processID, processID > 0 {
-            resolvedBundleIdentifier = NSRunningApplication(processIdentifier: processID)?.bundleIdentifier
-        } else {
-            resolvedBundleIdentifier = nil
-        }
-        let bundleIdentifier = SourceIdentityPolicy.effectiveBundleIdentifier(
-            reportedBundleIdentifier: trackInfo.payload.bundleIdentifier,
-            resolvedBundleIdentifier: resolvedBundleIdentifier,
-            preferredBundleIdentifier: preferredBundleIdentifier
-        )
-        let key = bundleIdentifier
-            ?? processID.map { "pid:\($0)" }
-            ?? "unknown"
-        return SourceIdentity(key: key, bundleIdentifier: bundleIdentifier, processID: processID)
-    }
-    
     deinit {
-        lockExpiryWorkItem?.cancel()
-        defaultsCancellables.removeAll()
         controller.stopListening()
     }
-    
 }

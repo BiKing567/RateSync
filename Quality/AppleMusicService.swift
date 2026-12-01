@@ -10,41 +10,32 @@ import OSLog
 /// Encapsulates Apple Music's AppleScript and UI-automation integration.
 /// OutputDevices only decides when this service should be consulted.
 final class AppleMusicService {
-    struct PlaybackState {
+    struct PlaybackState: Equatable {
         let isPlaying: Bool
         let sampleRate: Double?
-    }
+        let trackIdentifier: String?
+        let title: String?
+        let artist: String?
+        let album: String?
 
-    private enum PlaybackStateReadResult {
-        case playing(sampleRate: Double?)
-        case notPlaying
-        case unavailable
-
-        var playbackState: PlaybackState? {
-            switch self {
-            case .playing(let sampleRate):
-                return PlaybackState(isPlaying: true, sampleRate: sampleRate)
-            case .notPlaying:
-                return PlaybackState(isPlaying: false, sampleRate: nil)
-            case .unavailable:
-                return nil
-            }
-        }
-
-        var sampleRateQueryResult: AppleMusicSampleRateQueryResult {
-            switch self {
-            case .playing(let sampleRate):
-                if let sampleRate {
-                    return .sampleRate(sampleRate)
-                }
-                return .missingValue
-            case .notPlaying:
-                return .notPlaying
-            case .unavailable:
-                return .unavailable
-            }
+        init(
+            isPlaying: Bool,
+            sampleRate: Double?,
+            trackIdentifier: String? = nil,
+            title: String? = nil,
+            artist: String? = nil,
+            album: String? = nil
+        ) {
+            self.isPlaying = isPlaying
+            self.sampleRate = sampleRate
+            self.trackIdentifier = trackIdentifier
+            self.title = title
+            self.artist = artist
+            self.album = album
         }
     }
+
+    typealias PlaybackStateReadResult = AppleMusicPlaybackStateReadResult
 
     private var lastAppliedEQPreset: String?
     private let eqLock = NSLock()
@@ -58,19 +49,61 @@ final class AppleMusicService {
         }
     }
 
-    func fetchPlaybackState(completion: @escaping (PlaybackState?) -> Void) {
+    func fetchPlaybackState(allowCached: Bool = true, completion: @escaping (PlaybackState?) -> Void) {
         playbackQueue.async { [weak self] in
             guard let self else { return }
-            completion(self.playbackStateReadResult().playbackState)
+            completion(Self.playbackState(from: self.playbackStateReadResult(allowCached: allowCached)))
         }
     }
 
     /// Reads Apple Music's current track sample rate. A missing rate is distinct
     /// from a stopped player or an unavailable/permission-denied AppleScript API.
     func fetchCurrentTrackSampleRate(completion: @escaping (AppleMusicSampleRateQueryResult) -> Void) {
+        fetchCurrentTrackState { result, _ in
+            completion(result)
+        }
+    }
+
+    /// Reads Apple Music's current track sample rate along with playback metadata
+    /// and persistent track identifier, bracketing the identifier read before and
+    /// after property access so mid-query track transitions return `.unavailable`.
+    func fetchCurrentTrackState(completion: @escaping (AppleMusicSampleRateQueryResult, PlaybackState?) -> Void) {
         playbackQueue.async { [weak self] in
             guard let self else { return }
-            completion(self.playbackStateReadResult().sampleRateQueryResult)
+            let readResult = self.playbackStateReadResult()
+            completion(Self.sampleRateQueryResult(from: readResult), Self.playbackState(from: readResult))
+        }
+    }
+
+    private static func playbackState(from result: PlaybackStateReadResult) -> PlaybackState? {
+        switch result {
+        case .playing(let sampleRate, let trackIdentifier, let title, let artist, let album):
+            return PlaybackState(
+                isPlaying: true,
+                sampleRate: sampleRate,
+                trackIdentifier: trackIdentifier,
+                title: title,
+                artist: artist,
+                album: album
+            )
+        case .notPlaying:
+            return PlaybackState(isPlaying: false, sampleRate: nil)
+        case .unavailable:
+            return nil
+        }
+    }
+
+    private static func sampleRateQueryResult(from result: PlaybackStateReadResult) -> AppleMusicSampleRateQueryResult {
+        switch result {
+        case .playing(let sampleRate, _, _, _, _):
+            if let sampleRate {
+                return .sampleRate(sampleRate)
+            }
+            return .missingValue
+        case .notPlaying:
+            return .notPlaying
+        case .unavailable:
+            return .unavailable
         }
     }
 
@@ -83,8 +116,8 @@ final class AppleMusicService {
         }
     }
 
-    private func playbackStateReadResult() -> PlaybackStateReadResult {
-        if let cachedPlaybackState,
+    private func playbackStateReadResult(allowCached: Bool = true) -> PlaybackStateReadResult {
+        if allowCached, let cachedPlaybackState,
            Date().timeIntervalSince(cachedPlaybackState.date) < Self.playbackCacheTTL {
             return cachedPlaybackState.result
         }
@@ -98,25 +131,53 @@ final class AppleMusicService {
         let script = """
         tell application "Music"
             if player state is playing then
-                set currentRate to sample rate of current track
-                if currentRate is missing value then return "missing value"
-                return currentRate as string
+                set sep to character id 31
+                set idBefore to ""
+                try
+                    set rawBefore to persistent ID of current track
+                    if rawBefore is not missing value then set idBefore to (rawBefore as string)
+                end try
+                set rateText to "missing value"
+                try
+                    set currentRate to sample rate of current track
+                    if currentRate is not missing value then set rateText to (currentRate as string)
+                end try
+                set trackName to ""
+                try
+                    set rawName to name of current track
+                    if rawName is not missing value then set trackName to (rawName as string)
+                end try
+                set trackArtist to ""
+                try
+                    set rawArtist to artist of current track
+                    if rawArtist is not missing value then set trackArtist to (rawArtist as string)
+                end try
+                set trackAlbum to ""
+                try
+                    set rawAlbum to album of current track
+                    if rawAlbum is not missing value then set trackAlbum to (rawAlbum as string)
+                end try
+                set idAfter to ""
+                try
+                    set rawAfter to persistent ID of current track
+                    if rawAfter is not missing value then set idAfter to (rawAfter as string)
+                end try
+                if idBefore is not idAfter then return "changing"
+                return "playing" & sep & rateText & sep & idBefore & sep & trackName & sep & trackArtist & sep & trackAlbum
             end if
             return "not playing"
         end tell
         """
         guard let output = execute(script, logPrefix: "[AM state]") else { return .unavailable }
-        let value = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.isEmpty || value == "not playing" { return .notPlaying }
-        if value == "missing value" { return .playing(sampleRate: nil) }
-        guard let sampleRate = Double(value),
-              sampleRate.isFinite,
-              sampleRate > 0,
-              sampleRate <= RateSwitchingPolicy.maxPlausibleSampleRate else {
+        return Self.parsePlaybackStateOutput(output)
+    }
+
+    static func parsePlaybackStateOutput(_ output: String) -> PlaybackStateReadResult {
+        let parsed = PlayerAppleScriptOutputParser.parseAppleMusicPlaybackState(output)
+        if case .unavailable = parsed {
             RateSyncLog.switching.info("[AM state] unavailable: invalid sample rate result")
-            return .unavailable
         }
-        return .playing(sampleRate: sampleRate)
+        return parsed
     }
 
     func applyEQIfNeeded(isEnabled: Bool, isCurrentSource: Bool) {
@@ -258,7 +319,7 @@ final class AppleMusicService {
         }
         if let previousFrontmost {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                previousFrontmost.activate(options: [.activateIgnoringOtherApps])
+                previousFrontmost.activate()
             }
         }
     }

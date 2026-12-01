@@ -91,8 +91,9 @@ struct DACNativePlayer: DACPlayerAccess {
         guard let id = try get(idCode, of: reference).stringValue, !id.isEmpty,
               let title = try get(pName, of: reference).stringValue else { throw CocoaError(.coderValueNotFound) }
         let rate = isMusic ? try? get(code("pSRt"), of: reference).doubleValue : nil
-        return DACPlayerSnapshot(id: id, title: title, artist: try get(code("pArt"), of: reference).stringValue,
-                                 album: try get(code("pAlb"), of: reference).stringValue,
+        let artist = try? get(code("pArt"), of: reference).stringValue
+        let album = try? get(code("pAlb"), of: reference).stringValue
+        return DACPlayerSnapshot(id: id, title: title, artist: artist, album: album,
                                  sampleRate: TrackFormatResolutionPolicy.validSampleRate(rate))
     }
 

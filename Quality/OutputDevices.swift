@@ -25,6 +25,34 @@ class OutputDevices: ObservableObject {
     @Published var isMultiPlayerConflictActive: Bool = false
 
     private var enableBitDepthDetectionCancellable: AnyCancellable?
+    /// `processQueue`-owned mirrors of UI-facing `@Published` properties so CoreAudio
+    /// switching and arbitration never race with SwiftUI main-thread reads/writes.
+    var isMultiPlayerConflictActiveOnProcessQueue: Bool = false
+    var activeSelectedOutputDevice: AudioDevice?
+    var activeDefaultOutputDevice: AudioDevice?
+    var isBitDepthDetectionEnabledOnProcessQueue: Bool = Defaults.shared.userPreferBitDepthDetection
+    var isPauseBeforeSwitchEnabledOnProcessQueue: Bool = Defaults.shared.pauseBeforeSampleRateSwitch
+    var dacSettleDelayOnProcessQueue: TimeInterval = Defaults.shared.dacSettleDelay
+    private var pauseBeforeSwitchCancellable: AnyCancellable?
+    private var dacSettleDelayCancellable: AnyCancellable?
+
+    var controlledOutputDevice: AudioDevice? {
+        activeSelectedOutputDevice ?? activeDefaultOutputDevice
+    }
+
+    func setMultiPlayerConflictActive(_ active: Bool) {
+        isMultiPlayerConflictActiveOnProcessQueue = active
+        if Thread.isMainThread {
+            if isMultiPlayerConflictActive != active {
+                isMultiPlayerConflictActive = active
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isMultiPlayerConflictActive != active else { return }
+                self.isMultiPlayerConflictActive = active
+            }
+        }
+    }
     
     private let coreAudio = SimplyCoreAudio()
     let appleMusic = AppleMusicService()
@@ -34,9 +62,15 @@ class OutputDevices: ObservableObject {
     var multiPlayerStabilizationWorkItem: DispatchWorkItem?
     static let multiPlayerStabilizationDelay: TimeInterval = 1.0
     let arbitrationTracker = MultiPlayerArbitrationTracker()
-    var confirmedPlayingDatesByPlayer: [String: Date] = [:]
+    var resolvedPlaybackStatuses: [String: PlayerPlaybackStatus] = [:]
+    var arbitrationEvaluatedAt: Date?
+    var arbitrationEvaluatedOutputPIDs: Set<pid_t> = []
+    var arbitrationEvaluatedDeviceID: AudioObjectID?
     var isArbitrationPending: Bool = false
     var arbitrationConfirmedSinglePlayer: String?
+    var confirmedPlayerTrackIdentifiers: [String: String] = [:]
+    var appleMusicRateBoundTrack: (generation: UInt64, trackIdentifier: String?, sampleRate: Double)?
+    var pendingFormatWriteCheck: (id: UUID, generation: UInt64, sampleRate: Double, bitDepth: Int?)?
     let appleMusicAtmosProbeQueue = DispatchQueue(
         label: "com.biking.RateSync.apple-music-atmos-probe",
         qos: .userInitiated
@@ -152,6 +186,10 @@ class OutputDevices: ObservableObject {
     var appleMusicDecoderFormatEvidence: CMPlayerStats?
     var appleMusicFallbackFormat: CMPlayerStats?
     var appleMusicFallbackAttemptedForTrack = false
+    /// Strict lower bound for accepting Apple Music logs after a track ID is newly
+    /// discovered during pre-write verification, preventing pre-existing logs from
+    /// being reused under the newly bound ID (even across recursive -1.5s retries).
+    var appleMusicMinimumLogDate: Date?
     var previousTrack: MediaTrack?
     var currentTrack: MediaTrack?
     private var pendingNowPlayingClear: DispatchWorkItem?
@@ -169,6 +207,9 @@ class OutputDevices: ObservableObject {
         // The UID is persisted but was never read back, so the selection
         // silently reverted to "Default Device" on every launch.
         self.restoreSelectedDevice()
+        self.activeDefaultOutputDevice = self.defaultOutputDevice
+        self.activeSelectedOutputDevice = self.selectedOutputDevice
+        self.isBitDepthDetectionEnabledOnProcessQueue = self.enableBitDepthDetection
         self.getDeviceSampleRate()
 
         audioProcessMonitor.onProcessActivityChanged = { [weak self] in
@@ -178,24 +219,42 @@ class OutputDevices: ObservableObject {
 
 
         changesCancellable =
-            NotificationCenter.default.publisher(for: .deviceListChanged).sink(receiveValue: { _ in
-                self.outputDevices = self.coreAudio.allOutputDevices
-            })
+            NotificationCenter.default.publisher(for: .deviceListChanged)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    guard let self else { return }
+                    let devices = self.coreAudio.allOutputDevices
+                    self.outputDevices = devices
+                    let reconciliation = OutputDeviceSelectionPolicy.reconcile(
+                        savedDeviceUID: Defaults.shared.selectedDeviceUID,
+                        currentSelectedID: self.selectedOutputDevice?.id,
+                        availableDevices: devices.map { .init(id: $0.id, uid: $0.uid) }
+                    )
+                    if reconciliation.didChange {
+                        let nextDevice = reconciliation.selectedDeviceID.flatMap { id in
+                            devices.first(where: { $0.id == id })
+                        }
+                        self.selectedOutputDevice = nextDevice
+                    }
+                }
         
         defaultChangesCancellable =
-            NotificationCenter.default.publisher(for: .defaultOutputDeviceChanged).sink(receiveValue: { [weak self] _ in
-                guard let self else { return }
-                self.defaultOutputDevice = self.coreAudio.defaultOutputDevice
-                self.outputDeviceDidChange()
-            })
+            NotificationCenter.default.publisher(for: .defaultOutputDeviceChanged)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    guard let self else { return }
+                    let newDefault = self.coreAudio.defaultOutputDevice
+                    self.defaultOutputDevice = newDefault
+                    self.outputDeviceDidChange(updatedDefaultDevice: newDefault)
+                }
 
         nominalSampleRateChangesCancellable =
             NotificationCenter.default.publisher(for: .deviceNominalSampleRateDidChange).sink { [weak self] notification in
                 guard let self,
-                      let device = notification.object as? AudioDevice,
-                      let monitoredDevice = self.selectedOutputDevice ?? self.defaultOutputDevice,
-                      device.uid == monitoredDevice.uid else { return }
+                      let device = notification.object as? AudioDevice else { return }
                 self.processQueue.async {
+                    guard let monitoredDevice = self.controlledOutputDevice,
+                          device.uid == monitoredDevice.uid else { return }
                     self.refreshCurrentOutputFormat()
                 }
             }
@@ -204,21 +263,46 @@ class OutputDevices: ObservableObject {
             NotificationCenter.default.publisher(for: .streamPhysicalFormatDidChange).sink { [weak self] notification in
                 guard let self,
                       let stream = notification.object as? AudioStream,
-                      stream.scope == .output,
-                      let monitoredDevice = self.selectedOutputDevice ?? self.defaultOutputDevice,
-                      stream.owningDevice?.uid == monitoredDevice.uid else { return }
+                      stream.scope == .output else { return }
                 self.processQueue.async {
+                    guard let monitoredDevice = self.controlledOutputDevice,
+                          stream.owningDevice?.uid == monitoredDevice.uid else { return }
                     self.refreshCurrentOutputFormat()
                 }
             }
         
-        outputSelectionCancellable = $selectedOutputDevice.dropFirst().sink(receiveValue: { [weak self] _ in
-            self?.outputDeviceDidChange()
-        })
+        outputSelectionCancellable = $selectedOutputDevice.dropFirst().sink { [weak self] newDevice in
+            self?.outputDeviceDidChange(updatedSelectedDevice: newDevice)
+        }
         
-        enableBitDepthDetectionCancellable = Defaults.shared.$userPreferBitDepthDetection.sink(receiveValue: { newValue in
-            self.enableBitDepthDetection = newValue
-        })
+        enableBitDepthDetectionCancellable = Defaults.shared.$userPreferBitDepthDetection
+            .sink { [weak self] newValue in
+                guard let self else { return }
+                if Thread.isMainThread {
+                    self.enableBitDepthDetection = newValue
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.enableBitDepthDetection = newValue
+                    }
+                }
+                self.processQueue.async {
+                    self.isBitDepthDetectionEnabledOnProcessQueue = newValue
+                }
+            }
+
+        pauseBeforeSwitchCancellable = Defaults.shared.$pauseBeforeSampleRateSwitch
+            .sink { [weak self] newValue in
+                self?.processQueue.async {
+                    self?.isPauseBeforeSwitchEnabledOnProcessQueue = newValue
+                }
+            }
+
+        dacSettleDelayCancellable = Defaults.shared.$dacSettleDelay
+            .sink { [weak self] newValue in
+                self?.processQueue.async {
+                    self?.dacSettleDelayOnProcessQueue = newValue
+                }
+            }
 
         startPolling()
     }
@@ -242,11 +326,15 @@ class OutputDevices: ObservableObject {
         defaultChangesCancellable?.cancel()
         nominalSampleRateChangesCancellable?.cancel()
         streamPhysicalFormatChangesCancellable?.cancel()
+        outputSelectionCancellable?.cancel()
         timerCancellable?.cancel()
         pollCancellable?.cancel()
         enableBitDepthDetectionCancellable?.cancel()
+        pauseBeforeSwitchCancellable?.cancel()
+        dacSettleDelayCancellable?.cancel()
         appleMusicResumeRetryWorkItem?.cancel()
         appleMusicRecoveryWorkItem?.cancel()
+        audioProcessMonitor.stopMonitoring()
         //timer.upstream.connect().cancel()
     }
     
@@ -349,14 +437,34 @@ class OutputDevices: ObservableObject {
         return true
     }
 
-    func isPlayerEffectivelyPlaying(_ bundleID: String) -> Bool {
-        if let confirmedAt = confirmedPlayingDatesByPlayer[bundleID] {
-            if let record = latestPlayerRecords[bundleID], record.trackInfo.payload.isPlaying == false {
-                return record.recordedAt <= confirmedAt
-            }
-            return true
-        }
-        return latestPlayerRecords[bundleID]?.trackInfo.payload.isPlaying != false
+    func isPlaybackEvaluationCurrent(processes: [AudioProcessSnapshot], deviceID: AudioObjectID) -> Bool {
+        arbitrationEvaluatedDeviceID == deviceID && PlaybackWriteAuthorityPolicy.isEvaluationCurrent(
+            evaluatedAt: arbitrationEvaluatedAt,
+            evaluatedOutputPIDs: arbitrationEvaluatedOutputPIDs,
+            activeOutputPIDs: PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: processes, on: deviceID),
+            now: Date()
+        )
+    }
+
+    func canWriteFormatForPlayer(
+        _ bundleID: String, activePlayers: Set<String>, processes: [AudioProcessSnapshot], deviceID: AudioObjectID
+    ) -> Bool {
+        isPlaybackEvaluationCurrent(processes: processes, deviceID: deviceID) && PlaybackWriteAuthorityPolicy.canWrite(
+            targetBundleIdentifier: bundleID,
+            activePlayers: activePlayers,
+            evaluatedPlayers: arbitrationTracker.lastKnownActivePlayers,
+            confirmedSinglePlayer: arbitrationConfirmedSinglePlayer,
+            isArbitrationPending: isArbitrationPending,
+            playbackStatus: resolvedPlaybackStatuses[bundleID] ?? .unknown
+        )
+    }
+
+    func invalidatePendingFormatWrites(reason: String) {
+        cancelRetryTimer()
+        currentTrackGeneration &+= 1
+        pendingCandidate = nil
+        pendingFormatWriteCheck = nil
+        RateSyncLog.switching.info("[PlaybackAuthority] invalidated pending format writes: \(reason, privacy: .public)")
     }
 
 
@@ -364,7 +472,7 @@ class OutputDevices: ObservableObject {
         processQueue.async { [weak self] in
             guard let self else { return }
             guard let currentTrack = self.currentTrack else { return }
-            let activeDevice = self.selectedOutputDevice ?? self.defaultOutputDevice
+            let activeDevice = self.controlledOutputDevice
             guard let activeDeviceID = activeDevice?.id else { return }
 
             let processes = self.audioProcessMonitor.currentAudioProcesses()
@@ -374,7 +482,9 @@ class OutputDevices: ObservableObject {
             )
             guard let trackBundleID = Self.resolveBundleIdentifier(track: currentTrack),
                   activePlayers.contains(trackBundleID),
-                  self.isPlayerEffectivelyPlaying(trackBundleID) else {
+                  self.canWriteFormatForPlayer(
+                    trackBundleID, activePlayers: activePlayers, processes: processes, deviceID: activeDeviceID
+                  ) else {
                 return
             }
 
@@ -388,8 +498,7 @@ class OutputDevices: ObservableObject {
     private func schedulePollingCheckForCurrentTrack() {
         processQueue.async { [weak self] in
             guard let self else { return }
-            guard let currentTrack = self.currentTrack else { return }
-            let activeDevice = self.selectedOutputDevice ?? self.defaultOutputDevice
+            let activeDevice = self.controlledOutputDevice
             guard let activeDeviceID = activeDevice?.id else { return }
 
             let processes = self.audioProcessMonitor.currentAudioProcesses()
@@ -397,9 +506,25 @@ class OutputDevices: ObservableObject {
                 processes: processes,
                 controlledDeviceID: activeDeviceID
             )
-            guard let trackBundleID = Self.resolveBundleIdentifier(track: currentTrack),
-                  activePlayers.contains(trackBundleID),
-                  self.isPlayerEffectivelyPlaying(trackBundleID) else {
+            if PlaybackWriteAuthorityPolicy.needsPollingQuery(
+                activePlayers: activePlayers,
+                evaluatedPlayers: self.arbitrationTracker.lastKnownActivePlayers,
+                statuses: self.resolvedPlaybackStatuses,
+                isPending: self.isArbitrationPending,
+                isEvaluationCurrent: self.isPlaybackEvaluationCurrent(processes: processes, deviceID: activeDeviceID)
+            ) {
+                self.evaluateMultiPlayerActivityInternal(
+                    controlledDeviceID: activeDeviceID, processes: processes, activeOutputPlayers: activePlayers,
+                    requiresLiveEvidence: true,
+                    fromSteadyStatePolling: true
+                )
+                return
+            }
+            guard let currentTrack = self.currentTrack,
+                  let trackBundleID = Self.resolveBundleIdentifier(track: currentTrack),
+                  self.canWriteFormatForPlayer(
+                    trackBundleID, activePlayers: activePlayers, processes: processes, deviceID: activeDeviceID
+                  ) else {
                 return
             }
 
@@ -437,7 +562,7 @@ class OutputDevices: ObservableObject {
             RateSyncLog.switching.info("stale switch task for previous track, skip")
             return
         }
-        if isMultiPlayerConflictActive || arbitrationTracker.isStabilizationScheduled {
+        if isMultiPlayerConflictActiveOnProcessQueue || arbitrationTracker.isStabilizationScheduled {
             RateSyncLog.switching.info("[MultiPlayer] active conflict or stabilization scheduled, skipping switchLatestSampleRate")
             return
         }
@@ -626,7 +751,6 @@ class OutputDevices: ObservableObject {
             }
             self.processQueue.async {
                 let bundleID = trackInfo.payload.bundleIdentifier
-                    ?? NSRunningApplication(processIdentifier: trackInfo.payload.PID ?? 0)?.bundleIdentifier
                 guard let bundleID, PlayerProfile.registeredBundleIdentifiers.contains(bundleID) else {
                     RateSyncLog.switching.info("[Reevaluate] \(bundleID ?? "?") is not a registered player, preserve target metadata")
                     return
@@ -638,9 +762,11 @@ class OutputDevices: ObservableObject {
     }
 
     /// Re-applies the current track when bit depth detection is enabled so stale pre-toggle state cannot make the next evaluation a no-op.
-    func bitDepthPreferenceDidChange() {
+    func bitDepthPreferenceDidChange(isEnabled: Bool) {
         processQueue.async { [weak self] in
-            guard let self, let track = self.currentTrack, Defaults.shared.userPreferBitDepthDetection else { return }
+            guard let self else { return }
+            self.isBitDepthDetectionEnabledOnProcessQueue = isEnabled
+            guard isEnabled, let track = self.currentTrack else { return }
             self.trackAndSample.removeValue(forKey: track)
             self.trackAndBitDepth.removeValue(forKey: track)
             self.trackLockedDeviceUID.removeValue(forKey: track)
@@ -759,6 +885,10 @@ class OutputDevices: ObservableObject {
                 self.trackStartedAtByPlayer[bundleID] = trackStartedAt
                 self.lastTrackChangeDatesByPlayer[bundleID] = self.lastTrackChangeDate
                 self.confirmedPlayerFormats.removeValue(forKey: bundleID)
+                self.confirmedPlayerTrackIdentifiers.removeValue(forKey: bundleID)
+                if bundleID == PlayerProfile.appleMusic.bundleIdentifier {
+                    self.appleMusicRateBoundTrack = nil
+                }
             }
             self.appleMusicSampleRateState = isAppleMusicSource ? .waiting : .inactive
             self.appleMusicSampleRateWaitStartedAt = isAppleMusicSource ? trackStartedAt : nil
@@ -778,6 +908,7 @@ class OutputDevices: ObservableObject {
             self.appleMusicDecoderFormatEvidence = nil
             self.appleMusicFallbackFormat = nil
             self.appleMusicFallbackAttemptedForTrack = false
+            self.appleMusicMinimumLogDate = nil
             self.resetNonAppleMusicProbeWindow()
             self.logStatsCache.removeAll()
             self.pendingCandidate = nil
@@ -851,30 +982,40 @@ class OutputDevices: ObservableObject {
             }
             let wasPaused = self.formatProbeBudget.isPaused
             if wasPaused || hasResumedFromPause {
-                let resumedAt = eventDate ?? Date()
-                self.currentTrackGeneration &+= 1
-                self.resetNonAppleMusicProbeWindow()
-                self.currentTrackStartedAt = resumedAt
-                self.currentTrackRequeryStartedAt = resumedAt
-                self.lastTrackChangeDate = resumedAt.addingTimeInterval(-0.5)
-                self.logStatsCache.removeAll()
-                if let currentTrack = self.currentTrack {
-                    self.trackDeviceMatch.removeValue(forKey: currentTrack)
-                }
-                self.pendingCandidate = nil
-                self.renewTimer()
+                self.resumeFormatProbing(at: eventDate ?? Date())
             }
         }
         // Snapshot the track this task was scheduled for, so the stale-task guard
         // in switchLatestSampleRate can discard it if the track changes first.
         let trackSnapshot = MediaTrack(trackInfo: newTrack)
-        if !isMultiPlayerConflictActive {
+        if !isMultiPlayerConflictActiveOnProcessQueue {
             self.switchLatestSampleRate(for: trackSnapshot, generation: currentTrackGeneration)
         }
         if trackChanged && !isAppleMusicSource && newTrack.payload.isPlaying == false {
             self.formatProbeBudget.setPaused(true)
         }
         self.evaluateMultiPlayerActivity()
+    }
+
+    func resumeFormatProbing(at resumedAt: Date) {
+        guard let track = currentTrack else { return }
+        currentTrackGeneration &+= 1
+        resetNonAppleMusicProbeWindow()
+        currentTrackStartedAt = resumedAt
+        currentTrackRequeryStartedAt = resumedAt
+        lastTrackChangeDate = resumedAt.addingTimeInterval(-0.5)
+        if let bundleID = Self.resolveBundleIdentifier(track: track) {
+            trackStartedAtByPlayer[bundleID] = resumedAt
+            lastTrackChangeDatesByPlayer[bundleID] = lastTrackChangeDate
+            confirmedPlayerFormats.removeValue(forKey: bundleID)
+        }
+        logStatsCache.removeAll()
+        trackDeviceMatch.removeValue(forKey: track)
+        trackAndSample.removeValue(forKey: track)
+        trackAndBitDepth.removeValue(forKey: track)
+        trackLockedDeviceUID.removeValue(forKey: track)
+        pendingCandidate = nil
+        renewTimer()
     }
 
     func clearNowPlayingTrack() {
@@ -924,6 +1065,9 @@ class OutputDevices: ObservableObject {
         self.appleMusicDecoderFormatEvidence = nil
         self.appleMusicFallbackFormat = nil
         self.appleMusicFallbackAttemptedForTrack = false
+        self.appleMusicMinimumLogDate = nil
+        self.confirmedPlayerTrackIdentifiers.removeAll()
+        self.appleMusicRateBoundTrack = nil
         self.resetNonAppleMusicProbeWindow()
         self.currentTrackStartedAt = nil
         self.currentTrackRequeryStartedAt = nil
@@ -932,9 +1076,7 @@ class OutputDevices: ObservableObject {
         self.arbitrationTracker.cancelStabilization(reason: "clear now playing")
         self.multiPlayerStabilizationWorkItem?.cancel()
         self.multiPlayerStabilizationWorkItem = nil
-        self.timerCancellable?.cancel()
-        self.timerCancellable = nil
-        self.timerCalls = 0
+        self.cancelRetryTimer()
         let clearWork = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingNowPlayingClear = nil

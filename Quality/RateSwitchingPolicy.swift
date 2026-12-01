@@ -1062,10 +1062,13 @@ enum SourceIdentityPolicy {
         preferredBundleIdentifier: String?
     ) -> String? {
         if let preferredBundleIdentifier,
+           reportedBundleIdentifier.map(PlayerProfile.registeredBundleIdentifiers.contains) == true,
            reportedBundleIdentifier != preferredBundleIdentifier,
            resolvedBundleIdentifier == preferredBundleIdentifier {
             return resolvedBundleIdentifier
         }
+        if let reportedBundleIdentifier, let resolvedBundleIdentifier,
+           reportedBundleIdentifier != resolvedBundleIdentifier { return nil }
         return reportedBundleIdentifier ?? resolvedBundleIdentifier
     }
 }
@@ -1157,6 +1160,65 @@ enum AppleMusicFormatPolicy {
         }
         return isAttributedToCurrentTrack
             || formatEvidence.isAttributed(trackID: expectedTrackID, title: expectedTrackTitle)
+    }
+
+    enum LiveVerificationOutcome: Equatable {
+        case authorized
+        case rejected
+        case requiresEvidenceRecollection(discoveredTrackID: String)
+    }
+
+    /// Determines how strictly the final live Apple Music playback check must match
+    /// the candidate sample rate.
+    ///
+    /// - Confirmed AppleScript current-track rates require an exact live sample-rate match.
+    /// - Priority Atmos / Spatial Audio logs that are not mismatched with the current track
+    ///   use their own rendering sample rate (e.g. 48 kHz even when the track property is 96 kHz),
+    ///   so live sample-rate comparison is ignored.
+    /// - Ordinary PCM format logs and decoder logs must obey any live sample rate reported
+    ///   by Apple Music (`.rejectMismatchIfReported`).
+    static func sampleRateMatchMode(
+        for source: RateSource,
+        format: CMPlayerStats,
+        expectedTrackID: String? = nil,
+        expectedTrackTitle: String? = nil
+    ) -> SampleRateMatchMode {
+        if source == .appleMusicCurrentTrack {
+            return .requireExact
+        }
+        if format.isPriorityAppleMusicFormat
+            && !format.isMismatched(trackID: expectedTrackID, title: expectedTrackTitle) {
+            return .ignore
+        }
+        return .rejectMismatchIfReported
+    }
+
+    /// Evaluates Apple Music's live playback identity against a pending write candidate.
+    ///
+    /// When the candidate had no bound track ID (`expected.playerTrackID == nil`),
+    /// live verification discovers a track ID for the first time (`live.playerTrackID != nil`),
+    /// and either live verification has no sample rate (`live.sampleRate == nil`) or
+    /// `sampleRateMatchMode == .ignore` (Atmos/spatial candidates), the old candidate cannot be
+    /// trusted to belong to the newly identified track. Keep the DAC unchanged and re-collect
+    /// evidence for that track ID.
+    static func verifyLiveWriteCandidate(
+        expected: PlayerTrackIdentity,
+        live: PlayerTrackIdentity,
+        sampleRateMatchMode: SampleRateMatchMode
+    ) -> LiveVerificationOutcome {
+        guard PlayerTrackIdentity.matches(
+            expected: expected,
+            live: live,
+            sampleRateMatchMode: sampleRateMatchMode
+        ) else {
+            return .rejected
+        }
+        if expected.playerTrackID == nil,
+           let discoveredTrackID = live.playerTrackID,
+           live.sampleRate == nil || sampleRateMatchMode == .ignore {
+            return .requiresEvidenceRecollection(discoveredTrackID: discoveredTrackID)
+        }
+        return .authorized
     }
 
     /// Filters parsed Apple Music console logs for fallback resolution.
@@ -1641,6 +1703,101 @@ enum PlayerPlaybackStatus: Equatable {
     case unknown
 }
 
+enum PlaybackWriteAuthorityPolicy {
+    static let maxEvaluationAge: TimeInterval = 6
+    static let maxLiveAnswerAge: TimeInterval = 0.35
+
+    static func activeOutputPIDs(in processes: [AudioProcessSnapshot], on deviceID: AudioObjectID) -> Set<pid_t> {
+        Set(processes.lazy.filter {
+            $0.isRunningOutput && $0.outputDeviceIDs.contains(deviceID)
+        }.map(\.pid))
+    }
+
+    static func isEvaluationCurrent(
+        evaluatedAt: Date?, evaluatedOutputPIDs: Set<pid_t>, activeOutputPIDs: Set<pid_t>, now: Date = Date()
+    ) -> Bool {
+        guard let evaluatedAt, evaluatedOutputPIDs == activeOutputPIDs else { return false }
+        let age = now.timeIntervalSince(evaluatedAt)
+        return age >= 0 && age < maxEvaluationAge
+    }
+
+    static func canWrite(
+        targetBundleIdentifier: String?,
+        activePlayers: Set<String>,
+        evaluatedPlayers: Set<String>,
+        confirmedSinglePlayer: String?,
+        isArbitrationPending: Bool,
+        playbackStatus: PlayerPlaybackStatus
+    ) -> Bool {
+        guard let targetBundleIdentifier,
+              activePlayers == evaluatedPlayers,
+              activePlayers.contains(targetBundleIdentifier),
+              confirmedSinglePlayer == targetBundleIdentifier,
+              !isArbitrationPending,
+              playbackStatus == .playing else {
+            return false
+        }
+        return true
+    }
+
+    static func needsPollingQuery(
+        activePlayers: Set<String>, evaluatedPlayers: Set<String>,
+        statuses: [String: PlayerPlaybackStatus], isPending: Bool, isEvaluationCurrent: Bool = true
+    ) -> Bool {
+        guard !isPending else { return false }
+        return activePlayers != evaluatedPlayers
+            || (!activePlayers.isEmpty && !isEvaluationCurrent)
+            || activePlayers.contains { (statuses[$0] ?? .unknown) == .unknown }
+    }
+}
+
+enum MediaRemoteFormatSnapshotPolicy {
+    static func readStableSnapshot(
+        readPID: @escaping (@escaping (Int32) -> Void) -> Void,
+        readInfo: @escaping (@escaping ([String: Any]?) -> Void) -> Void,
+        completion: @escaping ((pid: pid_t, info: [String: Any])?) -> Void
+    ) {
+        readPID { before in
+            guard before > 0 else { completion(nil); return }
+            readInfo { info in
+                guard let info else { completion(nil); return }
+                readPID { after in
+                    guard before == after else { completion(nil); return }
+                    completion((pid_t(before), info))
+                }
+            }
+        }
+    }
+
+    static func playbackRate(_ number: NSNumber?) -> Double? {
+        guard let rate = number?.doubleValue, rate.isFinite, rate >= 0 else { return nil }
+        return rate
+    }
+
+    static func accepts(
+        expectedPID: pid_t?,
+        expectedBundleIdentifier: String?,
+        activePIDBefore: pid_t?,
+        activePIDAfter: pid_t?,
+        activeBundleIdentifier: String?
+    ) -> Bool {
+        guard let activePIDBefore,
+              let activePIDAfter,
+              activePIDBefore > 0,
+              activePIDAfter > 0,
+              activePIDBefore == activePIDAfter else {
+            return false
+        }
+        if let expectedPID, activePIDBefore != expectedPID {
+            return false
+        }
+        if let expectedBundleIdentifier, activeBundleIdentifier != expectedBundleIdentifier {
+            return false
+        }
+        return true
+    }
+}
+
 // MARK: - Playback Record Validator
 
 enum PlayerPlaybackRecordValidator {
@@ -1681,6 +1838,236 @@ enum PlayerPlaybackRecordValidator {
         }
 
         return true
+    }
+
+    static func recentStatus(isFresh: Bool, isPlaying: Bool?, hasOtherAudioSource: Bool) -> PlayerPlaybackStatus? {
+        guard isFresh, let isPlaying else { return nil }
+        if !isPlaying { return .paused }
+        return hasOtherAudioSource ? nil : .playing
+    }
+
+    static func statusFromLiveSnapshot(
+        recordBundleIdentifier: String,
+        recordPID: pid_t,
+        recordIsPlaying: Bool?,
+        recordTimestamp: Date,
+        liveBundleIdentifier: String?,
+        livePID: pid_t?,
+        liveIsPlaying: Bool?,
+        isSameTrack: Bool,
+        requiresLiveEvidence: Bool = false,
+        now: Date = Date(),
+        maxFreshness: TimeInterval = defaultMaxFreshness
+    ) -> PlayerPlaybackStatus {
+        // A verified playing peer does not undo this process's explicit pause.
+        let age = now.timeIntervalSince(recordTimestamp)
+        if !requiresLiveEvidence, recordIsPlaying == false, age >= -1.0, age <= maxFreshness, let peer = liveBundleIdentifier,
+           peer != recordBundleIdentifier, MultiPlayerArbitrationPolicy.registeredBundleIdentifiers.contains(peer),
+           let livePID, livePID > 0, livePID != recordPID, liveIsPlaying == true {
+            return .paused
+        }
+        guard liveBundleIdentifier == recordBundleIdentifier,
+              livePID == recordPID,
+              let liveIsPlaying else {
+            return .unknown
+        }
+        if !liveIsPlaying { return .paused }
+        return isSameTrack ? .playing : .unknown
+    }
+}
+
+enum SampleRateMatchMode: Equatable {
+    case ignore
+    case requireExact
+    case rejectMismatchIfReported
+}
+
+struct PlayerTrackIdentity: Equatable {
+    let playerTrackID: String?
+    let title: String?
+    let artist: String?
+    let album: String?
+    let durationMicros: Double?
+    let sampleRate: Double?
+
+    init(
+        playerTrackID: String? = nil,
+        title: String? = nil,
+        artist: String? = nil,
+        album: String? = nil,
+        durationMicros: Double? = nil,
+        sampleRate: Double? = nil
+    ) {
+        self.playerTrackID = Self.normalized(playerTrackID)
+        self.title = Self.normalized(title)
+        self.artist = Self.normalized(artist)
+        self.album = Self.normalized(album)
+        self.durationMicros = durationMicros
+        self.sampleRate = sampleRate
+    }
+
+    private static func normalized(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func matches(
+        expected: PlayerTrackIdentity,
+        live: PlayerTrackIdentity,
+        requiresMatchingSampleRate: Bool
+    ) -> Bool {
+        matches(
+            expected: expected,
+            live: live,
+            sampleRateMatchMode: requiresMatchingSampleRate ? .requireExact : .ignore
+        )
+    }
+
+    static func matches(
+        expected: PlayerTrackIdentity,
+        live: PlayerTrackIdentity,
+        sampleRateMatchMode: SampleRateMatchMode = .ignore
+    ) -> Bool {
+        if let expectedID = expected.playerTrackID {
+            guard live.playerTrackID == expectedID else {
+                return false
+            }
+        }
+        guard expected.title != nil else {
+            return false
+        }
+        let hasLiveMetadata = live.title != nil || live.artist != nil || live.album != nil
+        if hasLiveMetadata {
+            guard live.title == expected.title,
+                  live.artist == expected.artist,
+                  live.album == expected.album else {
+                return false
+            }
+        } else if expected.playerTrackID == nil {
+            return false
+        }
+        if expected.playerTrackID == nil,
+           let expectedDuration = expected.durationMicros, expectedDuration > 0,
+           let liveDuration = live.durationMicros, liveDuration > 0,
+           abs(expectedDuration - liveDuration) > 1_000_000 {
+            return false
+        }
+        if let expectedRate = expected.sampleRate {
+            switch sampleRateMatchMode {
+            case .ignore:
+                break
+            case .requireExact:
+                guard live.sampleRate == expectedRate else {
+                    return false
+                }
+            case .rejectMismatchIfReported:
+                if let liveRate = live.sampleRate {
+                    guard liveRate == expectedRate else {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+}
+
+enum AppleMusicPlaybackStateReadResult: Equatable {
+    case playing(
+        sampleRate: Double?,
+        trackIdentifier: String? = nil,
+        title: String? = nil,
+        artist: String? = nil,
+        album: String? = nil
+    )
+    case notPlaying
+    case unavailable
+}
+
+struct SpotifyPlaybackStateSnapshot: Equatable {
+    let status: PlayerPlaybackStatus
+    let trackIdentifier: String?
+    let title: String?
+    let artist: String?
+    let album: String?
+}
+
+enum PlayerAppleScriptOutputParser {
+    static func parseAppleMusicPlaybackState(_ output: String) -> AppleMusicPlaybackStateReadResult {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "not playing" { return .notPlaying }
+
+        let fields = output
+            .trimmingCharacters(in: .newlines)
+            .components(separatedBy: "\u{1F}")
+        if fields.first == "playing" {
+            let rateField = fields.count > 1 ? fields[1].trimmingCharacters(in: .whitespacesAndNewlines) : "missing value"
+            let sampleRate: Double?
+            if rateField.isEmpty || rateField == "missing value" {
+                sampleRate = nil
+            } else if let parsed = Double(rateField),
+                      parsed.isFinite,
+                      parsed > 0,
+                      parsed <= RateSwitchingPolicy.maxPlausibleSampleRate {
+                sampleRate = parsed
+            } else {
+                return .unavailable
+            }
+            let normalizedField: (Int) -> String? = { idx in
+                guard idx < fields.count else { return nil }
+                let text = fields[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                return text.isEmpty ? nil : text
+            }
+            return .playing(
+                sampleRate: sampleRate,
+                trackIdentifier: normalizedField(2),
+                title: normalizedField(3),
+                artist: normalizedField(4),
+                album: normalizedField(5)
+            )
+        }
+
+        if trimmed == "missing value" { return .playing(sampleRate: nil) }
+        guard let sampleRate = Double(trimmed),
+              sampleRate.isFinite,
+              sampleRate > 0,
+              sampleRate <= RateSwitchingPolicy.maxPlausibleSampleRate else {
+            return .unavailable
+        }
+        return .playing(sampleRate: sampleRate)
+    }
+
+    static func parseSpotifyPlaybackState(_ output: String) -> SpotifyPlaybackStateSnapshot? {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        let fields = output
+            .trimmingCharacters(in: .newlines)
+            .components(separatedBy: "\u{1F}")
+        let stateToken = fields.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch stateToken {
+        case "playing":
+            let normalizedField: (Int) -> String? = { idx in
+                guard idx < fields.count else { return nil }
+                let text = fields[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                return text.isEmpty ? nil : text
+            }
+            return SpotifyPlaybackStateSnapshot(
+                status: .playing,
+                trackIdentifier: normalizedField(1),
+                title: normalizedField(2),
+                artist: normalizedField(3),
+                album: normalizedField(4)
+            )
+        case "paused":
+            return SpotifyPlaybackStateSnapshot(status: .paused, trackIdentifier: nil, title: nil, artist: nil, album: nil)
+        case "stopped":
+            return SpotifyPlaybackStateSnapshot(status: .stopped, trackIdentifier: nil, title: nil, artist: nil, album: nil)
+        default:
+            return nil
+        }
     }
 }
 
@@ -1999,6 +2386,38 @@ enum MultiPlayerArbitrationPolicy {
             let supports48k = supportedSampleRates.contains(48_000)
             return .multiPlayerConflict(targetRate: 48_000, isSupportedByDevice: supports48k)
         }
+    }
+}
+
+enum OutputDeviceSelectionPolicy {
+    struct CandidateDevice: Equatable {
+        let id: AudioObjectID
+        let uid: String?
+    }
+
+    struct ReconciliationResult: Equatable {
+        let selectedDeviceID: AudioObjectID?
+        let didChange: Bool
+    }
+
+    /// Reconciles the currently selected output device against the live device list
+    /// and the user's persisted `savedDeviceUID` (without clearing `savedDeviceUID`
+    /// on unplug so replugging automatically rebinds to the new `AudioObjectID`).
+    static func reconcile(
+        savedDeviceUID: String?,
+        currentSelectedID: AudioObjectID?,
+        availableDevices: [CandidateDevice]
+    ) -> ReconciliationResult {
+        guard let savedDeviceUID, !savedDeviceUID.isEmpty else {
+            return ReconciliationResult(selectedDeviceID: nil, didChange: currentSelectedID != nil)
+        }
+        if let matched = availableDevices.first(where: { $0.uid == savedDeviceUID }) {
+            return ReconciliationResult(
+                selectedDeviceID: matched.id,
+                didChange: currentSelectedID != matched.id
+            )
+        }
+        return ReconciliationResult(selectedDeviceID: nil, didChange: currentSelectedID != nil)
     }
 }
 

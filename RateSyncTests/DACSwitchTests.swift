@@ -281,6 +281,7 @@ private final class TestDACPlayer: DACPlayerAccess {
     var currentID = "id"
     var title = "Song"
     var sampleRate = 192_000.0
+    var overrideReportedSampleRate: Double?? = nil
     var playback = PlayerPlaybackStatus.playing
     var snapshotCount = 0
     var actions = [String]()
@@ -295,7 +296,8 @@ private final class TestDACPlayer: DACPlayerAccess {
 
     func snapshot() -> DACPlayerSnapshot {
         snapshotCount += 1
-        return .init(id: currentID, title: title, artist: "Artist", album: "Album", sampleRate: sampleRate)
+        let rate = overrideReportedSampleRate ?? sampleRate
+        return .init(id: currentID, title: title, artist: "Artist", album: "Album", sampleRate: rate)
     }
     func trackID() -> String? { currentID }
     func state() -> PlayerPlaybackStatus { playback }
@@ -644,5 +646,97 @@ extension DACSwitchTests {
             return .init(rate: player.sampleRate, ticket: .init()) { XCTAssertEqual($0, .skipped) }
         }
         XCTAssertTrue(player.actions.isEmpty)
+    }
+
+    func testPauseSessionEnforcesTrackIDSampleRateModeAndAtmosAttribution() {
+        // 1. Mismatched expectedTrackIdentifier prevents pausing stale track
+        let stalePlayer = TestDACPlayer(music, volume: 50)
+        stalePlayer.currentID = "track-B"
+        stalePlayer.sampleRate = 48_000
+        let staleSession = session(stalePlayer)
+        XCTAssertEqual(
+            staleSession.pause(
+                snapshot: nil,
+                scriptRate: nil,
+                ticket: .init(),
+                expectedTrackIdentifier: "track-A",
+                expectedSampleRate: 96_000,
+                sampleRateMatchMode: .rejectMismatchIfReported,
+                enforceAppleMusicWritePolicy: true
+            ),
+            .skipped
+        )
+        XCTAssertTrue(stalePlayer.actions.isEmpty)
+
+        // 2. Same-label switch detected via live sample-rate mismatch blocks decoder/PCM pause
+        let mismatchPlayer = TestDACPlayer(music, volume: 50)
+        mismatchPlayer.currentID = "track-B"
+        mismatchPlayer.sampleRate = 48_000
+        let mismatchSession = session(mismatchPlayer)
+        XCTAssertEqual(
+            mismatchSession.pause(
+                snapshot: nil,
+                scriptRate: nil,
+                ticket: .init(),
+                expectedTrackIdentifier: nil,
+                expectedSampleRate: 96_000,
+                sampleRateMatchMode: .rejectMismatchIfReported,
+                enforceAppleMusicWritePolicy: true
+            ),
+            .skipped
+        )
+        XCTAssertTrue(mismatchPlayer.actions.isEmpty)
+
+        // 3. Unbound Atmos candidate discovering a track ID for the first time skips pause for recollection
+        let unboundAtmosPlayer = TestDACPlayer(music, volume: 50)
+        unboundAtmosPlayer.currentID = "track-B"
+        unboundAtmosPlayer.sampleRate = 96_000
+        let unboundAtmosSession = session(unboundAtmosPlayer)
+        XCTAssertEqual(
+            unboundAtmosSession.pause(
+                snapshot: nil,
+                scriptRate: nil,
+                ticket: .init(),
+                expectedTrackIdentifier: nil,
+                expectedSampleRate: nil,
+                sampleRateMatchMode: .ignore,
+                enforceAppleMusicWritePolicy: true
+            ),
+            .skipped
+        )
+        XCTAssertTrue(unboundAtmosPlayer.actions.isEmpty)
+
+        // 4. Confirmed same-track Atmos (bound ID) pauses cleanly even when track property rate differs
+        let boundAtmosPlayer = TestDACPlayer(music, volume: 50)
+        boundAtmosPlayer.currentID = "atmos-1"
+        boundAtmosPlayer.sampleRate = 96_000
+        let boundAtmosSession = session(boundAtmosPlayer)
+        XCTAssertEqual(
+            boundAtmosSession.pause(
+                snapshot: nil,
+                scriptRate: nil,
+                ticket: .init(),
+                expectedTrackIdentifier: "atmos-1",
+                expectedSampleRate: nil,
+                sampleRateMatchMode: .ignore,
+                enforceAppleMusicWritePolicy: true
+            ),
+            .paused("atmos-1")
+        )
+        XCTAssertEqual(boundAtmosPlayer.actions, ["level 0", "pause"])
+        finish(boundAtmosSession)
+
+        // 5. Combined query exposes snapshot metadata (ID & rate) for Apple Music track-ID binding
+        let combinedPlayer = TestDACPlayer(music, volume: 50)
+        combinedPlayer.currentID = "persistent-99"
+        combinedPlayer.sampleRate = 96_000
+        let combinedSession = session(combinedPlayer)
+        var capturedSnapshotID: String?
+        combinedSession.queryRateAndSnapshotThenPauseIfNeeded { result, snapshot in
+            XCTAssertEqual(result, .sampleRate(96_000))
+            capturedSnapshotID = snapshot?.id
+            return nil
+        }
+        XCTAssertEqual(capturedSnapshotID, "persistent-99")
     }
 }

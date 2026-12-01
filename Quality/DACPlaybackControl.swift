@@ -136,28 +136,42 @@ final class DACPlaybackSession {
     /// The caller selects the actual supported device format and reserves
     /// ownership before returning permission to silence the player.
     func queryRateAndPauseIfNeeded(authorize: (AppleMusicSampleRateQueryResult) -> AuthorizedPause?) {
+        queryRateAndSnapshotThenPauseIfNeeded { result, _ in authorize(result) }
+    }
+
+    func queryRateAndSnapshotThenPauseIfNeeded(
+        authorize: (AppleMusicSampleRateQueryResult, DACPlayerSnapshot?) -> AuthorizedPause?
+    ) {
         do {
             guard try player.state() == .playing else {
-                _ = authorize(.notPlaying)
+                _ = authorize(.notPlaying, nil)
                 return
             }
             let snapshot = try player.snapshot()
             guard matches(snapshot), let rate = snapshot.sampleRate else {
-                _ = authorize(.missingValue)
+                _ = authorize(.missingValue, nil)
                 return
             }
-            if let command = authorize(.sampleRate(rate)) {
+            if let command = authorize(.sampleRate(rate), snapshot) {
                 command.complete(pause(snapshot: snapshot, scriptRate: command.rate, ticket: command.ticket))
             }
         } catch {
             RateSyncLog.switching.error("[DAC] rate query: \(error.localizedDescription, privacy: .public)")
-            _ = authorize(.unavailable)
+            _ = authorize(.unavailable, nil)
         }
     }
 
     /// Called on the playback worker. Only the initial Music path supplies the
     /// exact snapshot whose rate the normal format selector just authorized.
-    func pause(snapshot: DACPlayerSnapshot?, scriptRate: Double?, ticket: DACCommandTicket) -> DACSwitchState.Event {
+    func pause(
+        snapshot: DACPlayerSnapshot?,
+        scriptRate: Double?,
+        ticket: DACCommandTicket,
+        expectedTrackIdentifier: String? = nil,
+        expectedSampleRate: Double? = nil,
+        sampleRateMatchMode: SampleRateMatchMode = .ignore,
+        enforceAppleMusicWritePolicy: Bool = false
+    ) -> DACSwitchState.Event {
         var issuedID: String?
         do {
             guard !ticket.isCancelled else { return .skipped }
@@ -165,6 +179,33 @@ final class DACPlaybackSession {
             guard matches(snapshot), scriptRate == nil || snapshot.sampleRate == scriptRate,
                   try player.state() == .playing, try player.trackID() == snapshot.id,
                   !ticket.isCancelled else { return .skipped }
+            if let expectedTrackIdentifier, snapshot.id != expectedTrackIdentifier {
+                return .skipped
+            }
+            if player.bundleID == PlayerProfile.appleMusic.bundleIdentifier,
+               enforceAppleMusicWritePolicy || expectedTrackIdentifier != nil || sampleRateMatchMode != .ignore {
+                let expectedIdentity = PlayerTrackIdentity(
+                    playerTrackID: expectedTrackIdentifier,
+                    title: title,
+                    artist: artist,
+                    album: album,
+                    sampleRate: expectedSampleRate
+                )
+                let liveIdentity = PlayerTrackIdentity(
+                    playerTrackID: snapshot.id,
+                    title: snapshot.title,
+                    artist: snapshot.artist,
+                    album: snapshot.album,
+                    sampleRate: snapshot.sampleRate
+                )
+                guard AppleMusicFormatPolicy.verifyLiveWriteCandidate(
+                    expected: expectedIdentity,
+                    live: liveIdentity,
+                    sampleRateMatchMode: sampleRateMatchMode
+                ) == .authorized else {
+                    return .skipped
+                }
+            }
             if try journal.silence(player, owner: owner) { timing("mute acknowledged") }
             // Muting (especially Spotify volume) can wait on a player reply.
             // A user skip or pause during that interval relinquishes control.

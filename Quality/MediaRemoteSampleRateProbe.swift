@@ -41,6 +41,17 @@ enum MediaRemoteSampleRateProbe {
         return unsafeBitCast(sym, to: (@convention(c) (DispatchQueue, @escaping MRGetNowPlayingApplicationPIDCompletion) -> Void).self)
     }()
 
+    private typealias MRGetNowPlayingApplicationIsPlayingCompletion = @convention(block) (UInt8) -> Void
+    private typealias MRGetNowPlayingApplicationIsPlaying = @convention(c) (
+        DispatchQueue, @escaping MRGetNowPlayingApplicationIsPlayingCompletion
+    ) -> Void
+
+    private static let getNowPlayingApplicationIsPlaying: MRGetNowPlayingApplicationIsPlaying? = {
+        guard let handle = mrHandle,
+              let sym = dlsym(handle, "MRMediaRemoteGetNowPlayingApplicationIsPlaying") else { return nil }
+        return unsafeBitCast(sym, to: MRGetNowPlayingApplicationIsPlaying.self)
+    }()
+
     /// Returns the process that MediaRemote currently considers the active
     /// Now Playing source. This is deliberately a lightweight query used
     /// only when two sources compete for control.
@@ -96,15 +107,12 @@ enum MediaRemoteSampleRateProbe {
             completeOnce.complete((nil, nil))
         }
         let queue = DispatchQueue.global(qos: .userInitiated)
-        getNowPlayingInfo(queue) { dict in
-            guard let dict = dict as? [String: Any] else {
-                completeOnce.complete((nil, nil))
-                return
-            }
-            // When we know which app triggered the event, verify it is still
-            // the active player before trusting its audio format keys.
-            guard let getNowPlayingApplicationPID else {
-                guard RateSwitchingPolicy.shouldAcceptUnverifiedMediaRemoteFormat(expectedPID: expectedPID) else {
+        guard let getNowPlayingApplicationPID else {
+            getNowPlayingInfo(queue) { dict in
+                guard expectedPID == nil,
+                      expectedBundleIdentifier == nil,
+                      RateSwitchingPolicy.shouldAcceptUnverifiedMediaRemoteFormat(expectedPID: nil),
+                      let dict = dict as? [String: Any] else {
                     RateSyncLog.switching.info("[MRProbe] active player PID API unavailable, ignoring unverified format")
                     completeOnce.complete((nil, nil))
                     return
@@ -112,31 +120,32 @@ enum MediaRemoteSampleRateProbe {
                 let sampleRate = TrackFormatResolutionPolicy.validSampleRate((dict[kSampleRate] as? NSNumber)?.doubleValue)
                 let bitDepth = TrackFormatResolutionPolicy.validBitDepth((dict[kBitDepth] as? NSNumber)?.intValue)
                 completeOnce.complete((sampleRate, bitDepth))
+            }
+            return
+        }
+
+        MediaRemoteFormatSnapshotPolicy.readStableSnapshot(
+            readPID: { callback in getNowPlayingApplicationPID(queue, callback) },
+            readInfo: { callback in getNowPlayingInfo(queue) { callback($0 as? [String: Any]) } }
+        ) { snapshot in
+            guard let snapshot else {
+                completeOnce.complete((nil, nil))
                 return
             }
-            getNowPlayingApplicationPID(queue) { activePID in
-                if let expectedPID, activePID != expectedPID {
-                    RateSyncLog.switching.info("[MRProbe] active player PID \(activePID) != event PID \(expectedPID), ignoring")
-                    completeOnce.complete((nil, nil))
-                    return
-                }
-                if expectedPID == nil, let expectedBundleIdentifier {
-                    let activeBundleID = activePID > 0
-                        ? NSRunningApplication(processIdentifier: activePID)?.bundleIdentifier
-                        : nil
-                    if activeBundleID != expectedBundleIdentifier {
-                        RateSyncLog.switching.info("[MRProbe] active bundle \(activeBundleID ?? "nil", privacy: .public) != event bundle \(expectedBundleIdentifier, privacy: .public), ignoring")
-                        completeOnce.complete((nil, nil))
-                        return
-                    }
-                }
-                let sampleRate = TrackFormatResolutionPolicy.validSampleRate((dict[kSampleRate] as? NSNumber)?.doubleValue)
-                let bitDepth = TrackFormatResolutionPolicy.validBitDepth((dict[kBitDepth] as? NSNumber)?.intValue)
-                if sampleRate != nil || bitDepth != nil {
-                    RateSyncLog.switching.info("[MRProbe] sampleRate=\(sampleRate ?? -1) bitDepth=\(bitDepth ?? -1)")
-                }
-                completeOnce.complete((sampleRate, bitDepth))
+            let bundleID = NSRunningApplication(processIdentifier: snapshot.pid)?.bundleIdentifier
+            guard MediaRemoteFormatSnapshotPolicy.accepts(
+                expectedPID: expectedPID,
+                expectedBundleIdentifier: expectedBundleIdentifier,
+                activePIDBefore: snapshot.pid,
+                activePIDAfter: snapshot.pid,
+                activeBundleIdentifier: bundleID
+            ) else {
+                completeOnce.complete((nil, nil))
+                return
             }
+            let sampleRate = TrackFormatResolutionPolicy.validSampleRate((snapshot.info[kSampleRate] as? NSNumber)?.doubleValue)
+            let bitDepth = TrackFormatResolutionPolicy.validBitDepth((snapshot.info[kBitDepth] as? NSNumber)?.intValue)
+            completeOnce.complete((sampleRate, bitDepth))
         }
     }
 
@@ -144,9 +153,19 @@ enum MediaRemoteSampleRateProbe {
     private static let kTitle = "kMRMediaRemoteNowPlayingInfoTitle"
     private static let kArtist = "kMRMediaRemoteNowPlayingInfoArtist"
     private static let kAlbum = "kMRMediaRemoteNowPlayingInfoAlbum"
+    private static let kDuration = "kMRMediaRemoteNowPlayingInfoDuration"
+    private static let kUniqueIdentifier = "kMRMediaRemoteNowPlayingInfoUniqueIdentifier"
+    private static let kContentItemIdentifier = "kMRMediaRemoteNowPlayingInfoContentItemIdentifier"
     private static let kArtworkData = "kMRMediaRemoteNowPlayingInfoArtworkData"
     private static let kArtworkMimeType = "kMRMediaRemoteNowPlayingInfoArtworkMIMEType"
-    private static let kIsPlaying = "kMRMediaRemoteNowPlayingInfoPlaybackRate"
+    private static let kPlaybackRate = "kMRMediaRemoteNowPlayingInfoPlaybackRate"
+    private static let kTimestamp = "kMRMediaRemoteNowPlayingInfoTimestamp"
+    private static let kPlayingState = "RateSyncPlaybackState"
+
+    struct NowPlayingSnapshot {
+        let trackInfo: TrackInfo
+        let trackIdentifier: String?
+    }
 
     /// Fetches a TrackInfo snapshot of whatever is currently playing,
     /// built from the Now Playing dict plus the active player's PID and
@@ -154,49 +173,94 @@ enum MediaRemoteSampleRateProbe {
     /// user changes the monitoring source, without waiting for the next
     /// MediaRemote event. Returns nil when nothing is playing or the
     /// probe is unavailable. Completion is called on an arbitrary queue.
-    static func fetchNowPlayingInfo(completion: @escaping (TrackInfo?) -> Void) {
-        guard let getNowPlayingInfo else {
+    static func fetchNowPlayingInfo(includeArtwork: Bool = true, completion: @escaping (TrackInfo?) -> Void) {
+        fetchNowPlayingSnapshot(includeArtwork: includeArtwork) { snapshot in
+            completion(snapshot?.trackInfo)
+        }
+    }
+
+    static func fetchNowPlayingSnapshot(includeArtwork: Bool = true, completion: @escaping (NowPlayingSnapshot?) -> Void) {
+        guard let getNowPlayingInfo, let getNowPlayingApplicationPID else {
             completion(nil)
             return
         }
-        let completeOnce = OneShotCompletion<TrackInfo?>(completion)
+        let completeOnce = OneShotCompletion<NowPlayingSnapshot?>(completion)
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.5) {
             completeOnce.complete(nil)
         }
         let queue = DispatchQueue.global(qos: .userInitiated)
-        getNowPlayingInfo(queue) { dict in
-            guard let dict = dict as? [String: Any] else {
+        MediaRemoteFormatSnapshotPolicy.readStableSnapshot(
+            readPID: { callback in getNowPlayingApplicationPID(queue, callback) },
+            readInfo: { callback in
+                getNowPlayingInfo(queue) { raw in
+                    guard let info = raw as? [String: Any] else { callback(nil); return }
+                    guard MediaRemoteFormatSnapshotPolicy.playbackRate(info[kPlaybackRate] as? NSNumber) == nil,
+                          let getNowPlayingApplicationIsPlaying else {
+                        callback(info)
+                        return
+                    }
+                    // Read the fallback state before the trailing PID check.
+                    getNowPlayingApplicationIsPlaying(queue) { state in
+                        var snapshot = info
+                        snapshot[kPlayingState] = state != 0
+                        callback(snapshot)
+                    }
+                }
+            }
+        ) { snapshot in
+            guard let snapshot else { completeOnce.complete(nil); return }
+            guard let bundleID = NSRunningApplication(processIdentifier: snapshot.pid)?.bundleIdentifier else {
                 completeOnce.complete(nil)
                 return
             }
-            guard let getNowPlayingApplicationPID else {
-                completeOnce.complete(nil)
-                return
-            }
-            getNowPlayingApplicationPID(queue) { pid in
-                guard pid > 0 else {
-                    completeOnce.complete(nil)
-                    return
-                }
-                let app = NSRunningApplication(processIdentifier: pid)
-                let artworkDataBase64: String?
-                if let artworkData = dict[kArtworkData] as? NSData,
-                   artworkData.length <= RateSyncWidgetConfiguration.maxArtworkDataBytes {
-                    artworkDataBase64 = artworkData.base64EncodedString(options: [])
-                } else {
-                    artworkDataBase64 = nil
-                }
-                let payload = TrackInfo.Payload(
-                    title: dict[kTitle] as? String,
-                    artist: dict[kArtist] as? String,
-                    album: dict[kAlbum] as? String,
-                    bundleIdentifier: app?.bundleIdentifier,
-                    artworkDataBase64: artworkDataBase64,
-                    artworkMimeType: dict[kArtworkMimeType] as? String,
-                    PID: pid
-                )
-                completeOnce.complete(TrackInfo(payload: payload))
-            }
+            let info = trackInfo(from: snapshot.info, pid: snapshot.pid, bundleIdentifier: bundleID, includeArtwork: includeArtwork)
+            let trackID = extractTrackIdentifier(from: snapshot.info)
+            completeOnce.complete(NowPlayingSnapshot(trackInfo: info, trackIdentifier: trackID))
         }
+    }
+
+    private static func extractTrackIdentifier(from dict: [String: Any]) -> String? {
+        if let str = dict[kUniqueIdentifier] as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        } else if let num = dict[kUniqueIdentifier] as? NSNumber, num.int64Value != 0 {
+            return num.stringValue
+        }
+        if let contentID = dict[kContentItemIdentifier] as? String {
+            let trimmed = contentID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
+    }
+
+    private static func trackInfo(from dict: [String: Any], pid: pid_t, bundleIdentifier: String, includeArtwork: Bool) -> TrackInfo {
+        let artworkDataBase64: String?
+        if includeArtwork, let artworkData = dict[kArtworkData] as? NSData,
+           artworkData.length <= RateSyncWidgetConfiguration.maxArtworkDataBytes {
+            artworkDataBase64 = artworkData.base64EncodedString(options: [])
+        } else {
+            artworkDataBase64 = nil
+        }
+        let playbackRate = MediaRemoteFormatSnapshotPolicy.playbackRate(dict[kPlaybackRate] as? NSNumber)
+        let state = playbackRate.map { $0 > 0 } ?? (dict[kPlayingState] as? Bool)
+        let durationMicros: Double? = {
+            guard let seconds = (dict[kDuration] as? NSNumber)?.doubleValue,
+                  seconds.isFinite, seconds > 0 else { return nil }
+            return seconds * 1_000_000
+        }()
+        let payload = TrackInfo.Payload(
+            title: dict[kTitle] as? String,
+            artist: dict[kArtist] as? String,
+            album: dict[kAlbum] as? String,
+            isPlaying: state,
+            durationMicros: durationMicros,
+            bundleIdentifier: bundleIdentifier,
+            artworkDataBase64: artworkDataBase64,
+            artworkMimeType: dict[kArtworkMimeType] as? String,
+            timestampEpochMicros: (dict[kTimestamp] as? Date).map { floor($0.timeIntervalSince1970 * 1_000_000) },
+            PID: pid,
+            playbackRate: playbackRate
+        )
+        return TrackInfo(payload: payload)
     }
 }

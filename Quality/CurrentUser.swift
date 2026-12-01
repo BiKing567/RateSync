@@ -27,7 +27,7 @@ class User {
     
     private func getAdminGroup() throws -> CSIdentity {
         let privilegeGroup = "admin" as CFString
-        let authority = CSGetDefaultIdentityAuthority().takeRetainedValue()
+        let authority = CSGetDefaultIdentityAuthority().takeUnretainedValue()
         let query = CSIdentityQueryCreateForName(kCFAllocatorDefault,
                                                  privilegeGroup,
                                                  kCSIdentityQueryStringEquals,

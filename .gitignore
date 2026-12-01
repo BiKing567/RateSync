@@ -67,3 +67,4 @@ TestAudio/
 
 ### Swift Package Manager / Build artifacts ###
 .build/
+build/

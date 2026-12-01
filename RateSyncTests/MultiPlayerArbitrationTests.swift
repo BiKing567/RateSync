@@ -573,6 +573,63 @@ final class MultiPlayerArbitrationTests: XCTestCase {
         XCTAssertFalse(preLaunch, "Record predating app launch must be rejected")
     }
 
+    func testHelperActivityCannotRestoreAnUnverifiedCachedTrack() {
+        for player in [PlayerProfile.neteaseMusic, PlayerProfile.qqMusic] {
+            let bundleID = player.bundleIdentifier
+            let spotify = PlayerProfile.spotify.bundleIdentifier
+            let helper = "com.bilibili.bilibiliPC.helper"
+            let playerPID: pid_t = 2001
+            let processes = [
+                AudioProcessSnapshot(pid: playerPID, bundleIdentifier: bundleID, isRunningOutput: true, outputDeviceIDs: [controlledDeviceID]),
+                AudioProcessSnapshot(pid: 2002, bundleIdentifier: spotify, isRunningOutput: true, outputDeviceIDs: [controlledDeviceID]),
+                AudioProcessSnapshot(pid: 2003, bundleIdentifier: helper, isRunningOutput: true, outputDeviceIDs: [controlledDeviceID])
+            ]
+            let activePlayers = MultiPlayerArbitrationPolicy.registeredPlayersWithActiveOutput(
+                processes: processes,
+                controlledDeviceID: controlledDeviceID
+            )
+            XCTAssertEqual(activePlayers, [bundleID, spotify])
+
+            let snapshots: [(bundleID: String?, pid: pid_t?, isPlaying: Bool?, isSameTrack: Bool, status: PlayerPlaybackStatus)] = [
+                (nil, nil, nil, false, .unknown),
+                (helper, 2003, true, false, .unknown),
+                (helper, playerPID, true, true, .unknown),
+                (bundleID, 2004, true, true, .unknown),
+                (bundleID, playerPID, nil, true, .unknown),
+                (bundleID, playerPID, false, true, .paused),
+                (bundleID, playerPID, true, false, .unknown),
+                (bundleID, playerPID, true, true, .playing)
+            ]
+            for snapshot in snapshots {
+                let status = PlayerPlaybackRecordValidator.statusFromLiveSnapshot(
+                    recordBundleIdentifier: bundleID,
+                    recordPID: playerPID,
+                    recordIsPlaying: true,
+                    recordTimestamp: Date(timeIntervalSince1970: 100),
+                    liveBundleIdentifier: snapshot.bundleID,
+                    livePID: snapshot.pid,
+                    liveIsPlaying: snapshot.isPlaying,
+                    isSameTrack: snapshot.isSameTrack,
+                    now: Date(timeIntervalSince1970: 200)
+                )
+                XCTAssertEqual(status, snapshot.status, bundleID)
+                let action = MultiPlayerArbitrationPolicy.evaluate(
+                    activeOutputPlayers: activePlayers,
+                    playbackStatuses: [bundleID: status, spotify: .paused],
+                    supportedSampleRates: [48_000, 88_200, 192_000],
+                    previousWasMultiPlayer: true
+                )
+                if snapshot.status == .playing {
+                    XCTAssertEqual(action, .singlePlayer(bundleIdentifier: bundleID, isTransitionFromMultiPlayer: true))
+                } else if case .keepCurrent = action {
+                    continue
+                } else {
+                    XCTFail("Unverified or paused playback changed arbitration for \(bundleID): \(action)")
+                }
+            }
+        }
+    }
+
     /// [P2-5] Device hardware verification: if setNominalSampleRate fails or readback
     /// nominal rate does not match target, verification must fail and prevent reporting success.
     func testP2_HardwareVerificationRejectionDoesNotPublishTargetRate() {
@@ -599,5 +656,626 @@ final class MultiPlayerArbitrationTests: XCTestCase {
             rateSetOk: true
         )
         XCTAssertTrue(applied, "Matching confirmed nominal rate must succeed")
+    }
+
+    func testPollingRetriesAnUnknownStateUntilThePlayerIsConfirmed() {
+        let player = PlayerProfile.spotify.bundleIdentifier
+        let players: Set<String> = [player]
+        func needsQuery(_ statuses: [String: PlayerPlaybackStatus], pending: Bool = false) -> Bool {
+            PlaybackWriteAuthorityPolicy.needsPollingQuery(
+                activePlayers: players, evaluatedPlayers: players, statuses: statuses, isPending: pending
+            )
+        }
+        XCTAssertTrue(needsQuery([:]))
+        XCTAssertTrue(needsQuery([player: .unknown]))
+        XCTAssertFalse(needsQuery([player: .unknown], pending: true))
+        XCTAssertFalse(needsQuery([player: .playing]))
+        XCTAssertFalse(needsQuery([player: .paused]))
+    }
+
+    func testSecondOutputRevokesSinglePlayerAuthorityBeforeItsNotification() {
+        let spotify = PlayerProfile.spotify.bundleIdentifier
+        let players: Set<String> = [spotify, PlayerProfile.neteaseMusic.bundleIdentifier]
+        XCTAssertFalse(PlaybackWriteAuthorityPolicy.canWrite(
+            targetBundleIdentifier: spotify, activePlayers: players, evaluatedPlayers: [spotify],
+            confirmedSinglePlayer: spotify, isArbitrationPending: false, playbackStatus: .playing
+        ))
+        XCTAssertTrue(PlaybackWriteAuthorityPolicy.needsPollingQuery(
+            activePlayers: players, evaluatedPlayers: [spotify], statuses: [spotify: .playing], isPending: false
+        ))
+    }
+
+    func testForeignOutputRequiresLiveEvidenceEvenForARecentPlayingRecord() {
+        XCTAssertNil(PlayerPlaybackRecordValidator.recentStatus(isFresh: true, isPlaying: true, hasOtherAudioSource: true))
+        XCTAssertEqual(PlayerPlaybackRecordValidator.recentStatus(isFresh: true, isPlaying: false, hasOtherAudioSource: true), .paused)
+        XCTAssertNil(PlayerPlaybackRecordValidator.recentStatus(isFresh: false, isPlaying: true, hasOtherAudioSource: false))
+    }
+
+    func testVerifiedPeerRetainsOnlyRecentExplicitPause() {
+        let now = Date(timeIntervalSince1970: 100)
+        for player in [PlayerProfile.qqMusic, PlayerProfile.neteaseMusic] {
+            for (age, expected): (TimeInterval, PlayerPlaybackStatus) in [(15, .paused), (15.001, .unknown)] {
+                let status = PlayerPlaybackRecordValidator.statusFromLiveSnapshot(
+                    recordBundleIdentifier: player.bundleIdentifier, recordPID: 101, recordIsPlaying: false,
+                    recordTimestamp: now.addingTimeInterval(-age),
+                    liveBundleIdentifier: PlayerProfile.spotify.bundleIdentifier, livePID: 102, liveIsPlaying: true,
+                    isSameTrack: false, now: now
+                )
+                XCTAssertEqual(status, expected, "\(player.bundleIdentifier), age \(age)")
+            }
+        }
+    }
+
+    func testStrictLiveEvidenceRejectsPeerPauseInferenceButAcceptsTargetPause() {
+        let now = Date(timeIntervalSince1970: 100)
+        for player in [PlayerProfile.qqMusic, PlayerProfile.neteaseMusic] {
+            func status(liveBundle: String, livePID: pid_t, playing: Bool, strict: Bool) -> PlayerPlaybackStatus {
+                PlayerPlaybackRecordValidator.statusFromLiveSnapshot(
+                    recordBundleIdentifier: player.bundleIdentifier, recordPID: 101, recordIsPlaying: false,
+                    recordTimestamp: now.addingTimeInterval(-5),
+                    liveBundleIdentifier: liveBundle, livePID: livePID, liveIsPlaying: playing,
+                    isSameTrack: false, requiresLiveEvidence: strict, now: now
+                )
+            }
+            let peer = PlayerProfile.spotify.bundleIdentifier
+            XCTAssertEqual(status(liveBundle: peer, livePID: 102, playing: true, strict: false), .paused)
+            XCTAssertEqual(status(liveBundle: peer, livePID: 102, playing: true, strict: true), .unknown)
+            XCTAssertEqual(status(liveBundle: player.bundleIdentifier, livePID: 101, playing: false, strict: true), .paused)
+            XCTAssertEqual(status(liveBundle: player.bundleIdentifier, livePID: 101, playing: false, strict: false), .paused)
+        }
+    }
+
+    func testResidentHelperStartingOutputInvalidatesTheEvaluationForThatDevice() {
+        let deviceID: AudioObjectID = 1
+        let music = AudioProcessSnapshot(pid: 10, bundleIdentifier: PlayerProfile.neteaseMusic.bundleIdentifier,
+                                         isRunningOutput: true, outputDeviceIDs: [deviceID])
+        func helper(outputs: Bool, device: AudioObjectID) -> AudioProcessSnapshot {
+            AudioProcessSnapshot(pid: 20, bundleIdentifier: "com.bilibili.helper",
+                                 isRunningOutput: outputs, outputDeviceIDs: [device])
+        }
+        func outputPIDs(_ process: AudioProcessSnapshot) -> Set<pid_t> {
+            PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: [music, process], on: deviceID)
+        }
+        let queriedAt = Date(timeIntervalSince1970: 10)
+        let idle = outputPIDs(helper(outputs: false, device: deviceID))
+        func isCurrent(with process: AudioProcessSnapshot) -> Bool {
+            PlaybackWriteAuthorityPolicy.isEvaluationCurrent(
+                evaluatedAt: queriedAt, evaluatedOutputPIDs: idle, activeOutputPIDs: outputPIDs(process), now: queriedAt
+            )
+        }
+        XCTAssertFalse(isCurrent(with: helper(outputs: true, device: deviceID)))
+        XCTAssertTrue(isCurrent(with: helper(outputs: true, device: 2)))
+    }
+
+    func testAnExpiredPauseOrPlayEvaluationIsPolledAgainWithTheSameStreams() {
+        let player = PlayerProfile.spotify.bundleIdentifier
+        let checkedAt = Date(timeIntervalSince1970: 10)
+        let age = PlaybackWriteAuthorityPolicy.maxEvaluationAge
+        let recentlyChecked = PlaybackWriteAuthorityPolicy.isEvaluationCurrent(
+            evaluatedAt: checkedAt, evaluatedOutputPIDs: [20], activeOutputPIDs: [20],
+            now: checkedAt.addingTimeInterval(age - 1)
+        )
+        let expired = PlaybackWriteAuthorityPolicy.isEvaluationCurrent(
+            evaluatedAt: checkedAt, evaluatedOutputPIDs: [20], activeOutputPIDs: [20],
+            now: checkedAt.addingTimeInterval(age)
+        )
+        for status: PlayerPlaybackStatus in [.paused, .playing] {
+            XCTAssertFalse(PlaybackWriteAuthorityPolicy.needsPollingQuery(
+                activePlayers: [player], evaluatedPlayers: [player], statuses: [player: status],
+                isPending: false, isEvaluationCurrent: recentlyChecked
+            ))
+            XCTAssertTrue(PlaybackWriteAuthorityPolicy.needsPollingQuery(
+                activePlayers: [player], evaluatedPlayers: [player], statuses: [player: status],
+                isPending: false, isEvaluationCurrent: expired
+            ))
+        }
+    }
+
+    func testPausedPlayerWithRetainedOutputCannotWriteFormat() {
+        XCTAssertFalse(
+            PlaybackWriteAuthorityPolicy.canWrite(
+                targetBundleIdentifier: "com.spotify.client",
+                activePlayers: ["com.spotify.client"],
+                evaluatedPlayers: ["com.spotify.client"],
+                confirmedSinglePlayer: "com.spotify.client",
+                isArbitrationPending: false,
+                playbackStatus: .paused
+            )
+        )
+    }
+
+    func testFreshPlayingPlayerWithConfirmedAuthorityCanWriteFormat() {
+        XCTAssertTrue(
+            PlaybackWriteAuthorityPolicy.canWrite(
+                targetBundleIdentifier: "com.spotify.client",
+                activePlayers: ["com.spotify.client"],
+                evaluatedPlayers: ["com.spotify.client"],
+                confirmedSinglePlayer: "com.spotify.client",
+                isArbitrationPending: false,
+                playbackStatus: .playing
+            )
+        )
+    }
+
+    func testUnregisteredBilibiliActivityCannotAuthorizeRegisteredPlayerWrite() {
+        XCTAssertFalse(
+            PlaybackWriteAuthorityPolicy.canWrite(
+                targetBundleIdentifier: "com.netease.163music",
+                activePlayers: ["com.bilibili.player"],
+                evaluatedPlayers: ["com.bilibili.player"],
+                confirmedSinglePlayer: "com.netease.163music",
+                isArbitrationPending: false,
+                playbackStatus: .playing
+            )
+        )
+    }
+
+    func testPlayerTrackIdentityRejectsSameMetadataWithDifferentTrackIDOrSampleRate() {
+        let oldVersion = PlayerTrackIdentity(
+            playerTrackID: "AM-96K",
+            title: "Same Song",
+            artist: "Same Artist",
+            album: "Same Album",
+            sampleRate: 96_000
+        )
+        let newVersionDifferentID = PlayerTrackIdentity(
+            playerTrackID: "AM-48K",
+            title: "Same Song",
+            artist: "Same Artist",
+            album: "Same Album",
+            sampleRate: 48_000
+        )
+        XCTAssertFalse(
+            PlayerTrackIdentity.matches(
+                expected: oldVersion,
+                live: newVersionDifferentID,
+                requiresMatchingSampleRate: true
+            )
+        )
+
+        let oldNoID = PlayerTrackIdentity(
+            playerTrackID: nil,
+            title: "Same Song",
+            artist: " ",
+            album: nil,
+            durationMicros: 240_000_000,
+            sampleRate: 96_000
+        )
+        let newNoIDChangedRate = PlayerTrackIdentity(
+            playerTrackID: nil,
+            title: "Same Song",
+            artist: nil,
+            album: "",
+            durationMicros: 240_000_000,
+            sampleRate: 48_000
+        )
+        XCTAssertFalse(
+            PlayerTrackIdentity.matches(
+                expected: oldNoID,
+                live: newNoIDChangedRate,
+                requiresMatchingSampleRate: true
+            )
+        )
+        XCTAssertTrue(
+            PlayerTrackIdentity.matches(
+                expected: oldNoID,
+                live: newNoIDChangedRate,
+                requiresMatchingSampleRate: false
+            )
+        )
+
+        let liveDifferentDuration = PlayerTrackIdentity(
+            playerTrackID: nil,
+            title: "Same Song",
+            artist: nil,
+            album: nil,
+            durationMicros: 185_000_000,
+            sampleRate: 96_000
+        )
+        XCTAssertFalse(
+            PlayerTrackIdentity.matches(
+                expected: oldNoID,
+                live: liveDifferentDuration,
+                requiresMatchingSampleRate: false
+            )
+        )
+
+        let atmosMatchedID = PlayerTrackIdentity(
+            playerTrackID: "AM-ATMOS-1",
+            title: "Spatial Song",
+            artist: "Artist",
+            album: "Album",
+            sampleRate: 44_100
+        )
+        XCTAssertTrue(
+            PlayerTrackIdentity.matches(
+                expected: PlayerTrackIdentity(
+                    playerTrackID: "AM-ATMOS-1",
+                    title: "Spatial Song",
+                    artist: "Artist",
+                    album: "Album",
+                    sampleRate: 48_000
+                ),
+                live: atmosMatchedID,
+                requiresMatchingSampleRate: false
+            )
+        )
+    }
+
+    func testAppleMusicOutputParserExtractsTrackIDAndMetadata() {
+        let sep = "\u{1F}"
+        let parsed = PlayerAppleScriptOutputParser.parseAppleMusicPlaybackState(
+            "playing\(sep)96000\(sep)PERSISTENT-123\(sep)Track Name\(sep)Artist Name\(sep)Album Name"
+        )
+        XCTAssertEqual(
+            parsed,
+            .playing(
+                sampleRate: 96_000,
+                trackIdentifier: "PERSISTENT-123",
+                title: "Track Name",
+                artist: "Artist Name",
+                album: "Album Name"
+            )
+        )
+
+        let missingRate = PlayerAppleScriptOutputParser.parseAppleMusicPlaybackState(
+            "playing\(sep)missing value\(sep)PERSISTENT-456\(sep)Song\(sep)\(sep)Album"
+        )
+        XCTAssertEqual(
+            missingRate,
+            .playing(
+                sampleRate: nil,
+                trackIdentifier: "PERSISTENT-456",
+                title: "Song",
+                artist: nil,
+                album: "Album"
+            )
+        )
+
+        XCTAssertEqual(PlayerAppleScriptOutputParser.parseAppleMusicPlaybackState("not playing"), .notPlaying)
+        XCTAssertEqual(PlayerAppleScriptOutputParser.parseAppleMusicPlaybackState("invalid-value"), .unavailable)
+    }
+
+    func testSpotifyOutputParserExtractsTrackIDAndMetadata() {
+        let sep = "\u{1F}"
+        let playing = PlayerAppleScriptOutputParser.parseSpotifyPlaybackState(
+            "playing\(sep)spotify:track:abc123\(sep)Song Title\(sep)Artist Name\(sep)Album Name"
+        )
+        XCTAssertEqual(
+            playing,
+            SpotifyPlaybackStateSnapshot(
+                status: .playing,
+                trackIdentifier: "spotify:track:abc123",
+                title: "Song Title",
+                artist: "Artist Name",
+                album: "Album Name"
+            )
+        )
+        XCTAssertEqual(
+            PlayerAppleScriptOutputParser.parseSpotifyPlaybackState("paused")?.status,
+            .paused
+        )
+        XCTAssertEqual(
+            PlayerAppleScriptOutputParser.parseSpotifyPlaybackState("stopped")?.status,
+            .stopped
+        )
+        XCTAssertEqual(PlayerAppleScriptOutputParser.parseAppleMusicPlaybackState("changing"), .unavailable)
+        XCTAssertNil(PlayerAppleScriptOutputParser.parseSpotifyPlaybackState("changing"))
+    }
+
+    func testSampleRateMatchModesHandleDecoderFallbackAndAtmosProperly() {
+        let candidate = PlayerTrackIdentity(
+            playerTrackID: nil,
+            title: "Same Label",
+            artist: "Artist",
+            album: "Album",
+            sampleRate: 96_000
+        )
+        let missingRateLive = PlayerTrackIdentity(
+            playerTrackID: "ID-A",
+            title: "Same Label",
+            artist: "Artist",
+            album: "Album",
+            sampleRate: nil
+        )
+        let mismatchRateLive = PlayerTrackIdentity(
+            playerTrackID: "ID-B",
+            title: "Same Label",
+            artist: "Artist",
+            album: "Album",
+            sampleRate: 48_000
+        )
+        let matchingRateLive = PlayerTrackIdentity(
+            playerTrackID: "ID-A",
+            title: "Same Label",
+            artist: "Artist",
+            album: "Album",
+            sampleRate: 96_000
+        )
+
+        XCTAssertTrue(PlayerTrackIdentity.matches(expected: candidate, live: missingRateLive, sampleRateMatchMode: .rejectMismatchIfReported))
+        XCTAssertFalse(PlayerTrackIdentity.matches(expected: candidate, live: mismatchRateLive, sampleRateMatchMode: .rejectMismatchIfReported))
+        XCTAssertTrue(PlayerTrackIdentity.matches(expected: candidate, live: matchingRateLive, sampleRateMatchMode: .rejectMismatchIfReported))
+
+        XCTAssertFalse(PlayerTrackIdentity.matches(expected: candidate, live: missingRateLive, sampleRateMatchMode: .requireExact))
+        XCTAssertTrue(PlayerTrackIdentity.matches(expected: candidate, live: mismatchRateLive, sampleRateMatchMode: .ignore))
+    }
+
+    func testAppleMusicFormatPolicyMatchModeAndLiveWriteVerification() {
+        let now = Date()
+        let pcmFormatLog = CMPlayerStats(
+            sampleRate: 96_000,
+            bitDepth: 24,
+            date: now,
+            isAppleMusicFormat: true,
+            isDolbyAtmos: false,
+            isSpatialAudio: false
+        )
+        let atmosLog = CMPlayerStats(
+            sampleRate: 48_000,
+            bitDepth: 24,
+            date: now,
+            isAppleMusicFormat: true,
+            isDolbyAtmos: true,
+            isSpatialAudio: false,
+            trackIdentifier: "ATMOS-1"
+        )
+        let spatialLog = CMPlayerStats(
+            sampleRate: 48_000,
+            bitDepth: 24,
+            date: now,
+            isAppleMusicFormat: true,
+            isDolbyAtmos: false,
+            isSpatialAudio: true,
+            trackIdentifier: "SPATIAL-1"
+        )
+
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.sampleRateMatchMode(for: .appleMusicFormatLog, format: pcmFormatLog),
+            .rejectMismatchIfReported
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.sampleRateMatchMode(for: .decoderLog, format: pcmFormatLog),
+            .rejectMismatchIfReported
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.sampleRateMatchMode(for: .appleMusicCurrentTrack, format: pcmFormatLog),
+            .requireExact
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.sampleRateMatchMode(
+                for: .appleMusicFormatLog,
+                format: atmosLog,
+                expectedTrackID: "ATMOS-1"
+            ),
+            .ignore
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.sampleRateMatchMode(
+                for: .appleMusicFormatLog,
+                format: spatialLog,
+                expectedTrackID: "SPATIAL-1"
+            ),
+            .ignore
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.sampleRateMatchMode(
+                for: .appleMusicFormatLog,
+                format: atmosLog,
+                expectedTrackID: "OTHER-TRACK"
+            ),
+            .rejectMismatchIfReported
+        )
+
+        let unboundCandidate = PlayerTrackIdentity(
+            playerTrackID: nil,
+            title: "Same Label",
+            artist: "Artist",
+            album: "Album",
+            sampleRate: 96_000
+        )
+        let newTrackLive48 = PlayerTrackIdentity(
+            playerTrackID: "ID-B",
+            title: "Same Label",
+            artist: "Artist",
+            album: "Album",
+            sampleRate: 48_000
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.verifyLiveWriteCandidate(
+                expected: unboundCandidate,
+                live: newTrackLive48,
+                sampleRateMatchMode: .rejectMismatchIfReported
+            ),
+            .rejected
+        )
+
+        let discoveredIDMissingRate = PlayerTrackIdentity(
+            playerTrackID: "ID-B",
+            title: "Same Label",
+            artist: "Artist",
+            album: "Album",
+            sampleRate: nil
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.verifyLiveWriteCandidate(
+                expected: unboundCandidate,
+                live: discoveredIDMissingRate,
+                sampleRateMatchMode: .rejectMismatchIfReported
+            ),
+            .requiresEvidenceRecollection(discoveredTrackID: "ID-B")
+        )
+
+        let missingIDAndRateLive = PlayerTrackIdentity(
+            playerTrackID: nil,
+            title: "Same Label",
+            artist: "Artist",
+            album: "Album",
+            sampleRate: nil
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.verifyLiveWriteCandidate(
+                expected: unboundCandidate,
+                live: missingIDAndRateLive,
+                sampleRateMatchMode: .rejectMismatchIfReported
+            ),
+            .authorized
+        )
+
+        let boundRecollectedCandidate = PlayerTrackIdentity(
+            playerTrackID: "ID-B",
+            title: "Same Label",
+            artist: "Artist",
+            album: "Album",
+            sampleRate: 88_200
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.verifyLiveWriteCandidate(
+                expected: boundRecollectedCandidate,
+                live: discoveredIDMissingRate,
+                sampleRateMatchMode: .rejectMismatchIfReported
+            ),
+            .authorized
+        )
+
+        let atmosCandidate = PlayerTrackIdentity(
+            playerTrackID: "ATMOS-1",
+            title: "Same Label",
+            artist: "Artist",
+            album: "Album",
+            sampleRate: 48_000
+        )
+        let liveProperty96 = PlayerTrackIdentity(
+            playerTrackID: "ATMOS-1",
+            title: "Same Label",
+            artist: "Artist",
+            album: "Album",
+            sampleRate: 96_000
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.verifyLiveWriteCandidate(
+                expected: atmosCandidate,
+                live: liveProperty96,
+                sampleRateMatchMode: .ignore
+            ),
+            .authorized
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.verifyLiveWriteCandidate(
+                expected: PlayerTrackIdentity(
+                    playerTrackID: nil,
+                    title: "Same Label",
+                    artist: "Artist",
+                    album: "Album",
+                    sampleRate: 48_000
+                ),
+                live: discoveredIDMissingRate,
+                sampleRateMatchMode: .ignore
+            ),
+            .requiresEvidenceRecollection(discoveredTrackID: "ID-B")
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.verifyLiveWriteCandidate(
+                expected: PlayerTrackIdentity(
+                    playerTrackID: nil,
+                    title: "Same Label",
+                    artist: "Artist",
+                    album: "Album",
+                    sampleRate: 48_000
+                ),
+                live: PlayerTrackIdentity(
+                    playerTrackID: "ID-B",
+                    title: "Same Label",
+                    artist: "Artist",
+                    album: "Album",
+                    sampleRate: 96_000
+                ),
+                sampleRateMatchMode: .ignore
+            ),
+            .requiresEvidenceRecollection(discoveredTrackID: "ID-B")
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.verifyLiveWriteCandidate(
+                expected: atmosCandidate,
+                live: PlayerTrackIdentity(
+                    playerTrackID: "ATMOS-1",
+                    title: "Same Label",
+                    artist: "Artist",
+                    album: "Album",
+                    sampleRate: nil
+                ),
+                sampleRateMatchMode: .ignore
+            ),
+            .authorized
+        )
+        XCTAssertEqual(
+            AppleMusicFormatPolicy.verifyLiveWriteCandidate(
+                expected: PlayerTrackIdentity(
+                    playerTrackID: nil,
+                    title: "Same Label",
+                    artist: "Artist",
+                    album: "Album",
+                    sampleRate: 48_000
+                ),
+                live: missingIDAndRateLive,
+                sampleRateMatchMode: .ignore
+            ),
+            .authorized
+        )
+    }
+
+    func testOutputDeviceSelectionPolicyReconcilesUnplugAndReplugWithoutLosingUID() {
+        let usbUID = "USB-DAC-UID"
+        let builtIn = OutputDeviceSelectionPolicy.CandidateDevice(id: 10, uid: "BuiltInSpeakerDeviceID")
+        let usbOld = OutputDeviceSelectionPolicy.CandidateDevice(id: 42, uid: usbUID)
+        let usbReplugged = OutputDeviceSelectionPolicy.CandidateDevice(id: 88, uid: usbUID)
+
+        // Steady state: same device object ID remains present
+        XCTAssertEqual(
+            OutputDeviceSelectionPolicy.reconcile(
+                savedDeviceUID: usbUID,
+                currentSelectedID: 42,
+                availableDevices: [builtIn, usbOld]
+            ),
+            .init(selectedDeviceID: 42, didChange: false)
+        )
+
+        // Unplugged: selected device drops back to nil (using default device), saved UID untouched
+        XCTAssertEqual(
+            OutputDeviceSelectionPolicy.reconcile(
+                savedDeviceUID: usbUID,
+                currentSelectedID: 42,
+                availableDevices: [builtIn]
+            ),
+            .init(selectedDeviceID: nil, didChange: true)
+        )
+
+        // Replugged with new CoreAudio AudioObjectID: automatically rebinds to new ID
+        XCTAssertEqual(
+            OutputDeviceSelectionPolicy.reconcile(
+                savedDeviceUID: usbUID,
+                currentSelectedID: nil,
+                availableDevices: [builtIn, usbReplugged]
+            ),
+            .init(selectedDeviceID: 88, didChange: true)
+        )
+
+        // Default Device mode (no saved UID): stays nil cleanly, clears stale selection if any
+        XCTAssertEqual(
+            OutputDeviceSelectionPolicy.reconcile(
+                savedDeviceUID: nil,
+                currentSelectedID: nil,
+                availableDevices: [builtIn, usbReplugged]
+            ),
+            .init(selectedDeviceID: nil, didChange: false)
+        )
+        XCTAssertEqual(
+            OutputDeviceSelectionPolicy.reconcile(
+                savedDeviceUID: nil,
+                currentSelectedID: 42,
+                availableDevices: [builtIn]
+            ),
+            .init(selectedDeviceID: nil, didChange: true)
+        )
     }
 }
