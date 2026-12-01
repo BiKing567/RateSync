@@ -31,8 +31,8 @@ struct MenuView: View {
             Toggle(isOn: $defaults.userPreferBitDepthDetection) {
                 Text("Bit Depth Switching", comment: "Menu toggle: switch bit depth along with sample rate")
             }
-            .onChange(of: defaults.userPreferBitDepthDetection) { _, _ in
-                outputDevices.bitDepthPreferenceDidChange()
+            .onChange(of: defaults.userPreferBitDepthDetection) { _, newValue in
+                outputDevices.bitDepthPreferenceDidChange(isEnabled: newValue)
             }
 
             Toggle(isOn: $defaults.userPreferSampleRateMultiples) {
@@ -83,18 +83,19 @@ struct MenuView: View {
 
             Menu {
                 Button {
+                    let targetDefaults = defaults
                     let panel = NSOpenPanel()
                     panel.canChooseFiles = true
                     panel.canChooseDirectories = false
                     panel.allowsMultipleSelection = false
                     panel.message = NSLocalizedString("Select a script that should be invoked when sample rate changes.", comment: "Script selection panel message")
 
-                    panel.begin { response in
+                    panel.begin { [weak targetDefaults] response in
                         guard response == .OK, let path = panel.url?.path else { return }
                         let isValid = UserScriptValidator.isValid(at: path)
-                        DispatchQueue.main.async { [weak defaults] in
+                        DispatchQueue.main.async {
                             if isValid {
-                                defaults?.shellScriptPath = path
+                                targetDefaults?.shellScriptPath = path
                             } else {
                                 let alert = NSAlert()
                                 alert.messageText = NSLocalizedString("Invalid Script", comment: "Alert title for invalid script")

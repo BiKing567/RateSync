@@ -27,10 +27,10 @@ extension OutputDevices {
     }
 
     func handlePlayerPauseOrStop(_ trackInfo: TrackInfo, eventDate: Date?) {
-        // Invalidate current single-track generation & pending candidate so in-flight queries are discarded
-        self.cancelRetryTimer()
-        self.currentTrackGeneration &+= 1
-        self.pendingCandidate = nil
+        // A pause/stop revokes every in-flight format write, including work
+        // that belongs to a different player but is still queued on the
+        // serial process queue.
+        self.invalidatePendingFormatWrites(reason: "current player paused or stopped")
 
         let newMediaTrack = MediaTrack(trackInfo: trackInfo)
         let trackChanged = (self.currentTrack != newMediaTrack)
@@ -109,12 +109,15 @@ extension OutputDevices {
 
             if !isSameSong {
                 self.confirmedPlayerFormats.removeValue(forKey: bundleID)
+                self.confirmedPlayerTrackIdentifiers.removeValue(forKey: bundleID)
                 if bundleID == PlayerProfile.appleMusic.bundleIdentifier {
+                    self.appleMusicRateBoundTrack = nil
                     self.appleMusicLastKnownCurrentTrackSampleRate = nil
                     self.appleMusicFormatEvidence = nil
                     self.appleMusicDecoderFormatEvidence = nil
                     self.appleMusicFallbackFormat = nil
                     self.appleMusicFallbackAttemptedForTrack = false
+                    self.appleMusicMinimumLogDate = nil
                     self.appleMusicAtmosProbeScheduledGeneration = nil
                     self.appleMusicAtmosProbeCompletedGeneration = nil
                     self.appleMusicAtmosProbeLastCompletedAt = nil
@@ -126,7 +129,7 @@ extension OutputDevices {
                 self.lastTrackChangeDatesByPlayer[bundleID] = receivedAt.addingTimeInterval(-0.5)
             }
 
-            let controlledDevice = self.selectedOutputDevice ?? self.defaultOutputDevice
+            let controlledDevice = self.controlledOutputDevice
             guard let controlledDeviceID = controlledDevice?.id else { return }
 
             let processes = self.audioProcessMonitor.currentAudioProcesses()
@@ -149,7 +152,7 @@ extension OutputDevices {
                 self.multiPlayerStabilizationWorkItem?.cancel()
                 self.multiPlayerStabilizationWorkItem = nil
 
-                self.confirmedPlayingDatesByPlayer[bundleID] = nil
+                self.resolvedPlaybackStatuses[bundleID] = .paused
                 if self.arbitrationConfirmedSinglePlayer == bundleID {
                     self.arbitrationConfirmedSinglePlayer = nil
                 }
@@ -161,10 +164,12 @@ extension OutputDevices {
                 if isCurrentPlayer {
                     RateSyncLog.switching.info("[Pause/Stop] current player \(bundleID, privacy: .public) paused/stopped (shouldAccept=\(shouldAccept)), invalidating in-flight track queries")
                     self.handlePlayerPauseOrStop(trackInfo, eventDate: receivedAt)
+                } else {
+                    self.invalidatePendingFormatWrites(reason: "player \(bundleID) paused or stopped")
                 }
             } else if shouldAccept {
                 let hasMultipleActivePlayers = activePlayers.count > 1
-                let isMultiPlayerPendingOrActive = self.isMultiPlayerConflictActive || self.arbitrationTracker.isStabilizationScheduled
+                let isMultiPlayerPendingOrActive = self.isMultiPlayerConflictActiveOnProcessQueue || self.arbitrationTracker.isStabilizationScheduled
                 if !hasMultipleActivePlayers && !isMultiPlayerPendingOrActive {
                     self.handleTrackDidChange(trackInfo, eventDate: receivedAt)
                 }
@@ -183,7 +188,7 @@ extension OutputDevices {
     func evaluateMultiPlayerActivity() {
         processQueue.async { [weak self] in
             guard let self else { return }
-            let controlledDevice = self.selectedOutputDevice ?? self.defaultOutputDevice
+            let controlledDevice = self.controlledOutputDevice
             guard let controlledDeviceID = controlledDevice?.id else { return }
 
             let processes = self.audioProcessMonitor.currentAudioProcesses()
@@ -203,8 +208,14 @@ extension OutputDevices {
     func evaluateMultiPlayerActivityInternal(
         controlledDeviceID: AudioObjectID,
         processes: [AudioProcessSnapshot],
-        activeOutputPlayers: Set<String>
+        activeOutputPlayers: Set<String>,
+        requiresLiveEvidence: Bool = false,
+        fromSteadyStatePolling: Bool = false
     ) {
+        let evaluatedAt = Date()
+        let outputPIDs = PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: processes, on: controlledDeviceID)
+        let outputChanged = self.arbitrationEvaluatedDeviceID == controlledDeviceID
+            && self.arbitrationEvaluatedOutputPIDs != outputPIDs
         // Increment query generation UPFRONT via tracker so any pending previous async query results are discarded!
         let queryGen = self.arbitrationTracker.beginQuery()
 
@@ -228,27 +239,33 @@ extension OutputDevices {
             self.multiPlayerStabilizationWorkItem = nil
             self.isArbitrationPending = false
             self.arbitrationConfirmedSinglePlayer = nil
-            if self.isMultiPlayerConflictActive {
-                self.isMultiPlayerConflictActive = false
+            self.arbitrationEvaluatedAt = nil
+            self.resolvedPlaybackStatuses.removeAll()
+            if self.isMultiPlayerConflictActiveOnProcessQueue {
+                self.setMultiPlayerConflictActive(false)
             }
             return
         }
 
-        if activeOutputPlayers.count > 1 || playersChanged {
-            self.isArbitrationPending = true
+        self.isArbitrationPending = true
+        if playersChanged {
             self.arbitrationConfirmedSinglePlayer = nil
         }
 
         // Map active PIDs for each player outputting to the controlled device
         var playerActivePIDs: [String: Set<pid_t>] = [:]
+        var hasOtherAudioSource = false
         for proc in processes where proc.isRunningOutput && proc.outputDeviceIDs.contains(controlledDeviceID) {
             if let bID = proc.bundleIdentifier, activeOutputPlayers.contains(bID) {
                 playerActivePIDs[bID, default: []].insert(proc.pid)
+            } else {
+                hasOtherAudioSource = true
             }
         }
 
         let group = DispatchGroup()
         var statuses: [String: PlayerPlaybackStatus] = [:]
+        var resolvedIdentities: [String: PlayerTrackIdentity] = [:]
         let lock = NSLock()
 
         for player in activeOutputPlayers {
@@ -258,7 +275,14 @@ extension OutputDevices {
             self.playerPlaybackResolver.resolvePlaybackStatus(
                 for: player,
                 activeProcessIDs: activePIDs,
-                latestRecord: latestRecord
+                latestRecord: latestRecord,
+                hasOtherAudioSource: hasOtherAudioSource,
+                requiresLiveEvidence: requiresLiveEvidence || (outputChanged && hasOtherAudioSource),
+                onTrackIdentityResolved: { identity in
+                    lock.lock()
+                    resolvedIdentities[player] = identity
+                    lock.unlock()
+                }
             ) { status in
                 lock.lock()
                 statuses[player] = status
@@ -269,9 +293,6 @@ extension OutputDevices {
 
         group.notify(queue: self.processQueue) { [weak self] in
             guard let self else { return }
-            for (player, status) in statuses where status == .playing {
-                self.confirmedPlayingDatesByPlayer[player] = Date()
-            }
             // Stale query guard: must match the query generation recorded at start
             guard self.arbitrationTracker.isQueryResultValid(queryGen: queryGen) else {
                 RateSyncLog.switching.info("[MultiPlayer] stale query result generation \(queryGen) vs current \(self.arbitrationTracker.queryGeneration), discarded")
@@ -280,18 +301,142 @@ extension OutputDevices {
             self.isArbitrationPending = false
 
             // Controlled device check: verify device has not changed during async query
-            let currentDevice = self.selectedOutputDevice ?? self.defaultOutputDevice
+            let currentDevice = self.controlledOutputDevice
             guard let currentDeviceID = currentDevice?.id, currentDeviceID == controlledDeviceID else {
                 RateSyncLog.switching.info("[MultiPlayer] controlled device changed during arbitration, discarded")
                 return
             }
+
+            // Only a current query may update the status cache. A late result
+            // from before a pause must not restore the old player's write
+            // authority when a helper process causes another re-evaluation.
+            let currentProcesses = self.audioProcessMonitor.currentAudioProcesses()
+            guard PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: currentProcesses, on: controlledDeviceID) == outputPIDs else {
+                self.arbitrationEvaluatedAt = nil
+                self.arbitrationConfirmedSinglePlayer = nil
+                return
+            }
+            var trackChangedFromDirectQuery = Set<String>()
+            for (player, identity) in resolvedIdentities {
+                guard statuses[player] == .playing,
+                      let resolvedTitle = identity.title, !resolvedTitle.isEmpty,
+                      let activePID = playerActivePIDs[player]?.sorted().first else {
+                    continue
+                }
+                let existingRecord = self.latestPlayerRecords[player]
+                let knownID = self.confirmedPlayerTrackIdentifiers[player] ?? existingRecord?.trackIdentifier
+                if let existingRecord {
+                    let expectedMetadata = PlayerTrackIdentity(
+                        playerTrackID: knownID,
+                        title: existingRecord.trackInfo.payload.title,
+                        artist: existingRecord.trackInfo.payload.artist,
+                        album: existingRecord.trackInfo.payload.album
+                    )
+                    let metadataChanged = !PlayerTrackIdentity.matches(
+                        expected: expectedMetadata,
+                        live: identity,
+                        sampleRateMatchMode: .ignore
+                    )
+                    if metadataChanged {
+                        let directTrackInfo = TrackInfo(payload: TrackInfo.Payload(
+                            title: resolvedTitle,
+                            artist: identity.artist,
+                            album: identity.album,
+                            isPlaying: true,
+                            bundleIdentifier: player,
+                            PID: activePID
+                        ))
+                        let newRecord = PlayerTrackRecord(
+                            trackInfo: directTrackInfo,
+                            bundleIdentifier: player,
+                            processID: activePID,
+                            recordedAt: evaluatedAt,
+                            trackIdentifier: identity.playerTrackID
+                        )
+                        self.latestPlayerRecords[player] = newRecord
+                        self.confirmedPlayerFormats.removeValue(forKey: player)
+                        if let trackID = identity.playerTrackID {
+                            self.confirmedPlayerTrackIdentifiers[player] = trackID
+                        } else {
+                            self.confirmedPlayerTrackIdentifiers.removeValue(forKey: player)
+                        }
+                        if player == PlayerProfile.appleMusic.bundleIdentifier {
+                            self.appleMusicRateBoundTrack = nil
+                            self.appleMusicLastKnownCurrentTrackSampleRate = nil
+                            self.appleMusicFormatEvidence = nil
+                            self.appleMusicDecoderFormatEvidence = nil
+                            self.appleMusicFallbackFormat = nil
+                            self.appleMusicFallbackAttemptedForTrack = false
+                            self.appleMusicMinimumLogDate = (identity.playerTrackID != nil && identity.sampleRate == nil) ? Date() : nil
+                            self.appleMusicAtmosProbeScheduledGeneration = nil
+                            self.appleMusicAtmosProbeCompletedGeneration = nil
+                            self.appleMusicAtmosProbeLastCompletedAt = nil
+                            self.logStatsCache.removeAll()
+                        }
+                        self.trackStartedAtByPlayer[player] = evaluatedAt
+                        self.lastTrackChangeDatesByPlayer[player] = evaluatedAt.addingTimeInterval(-0.5)
+                        trackChangedFromDirectQuery.insert(player)
+                    } else if let trackID = identity.playerTrackID,
+                              knownID == nil,
+                              self.pendingCandidate == nil,
+                              self.pendingFormatWriteCheck == nil,
+                              self.confirmedPlayerFormats[player] == nil {
+                        if player == PlayerProfile.appleMusic.bundleIdentifier && identity.sampleRate == nil {
+                            self.appleMusicFormatEvidence = nil
+                            self.appleMusicDecoderFormatEvidence = nil
+                            self.appleMusicFallbackFormat = nil
+                            self.appleMusicFallbackAttemptedForTrack = false
+                            self.appleMusicLastKnownCurrentTrackSampleRate = nil
+                            self.appleMusicMinimumLogDate = Date()
+                            self.logStatsCache.removeAll()
+                        }
+                        self.confirmedPlayerTrackIdentifiers[player] = trackID
+                    }
+                } else {
+                    let directTrackInfo = TrackInfo(payload: TrackInfo.Payload(
+                        title: resolvedTitle,
+                        artist: identity.artist,
+                        album: identity.album,
+                        isPlaying: true,
+                        bundleIdentifier: player,
+                        PID: activePID
+                    ))
+                    let newRecord = PlayerTrackRecord(
+                        trackInfo: directTrackInfo,
+                        bundleIdentifier: player,
+                        processID: activePID,
+                        recordedAt: evaluatedAt,
+                        trackIdentifier: identity.playerTrackID
+                    )
+                    self.latestPlayerRecords[player] = newRecord
+                    if let trackID = identity.playerTrackID {
+                        if player == PlayerProfile.appleMusic.bundleIdentifier && identity.sampleRate == nil {
+                            self.appleMusicFormatEvidence = nil
+                            self.appleMusicDecoderFormatEvidence = nil
+                            self.appleMusicFallbackFormat = nil
+                            self.appleMusicFallbackAttemptedForTrack = false
+                            self.appleMusicLastKnownCurrentTrackSampleRate = nil
+                            self.appleMusicMinimumLogDate = Date()
+                            self.logStatsCache.removeAll()
+                        }
+                        self.confirmedPlayerTrackIdentifiers[player] = trackID
+                    }
+                    self.trackStartedAtByPlayer[player] = evaluatedAt
+                    self.lastTrackChangeDatesByPlayer[player] = evaluatedAt.addingTimeInterval(-0.5)
+                    trackChangedFromDirectQuery.insert(player)
+                }
+            }
+            self.arbitrationEvaluatedAt = evaluatedAt
+            self.arbitrationEvaluatedDeviceID = controlledDeviceID
+            self.arbitrationEvaluatedOutputPIDs = outputPIDs
+            self.resolvedPlaybackStatuses = statuses
 
             let supportedRates = currentDevice?.nominalSampleRates ?? []
             let action = MultiPlayerArbitrationPolicy.evaluate(
                 activeOutputPlayers: activeOutputPlayers,
                 playbackStatuses: statuses,
                 supportedSampleRates: supportedRates,
-                previousWasMultiPlayer: self.isMultiPlayerConflictActive
+                previousWasMultiPlayer: self.isMultiPlayerConflictActiveOnProcessQueue
             )
 
             switch action {
@@ -306,14 +451,14 @@ extension OutputDevices {
                     self.arbitrationTracker.cancelStabilization(reason: "device does not support target rate")
                     self.multiPlayerStabilizationWorkItem?.cancel()
                     self.multiPlayerStabilizationWorkItem = nil
-                    if self.isMultiPlayerConflictActive {
-                        self.isMultiPlayerConflictActive = false
+                    if self.isMultiPlayerConflictActiveOnProcessQueue {
+                        self.setMultiPlayerConflictActive(false)
                     }
                     self.arbitrationTracker.resetConflict()
                     return
                 }
 
-                if self.isMultiPlayerConflictActive {
+                if self.isMultiPlayerConflictActiveOnProcessQueue {
                     if currentDevice?.nominalSampleRate != targetRate {
                         self.commitMultiPlayerConflict(targetRate: targetRate, isSupportedByDevice: true, deviceID: controlledDeviceID)
                     }
@@ -327,9 +472,10 @@ extension OutputDevices {
                         let workItem = DispatchWorkItem { [weak self] in
                             guard let self else { return }
                             self.processQueue.async {
+                                guard self.arbitrationTracker.scheduledStateVersion == timerVersion else { return }
                                 self.multiPlayerStabilizationWorkItem = nil
 
-                                let nowDevice = self.selectedOutputDevice ?? self.defaultOutputDevice
+                                let nowDevice = self.controlledOutputDevice
                                 guard let nowDeviceID = nowDevice?.id, nowDeviceID == controlledDeviceID else {
                                     self.arbitrationTracker.cancelStabilization(reason: "controlled device changed during stabilization")
                                     return
@@ -360,7 +506,7 @@ extension OutputDevices {
                                     return
                                 }
 
-                                self.arbitrationTracker.endStabilizationTimer(timerVersion: timerVersion)
+                                guard self.arbitrationTracker.endStabilizationTimer(timerVersion: timerVersion) else { return }
                                 self.commitMultiPlayerConflict(targetRate: targetRate, isSupportedByDevice: isSupported, deviceID: nowDeviceID)
                             }
                         }
@@ -377,19 +523,53 @@ extension OutputDevices {
                 self.multiPlayerStabilizationWorkItem?.cancel()
                 self.multiPlayerStabilizationWorkItem = nil
                 self.arbitrationConfirmedSinglePlayer = bundleID
-                self.confirmedPlayingDatesByPlayer[bundleID] = Date()
 
                 let currentTrackBundleID = self.currentTrack.flatMap { Self.resolveBundleIdentifier(track: $0) }
                 let currentTrackUID = self.currentTrack?.id
                 let latestTrackUID = self.latestPlayerRecords[bundleID]?.trackInfo.payload.uniqueIdentifier
-                let isTrackChanged = latestTrackUID != nil && currentTrackUID != latestTrackUID
-                let needsRecovery = self.isMultiPlayerConflictActive || isTransitionFromMultiPlayer || currentTrackBundleID != bundleID || isTrackChanged
+                let isTrackChanged = trackChangedFromDirectQuery.contains(bundleID)
+                    || (latestTrackUID != nil && currentTrackUID != latestTrackUID)
+                let needsRecovery = self.isMultiPlayerConflictActiveOnProcessQueue || isTransitionFromMultiPlayer || currentTrackBundleID != bundleID || isTrackChanged
 
                 if needsRecovery {
-                    self.isMultiPlayerConflictActive = false
+                    self.setMultiPlayerConflictActive(false)
                     self.arbitrationTracker.resetConflict()
                     RateSyncLog.switching.info("[MultiPlayer] recovering single player \(bundleID, privacy: .public)")
                     self.reevaluateSinglePlayerFormat(bundleIdentifier: bundleID)
+                } else if let currentTrack = self.currentTrack,
+                          Self.resolveBundleIdentifier(track: currentTrack) == bundleID {
+                    if !self.isAppleMusicSource && self.formatProbeBudget.isPaused {
+                        let now = Date()
+                        let record = self.latestPlayerRecords[bundleID]
+                        let resumedAt = record?.trackInfo.payload.isPlaying == true ? record?.recordedAt : nil
+                        self.resumeFormatProbing(at: resumedAt ?? now)
+                    }
+                    // The initial track event can arrive before arbitration
+                    // finishes. Re-run the probe now that a fresh single-player
+                    // authority has been established; when triggered from the
+                    // periodic polling timer, skip re-probing already-settled tracks.
+                    let shouldRerunProbe: Bool
+                    if fromSteadyStatePolling {
+                        let deviceMatched = self.isCurrentDeviceMatched(for: currentTrack, device: currentDevice)
+                        let effectiveAppleMusicState: AppleMusicSampleRateState = self.appleMusicSampleRateState == .notPlaying
+                            ? .waiting
+                            : self.appleMusicSampleRateState
+                        shouldRerunProbe = SteadyStatePollingPolicy.shouldPollTrack(
+                            hasCurrentTrack: true,
+                            isTrackLocked: self.isTrackLockedOnDevice(currentTrack, device: currentDevice),
+                            isDeviceMatched: deviceMatched,
+                            hasPendingCandidate: self.pendingCandidate != nil,
+                            appleMusicState: effectiveAppleMusicState,
+                            trackStartedAt: self.currentTrackRequeryStartedAt ?? self.currentTrackStartedAt,
+                            now: Date(),
+                            isPlaybackPaused: !self.isAppleMusicSource && self.formatProbeBudget.isPaused
+                        )
+                    } else {
+                        shouldRerunProbe = true
+                    }
+                    if shouldRerunProbe {
+                        self.switchLatestSampleRate(for: currentTrack, generation: self.currentTrackGeneration)
+                    }
                 }
 
             case .keepCurrent(let reason):
@@ -397,9 +577,10 @@ extension OutputDevices {
                 self.arbitrationTracker.cancelStabilization(reason: reason)
                 self.multiPlayerStabilizationWorkItem?.cancel()
                 self.multiPlayerStabilizationWorkItem = nil
+                self.invalidatePendingFormatWrites(reason: "arbitration kept current format: \(reason)")
                 if !reason.contains("cannot be determined") {
-                    if self.isMultiPlayerConflictActive {
-                        self.isMultiPlayerConflictActive = false
+                    if self.isMultiPlayerConflictActiveOnProcessQueue {
+                        self.setMultiPlayerConflictActive(false)
                         self.arbitrationTracker.resetConflict()
                     }
                 }
@@ -409,18 +590,97 @@ extension OutputDevices {
     }
 
     func commitMultiPlayerConflict(targetRate: Double, isSupportedByDevice: Bool, deviceID: AudioObjectID) {
+        let processes = audioProcessMonitor.currentAudioProcesses()
+        guard !isArbitrationPending,
+              isPlaybackEvaluationCurrent(processes: processes, deviceID: deviceID) else {
+            return
+        }
         guard isSupportedByDevice else {
             RateSyncLog.switching.info("[MultiPlayer] device does not support \(targetRate, privacy: .public) Hz, keeping current format")
-            self.isMultiPlayerConflictActive = false
+            self.setMultiPlayerConflictActive(false)
             self.arbitrationTracker.resetConflict()
             return
         }
-        guard let device = self.selectedOutputDevice ?? self.defaultOutputDevice,
+        guard let device = self.controlledOutputDevice,
               device.id == deviceID else {
-            self.isMultiPlayerConflictActive = false
+            self.setMultiPlayerConflictActive(false)
             self.arbitrationTracker.resetConflict()
             return
         }
+
+        // Records can start the wait, but the write needs fresh playing evidence.
+        // Keep these answers local to the conflict path; they do not authorize single-player writes.
+        let candidates = conflictPlaybackPIDs(in: processes, on: deviceID)
+        guard candidates.count >= 2 else { return }
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        let queryGeneration = arbitrationTracker.queryGeneration
+        let trackGeneration = currentTrackGeneration
+        let outputPIDs = PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: processes, on: deviceID)
+        let maxAnswerAge = PlaybackWriteAuthorityPolicy.maxLiveAnswerAge
+
+        func confirm(_ players: [String: Set<pid_t>], keeping recentAnswers: [String: TimeInterval]) {
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var playingAnswers = recentAnswers
+            for (bundleID, pids) in players {
+                group.enter()
+                playerPlaybackResolver.resolvePlaybackStatus(
+                    for: bundleID, activeProcessIDs: pids, latestRecord: latestPlayerRecords[bundleID],
+                    hasOtherAudioSource: true, requiresLiveEvidence: true
+                ) { status in
+                    let answeredAt = ProcessInfo.processInfo.systemUptime
+                    if status == .playing {
+                        lock.lock()
+                        playingAnswers[bundleID] = answeredAt
+                        lock.unlock()
+                    }
+                    group.leave()
+                }
+            }
+
+            group.notify(queue: processQueue) { [weak self] in
+                guard let self, !self.isArbitrationPending,
+                      self.arbitrationTracker.isQueryResultValid(queryGen: queryGeneration),
+                      self.currentTrackGeneration == trackGeneration,
+                      let liveDevice = self.controlledOutputDevice,
+                      liveDevice.id == deviceID,
+                      liveDevice.uid == device.uid else { return }
+
+                let liveProcesses = self.audioProcessMonitor.currentAudioProcesses()
+                guard self.conflictPlaybackPIDs(in: liveProcesses, on: deviceID) == candidates,
+                      PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: liveProcesses, on: deviceID) == outputPIDs,
+                      self.isPlaybackEvaluationCurrent(processes: liveProcesses, deviceID: deviceID),
+                      liveDevice.nominalSampleRates?.contains(targetRate) == true else { return }
+
+                let now = ProcessInfo.processInfo.systemUptime
+                guard now <= deadline else { return }
+                let fresh = playingAnswers.filter { now - $0.value <= maxAnswerAge }
+                if fresh.count >= 2 {
+                    self.applyConfirmedMultiPlayerConflict(targetRate: targetRate, device: liveDevice)
+                } else if recentAnswers.isEmpty, !fresh.isEmpty, playingAnswers.count >= 2 {
+                    // Refresh only the earlier positive answers, once, within the same deadline.
+                    let stale = candidates.filter { playingAnswers[$0.key] != nil && fresh[$0.key] == nil }
+                    confirm(stale, keeping: fresh)
+                } else {
+                    RateSyncLog.switching.info("[MultiPlayer] fewer than two fresh playing answers; keeping current format")
+                }
+            }
+        }
+        confirm(candidates, keeping: [:])
+    }
+
+    private func conflictPlaybackPIDs(in processes: [AudioProcessSnapshot], on deviceID: AudioObjectID) -> [String: Set<pid_t>] {
+        var result: [String: Set<pid_t>] = [:]
+        for process in processes where process.isRunningOutput && process.outputDeviceIDs.contains(deviceID) {
+            guard let bundleID = process.bundleIdentifier,
+                  MultiPlayerArbitrationPolicy.registeredBundleIdentifiers.contains(bundleID),
+                  resolvedPlaybackStatuses[bundleID] == .playing else { continue }
+            result[bundleID, default: []].insert(process.pid)
+        }
+        return result
+    }
+
+    private func applyConfirmedMultiPlayerConflict(targetRate: Double, device: AudioDevice) {
         RateSyncLog.switching.info("[MultiPlayer] multiple players active, switching output to \(targetRate, privacy: .public) Hz")
         self.currentTrackGeneration &+= 1
         self.pendingCandidate = nil
@@ -432,18 +692,32 @@ extension OutputDevices {
             rateSetOk: rateOk
         )
         if applySucceeded {
-            self.isMultiPlayerConflictActive = true
+            self.setMultiPlayerConflictActive(true)
             self.arbitrationTracker.markConflictActive()
             RateSyncLog.switching.info("[MultiPlayer] 48 kHz verified and applied to device '\(device.name, privacy: .public)'")
-            self.updateSampleRate(targetRate, bitDepth: self.currentBitDepth, runUserScript: true, preserveCandidate: false)
+            let readBackOutputBitDepth = device.streams(scope: .output)?.first?.physicalFormat
+                .map { Int($0.mBitsPerChannel) }
+                .flatMap { $0 > 0 ? $0 : nil }
+            self.updateSampleRate(
+                targetRate,
+                bitDepth: readBackOutputBitDepth ?? self.previousBitDepth,
+                runUserScript: true,
+                preserveCandidate: false
+            )
         } else {
-            self.isMultiPlayerConflictActive = false
+            self.setMultiPlayerConflictActive(false)
             self.arbitrationTracker.resetConflict()
             RateSyncLog.switching.error("[MultiPlayer] Device '\(device.name, privacy: .public)' rejected 48 kHz (rateSetOk=\(rateOk), confirmedNominal=\(confirmedNominal ?? -1, privacy: .public) Hz), preserving current format")
         }
     }
 
     func reevaluateSinglePlayerFormat(bundleIdentifier: String) {
+        guard self.arbitrationConfirmedSinglePlayer == bundleIdentifier,
+              !self.isArbitrationPending,
+              self.resolvedPlaybackStatuses[bundleIdentifier] == .playing else {
+            RateSyncLog.switching.info("[MultiPlayer] refusing single-player recovery for \(bundleIdentifier, privacy: .public) without fresh playing authority")
+            return
+        }
         RateSyncLog.switching.info("[MultiPlayer] re-evaluating single player format for \(bundleIdentifier, privacy: .public)")
         self.currentTrackGeneration &+= 1
         self.pendingCandidate = nil
@@ -522,7 +796,7 @@ extension OutputDevices {
                 if let confirmed = self.confirmedPlayerFormats[bundleIdentifier],
                    confirmed.track == track {
                     RateSyncLog.switching.info("[MultiPlayer] restoring preserved format \(confirmed.sampleRate, privacy: .public) Hz / \(confirmed.sourceBitDepth.map { "\($0)bit" } ?? "nil", privacy: .public) for \(bundleIdentifier, privacy: .public)")
-                    let defaultDevice = self.selectedOutputDevice ?? self.defaultOutputDevice
+                    let defaultDevice = self.controlledOutputDevice
                     let stat = CMPlayerStats(
                         sampleRate: confirmed.sourceSampleRate ?? confirmed.sampleRate,
                         bitDepth: confirmed.sourceBitDepth,

@@ -1,0 +1,12 @@
+name: Playback write replay
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: swift Tools/PlaybackWriteReplay/run.swift

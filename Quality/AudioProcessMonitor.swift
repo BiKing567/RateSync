@@ -22,12 +22,15 @@ final class CoreAudioProcessMonitor: AudioProcessMonitoring {
 
     var onProcessActivityChanged: (() -> Void)?
 
+    private static let monitorQueueKey = DispatchSpecificKey<Void>()
     private let monitorQueue = DispatchQueue(label: "com.biking.RateSync.audioProcessMonitor", qos: .userInitiated)
     private var isMonitoring = false
     private var processListListenerBlock: AudioObjectPropertyListenerBlock?
     private var observedProcessListeners: [AudioObjectID: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)]] = [:]
 
-    init() {}
+    init() {
+        monitorQueue.setSpecific(key: Self.monitorQueueKey, value: ())
+    }
 
     deinit {
         stopMonitoring()
@@ -43,10 +46,15 @@ final class CoreAudioProcessMonitor: AudioProcessMonitoring {
     }
 
     func stopMonitoring() {
-        monitorQueue.sync { [weak self] in
-            guard let self, self.isMonitoring else { return }
+        let teardown = {
+            guard self.isMonitoring else { return }
             self.isMonitoring = false
             self.unregisterAllListeners()
+        }
+        if DispatchQueue.getSpecific(key: Self.monitorQueueKey) != nil {
+            teardown()
+        } else {
+            monitorQueue.sync(execute: teardown)
         }
     }
 
@@ -259,9 +267,25 @@ struct PlayerTrackRecord {
     let bundleIdentifier: String
     let processID: pid_t?
     let recordedAt: Date
+    let trackIdentifier: String?
+
+    init(
+        trackInfo: TrackInfo,
+        bundleIdentifier: String,
+        processID: pid_t?,
+        recordedAt: Date,
+        trackIdentifier: String? = nil
+    ) {
+        self.trackInfo = trackInfo
+        self.bundleIdentifier = bundleIdentifier
+        self.processID = processID
+        self.recordedAt = recordedAt
+        self.trackIdentifier = trackIdentifier
+    }
 }
 
 final class PlayerPlaybackStatusResolver {
+    typealias SpotifyPlaybackState = SpotifyPlaybackStateSnapshot
 
     static let defaultMaxCacheAge: TimeInterval = 15.0
 
@@ -272,11 +296,196 @@ final class PlayerPlaybackStatusResolver {
         self.appleMusic = appleMusic
     }
 
+    func fetchDirectTrackSnapshot(
+        for bundleIdentifier: String,
+        expectedPID: pid_t,
+        completion: @escaping (TrackInfo?) -> Void
+    ) {
+        statusQueue.async { [weak self] in
+            guard let self, expectedPID > 0,
+                  let app = NSRunningApplication(processIdentifier: expectedPID),
+                  !app.isTerminated, app.bundleIdentifier == bundleIdentifier,
+                  let launchDate = app.launchDate else {
+                completion(nil)
+                return
+            }
+            let isRunningInstanceValid: () -> Bool = {
+                guard let currentApp = NSRunningApplication(processIdentifier: expectedPID),
+                      !currentApp.isTerminated,
+                      currentApp.bundleIdentifier == bundleIdentifier,
+                      currentApp.launchDate == launchDate else {
+                    return false
+                }
+                return true
+            }
+
+            switch bundleIdentifier {
+            case PlayerProfile.appleMusic.bundleIdentifier:
+                self.appleMusic.fetchPlaybackState(allowCached: false) { state in
+                    guard isRunningInstanceValid(),
+                          let state, state.isPlaying,
+                          let title = state.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !title.isEmpty else {
+                        completion(nil)
+                        return
+                    }
+                    completion(TrackInfo(payload: TrackInfo.Payload(
+                        title: title,
+                        artist: state.artist,
+                        album: state.album,
+                        isPlaying: true,
+                        bundleIdentifier: bundleIdentifier,
+                        PID: expectedPID
+                    )))
+                }
+
+            case PlayerProfile.spotify.bundleIdentifier:
+                guard let spotifyState = self.querySpotifyPlaybackState(),
+                      isRunningInstanceValid(),
+                      spotifyState.status == .playing,
+                      let title = spotifyState.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !title.isEmpty else {
+                    completion(nil)
+                    return
+                }
+                completion(TrackInfo(payload: TrackInfo.Payload(
+                    title: title,
+                    artist: spotifyState.artist,
+                    album: spotifyState.album,
+                    isPlaying: true,
+                    bundleIdentifier: bundleIdentifier,
+                    PID: expectedPID
+                )))
+
+            default:
+                completion(nil)
+            }
+        }
+    }
+
+    func resolveDirectTrackPlaybackStatus(
+        for bundleIdentifier: String,
+        activeProcessIDs: Set<pid_t>,
+        latestRecord: PlayerTrackRecord?,
+        expectedTrackIdentifier: String? = nil,
+        expectedSampleRate: Double? = nil,
+        sampleRateMatchMode: SampleRateMatchMode = .ignore,
+        onDiscoveredAppleMusicTrackIdentifier: ((String) -> Void)? = nil,
+        completion: @escaping (PlayerPlaybackStatus) -> Void
+    ) {
+        statusQueue.async { [weak self] in
+            guard let self, let record = latestRecord,
+                  record.bundleIdentifier == bundleIdentifier,
+                  let pid = record.processID ?? record.trackInfo.payload.PID,
+                  record.trackInfo.payload.PID == nil || record.trackInfo.payload.PID == pid,
+                  record.trackInfo.payload.bundleIdentifier == nil || record.trackInfo.payload.bundleIdentifier == bundleIdentifier,
+                  activeProcessIDs.contains(pid),
+                  let app = NSRunningApplication(processIdentifier: pid),
+                  !app.isTerminated, app.bundleIdentifier == bundleIdentifier,
+                  let launchDate = app.launchDate else {
+                completion(.unknown)
+                return
+            }
+
+            let cached = record.trackInfo.payload
+            let expected = PlayerTrackIdentity(
+                playerTrackID: expectedTrackIdentifier ?? record.trackIdentifier,
+                title: cached.title,
+                artist: cached.artist,
+                album: cached.album,
+                durationMicros: cached.durationMicros,
+                sampleRate: expectedSampleRate
+            )
+            let isRunningInstanceValid: () -> Bool = {
+                guard let currentApp = NSRunningApplication(processIdentifier: pid),
+                      !currentApp.isTerminated,
+                      currentApp.bundleIdentifier == bundleIdentifier,
+                      currentApp.launchDate == launchDate else {
+                    return false
+                }
+                return true
+            }
+
+            switch bundleIdentifier {
+            case PlayerProfile.appleMusic.bundleIdentifier:
+                self.appleMusic.fetchPlaybackState(allowCached: false) { state in
+                    guard isRunningInstanceValid(), let state else {
+                        completion(.unknown)
+                        return
+                    }
+                    guard state.isPlaying else {
+                        completion(.paused)
+                        return
+                    }
+                    let live = PlayerTrackIdentity(
+                        playerTrackID: state.trackIdentifier,
+                        title: state.title,
+                        artist: state.artist,
+                        album: state.album,
+                        sampleRate: state.sampleRate
+                    )
+                    switch AppleMusicFormatPolicy.verifyLiveWriteCandidate(
+                        expected: expected,
+                        live: live,
+                        sampleRateMatchMode: sampleRateMatchMode
+                    ) {
+                    case .authorized:
+                        completion(.playing)
+                    case .rejected:
+                        completion(.unknown)
+                    case .requiresEvidenceRecollection(let discoveredTrackID):
+                        onDiscoveredAppleMusicTrackIdentifier?(discoveredTrackID)
+                        completion(.unknown)
+                    }
+                }
+
+            case PlayerProfile.spotify.bundleIdentifier:
+                guard let spotifyState = self.querySpotifyPlaybackState(),
+                      isRunningInstanceValid() else {
+                    completion(.unknown)
+                    return
+                }
+                guard spotifyState.status == .playing else {
+                    completion(spotifyState.status)
+                    return
+                }
+                let live = PlayerTrackIdentity(
+                    playerTrackID: spotifyState.trackIdentifier,
+                    title: spotifyState.title,
+                    artist: spotifyState.artist,
+                    album: spotifyState.album
+                )
+                completion(
+                    PlayerTrackIdentity.matches(
+                        expected: expected,
+                        live: live,
+                        sampleRateMatchMode: .ignore
+                    ) ? .playing : .unknown
+                )
+
+            default:
+                self.resolveCachedTrackFromLivePlayback(
+                    record,
+                    runningApp: app,
+                    activeProcessIDs: activeProcessIDs,
+                    expectedTrackIdentifier: expectedTrackIdentifier,
+                    requiresLiveEvidence: true,
+                    maxFreshness: Self.defaultMaxCacheAge
+                ) { status in
+                    completion(isRunningInstanceValid() ? status : .unknown)
+                }
+            }
+        }
+    }
+
     func resolvePlaybackStatus(
         for bundleIdentifier: String,
         activeProcessIDs: Set<pid_t>,
         latestRecord: PlayerTrackRecord?,
+        hasOtherAudioSource: Bool,
+        requiresLiveEvidence: Bool,
         maxFreshness: TimeInterval = defaultMaxCacheAge,
+        onTrackIdentityResolved: ((PlayerTrackIdentity) -> Void)? = nil,
         completion: @escaping (PlayerPlaybackStatus) -> Void
     ) {
         statusQueue.async { [weak self] in
@@ -304,48 +513,66 @@ final class PlayerPlaybackStatusResolver {
                 )
             }()
 
+            let cachedStatus = PlayerPlaybackRecordValidator.recentStatus(
+                isFresh: isValidAndFreshRecord && !requiresLiveEvidence,
+                isPlaying: latestRecord?.trackInfo.payload.isPlaying,
+                hasOtherAudioSource: hasOtherAudioSource
+            )
             switch bundleIdentifier {
             case PlayerProfile.appleMusic.bundleIdentifier:
-                self.appleMusic.fetchPlaybackState { state in
+                self.appleMusic.fetchPlaybackState(allowCached: !requiresLiveEvidence) { state in
                     if let state {
+                        if state.isPlaying, let onTrackIdentityResolved {
+                            onTrackIdentityResolved(
+                                PlayerTrackIdentity(
+                                    playerTrackID: state.trackIdentifier,
+                                    title: state.title,
+                                    artist: state.artist,
+                                    album: state.album,
+                                    sampleRate: state.sampleRate
+                                )
+                            )
+                        }
                         completion(state.isPlaying ? .playing : .paused)
-                    } else if isValidAndFreshRecord, let isPlaying = latestRecord?.trackInfo.payload.isPlaying {
-                        completion(isPlaying ? .playing : .paused)
+                    } else if let cachedStatus {
+                        completion(cachedStatus)
                     } else {
                         completion(.unknown)
                     }
                 }
 
             case PlayerProfile.spotify.bundleIdentifier:
-                let spotifyState = self.querySpotifyPlayerState()
-                if let spotifyState {
-                    switch spotifyState.lowercased() {
-                    case "playing":
-                        completion(.playing)
-                    case "paused":
-                        completion(.paused)
-                    case "stopped":
-                        completion(.stopped)
-                    default:
-                        completion(.unknown)
+                if let spotifyState = self.querySpotifyPlaybackState() {
+                    if spotifyState.status == .playing, let onTrackIdentityResolved {
+                        onTrackIdentityResolved(
+                            PlayerTrackIdentity(
+                                playerTrackID: spotifyState.trackIdentifier,
+                                title: spotifyState.title,
+                                artist: spotifyState.artist,
+                                album: spotifyState.album
+                            )
+                        )
                     }
-                } else if isValidAndFreshRecord, let isPlaying = latestRecord?.trackInfo.payload.isPlaying {
-                    completion(isPlaying ? .playing : .paused)
+                    completion(spotifyState.status)
+                } else if let cachedStatus {
+                    completion(cachedStatus)
                 } else {
                     completion(.unknown)
                 }
 
             case PlayerProfile.neteaseMusic.bundleIdentifier, PlayerProfile.qqMusic.bundleIdentifier:
-                if isValidAndFreshRecord, let isPlaying = latestRecord?.trackInfo.payload.isPlaying {
-                    completion(isPlaying ? .playing : .paused)
-                } else if let record = latestRecord,
-                          record.trackInfo.payload.isPlaying == true,
-                          let effectivePID = record.processID ?? record.trackInfo.payload.PID,
-                          activeProcessIDs.contains(effectivePID),
-                          (effectivePID == runningApp.processIdentifier || activeProcessIDs.contains(effectivePID)),
-                          (runningApp.launchDate.map { record.recordedAt >= $0 } ?? true) {
-                    // Continuous playback with active audio output does not expire after 15 seconds during long tracks.
-                    completion(.playing)
+                if let cachedStatus {
+                    completion(cachedStatus)
+                } else if let record = latestRecord, record.bundleIdentifier == bundleIdentifier {
+                    self.resolveCachedTrackFromLivePlayback(
+                        record,
+                        runningApp: runningApp,
+                        activeProcessIDs: activeProcessIDs,
+                        expectedTrackIdentifier: nil,
+                        requiresLiveEvidence: requiresLiveEvidence,
+                        maxFreshness: maxFreshness,
+                        completion: completion
+                    )
                 } else {
                     completion(.unknown)
                 }
@@ -356,11 +583,101 @@ final class PlayerPlaybackStatusResolver {
         }
     }
 
-    private func querySpotifyPlayerState() -> String? {
+    private func resolveCachedTrackFromLivePlayback(
+        _ record: PlayerTrackRecord,
+        runningApp: NSRunningApplication,
+        activeProcessIDs: Set<pid_t>,
+        expectedTrackIdentifier: String?,
+        requiresLiveEvidence: Bool,
+        maxFreshness: TimeInterval,
+        completion: @escaping (PlayerPlaybackStatus) -> Void
+    ) {
+        let cached = record.trackInfo.payload
+        let recordPID = record.processID ?? cached.PID
+        guard let recordPID, activeProcessIDs.contains(recordPID),
+              PlayerPlaybackRecordValidator.isValid(
+                recordPID: recordPID,
+                recordTimestamp: record.recordedAt,
+                activeProcessPIDs: activeProcessIDs,
+                appProcessID: runningApp.processIdentifier,
+                appLaunchDate: runningApp.launchDate,
+                maxFreshness: .infinity
+              ) else {
+            completion(.unknown)
+            return
+        }
+
+        let expected = PlayerTrackIdentity(
+            playerTrackID: expectedTrackIdentifier ?? record.trackIdentifier,
+            title: cached.title,
+            artist: cached.artist,
+            album: cached.album,
+            durationMicros: cached.durationMicros
+        )
+        MediaRemoteSampleRateProbe.fetchNowPlayingSnapshot(includeArtwork: false) { snapshot in
+            let live = snapshot?.trackInfo.payload
+            let liveIdentity = PlayerTrackIdentity(
+                playerTrackID: snapshot?.trackIdentifier,
+                title: live?.title,
+                artist: live?.artist,
+                album: live?.album,
+                durationMicros: live?.durationMicros
+            )
+            // Single-player recovery validates title/artist/album, track identifier, and duration.
+            let isSameTrack = PlayerTrackIdentity.matches(
+                expected: expected,
+                live: liveIdentity,
+                requiresMatchingSampleRate: false
+            )
+            completion(PlayerPlaybackRecordValidator.statusFromLiveSnapshot(
+                recordBundleIdentifier: record.bundleIdentifier,
+                recordPID: recordPID,
+                recordIsPlaying: cached.isPlaying,
+                recordTimestamp: record.recordedAt,
+                liveBundleIdentifier: live?.bundleIdentifier,
+                livePID: live?.PID,
+                liveIsPlaying: live?.isPlaying,
+                isSameTrack: isSameTrack,
+                requiresLiveEvidence: requiresLiveEvidence,
+                maxFreshness: maxFreshness
+            ))
+        }
+    }
+
+    private func querySpotifyPlaybackState() -> SpotifyPlaybackState? {
         let script = """
         tell application "Spotify"
+            set sep to character id 31
             if player state is playing then
-                return "playing"
+                set idBefore to ""
+                try
+                    set rawBefore to id of current track
+                    if rawBefore is not missing value then set idBefore to (rawBefore as string)
+                end try
+                set trackName to ""
+                try
+                    set rawName to name of current track
+                    if rawName is not missing value then set trackName to (rawName as string)
+                end try
+                set trackArtist to ""
+                try
+                    set rawArtist to artist of current track
+                    if rawArtist is not missing value then set trackArtist to (rawArtist as string)
+                end try
+                set trackAlbum to ""
+                try
+                    set rawAlbum to album of current track
+                    if rawAlbum is not missing value then set trackAlbum to (rawAlbum as string)
+                end try
+                set idAfter to ""
+                try
+                    set rawAfter to id of current track
+                    if rawAfter is not missing value then set idAfter to (rawAfter as string)
+                end try
+                if idBefore is not idAfter then return "changing"
+                return "playing" & sep & idBefore & sep & trackName & sep & trackArtist & sep & trackAlbum
+            else if player state is stopped then
+                return "stopped"
             else
                 return "paused"
             end if
@@ -370,6 +687,11 @@ final class PlayerPlaybackStatusResolver {
         var error: NSDictionary?
         let result = appleScript.executeAndReturnError(&error)
         if error != nil { return nil }
-        return result.stringValue
+        guard let raw = result.stringValue else { return nil }
+        return Self.parseSpotifyPlaybackStateOutput(raw)
+    }
+
+    static func parseSpotifyPlaybackStateOutput(_ output: String) -> SpotifyPlaybackState? {
+        PlayerAppleScriptOutputParser.parseSpotifyPlaybackState(output)
     }
 }

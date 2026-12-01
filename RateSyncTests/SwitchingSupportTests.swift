@@ -46,6 +46,65 @@ final class SwitchingSupportTests: XCTestCase {
         )
     }
 
+    func testMediaRemoteSnapshotRejectsPIDChangeAroundFormatRead() {
+        XCTAssertFalse(
+            MediaRemoteFormatSnapshotPolicy.accepts(
+                expectedPID: 2202,
+                expectedBundleIdentifier: "com.spotify.client",
+                activePIDBefore: 2201,
+                activePIDAfter: 2202,
+                activeBundleIdentifier: "com.spotify.client"
+            )
+        )
+    }
+
+    func testMediaRemoteSnapshotAcceptsStableExpectedSource() {
+        XCTAssertTrue(
+            MediaRemoteFormatSnapshotPolicy.accepts(
+                expectedPID: 2202,
+                expectedBundleIdentifier: "com.spotify.client",
+                activePIDBefore: 2202,
+                activePIDAfter: 2202,
+                activeBundleIdentifier: "com.spotify.client"
+            )
+        )
+    }
+
+    func testMediaRemoteSnapshotReadsPIDInfoPIDAndRejectsChangedSource() {
+        var sequence: [String] = []
+        var pids: [Int32] = [100, 200]
+        var accepted = false
+        MediaRemoteFormatSnapshotPolicy.readStableSnapshot(
+            readPID: { callback in sequence.append("pid"); callback(pids.removeFirst()) },
+            readInfo: { callback in sequence.append("info"); callback(["title": "Bilibili"]) }
+        ) { snapshot in accepted = snapshot != nil }
+        XCTAssertEqual(sequence, ["pid", "info", "pid"])
+        XCTAssertFalse(accepted)
+    }
+
+    func testMediaRemoteSnapshotPreservesStableSourceAndPlaybackRate() {
+        for rate in [0.0, 1.0] {
+            var sequence: [String] = []
+            var result: (pid: pid_t, info: [String: Any])?
+            MediaRemoteFormatSnapshotPolicy.readStableSnapshot(
+                readPID: { callback in sequence.append("pid"); callback(200) },
+                readInfo: { callback in
+                    sequence.append("info")
+                    callback(["kMRMediaRemoteNowPlayingInfoPlaybackRate": rate,
+                              "kMRMediaRemoteNowPlayingInfoTitle": "Long track"])
+                }
+            ) { result = $0 }
+            XCTAssertEqual(sequence, ["pid", "info", "pid"])
+            XCTAssertEqual(result?.pid, 200)
+            XCTAssertEqual(result?.info["kMRMediaRemoteNowPlayingInfoTitle"] as? String, "Long track")
+            XCTAssertEqual(MediaRemoteFormatSnapshotPolicy.playbackRate(
+                result?.info["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber
+            ), rate)
+        }
+        XCTAssertNil(MediaRemoteFormatSnapshotPolicy.playbackRate(nil))
+        XCTAssertNil(MediaRemoteFormatSnapshotPolicy.playbackRate(NSNumber(value: Double.nan)))
+    }
+
     func testAppleMusicParserPrefersDolbyAtmosFormatOverNearbyLossless44_1Log() {
         let entries = [
             AppleMusicLogEntry(
@@ -1751,6 +1810,18 @@ final class SwitchingSupportTests: XCTestCase {
             PlayerProfile.appleMusic.bundleIdentifier,
             "a stale MediaRemote source id must not hide the monitored process identity"
         )
+    }
+
+    func testNotificationCannotRelabelAnotherPlayersMetadata() {
+        let spotify = PlayerProfile.spotify.bundleIdentifier
+        let video = "com.bilibili.bilibiliPC"
+        for (reported, resolved) in [(spotify, video), (video, spotify)] {
+            for preferred in [nil, spotify] as [String?] {
+                XCTAssertNil(SourceIdentityPolicy.effectiveBundleIdentifier(
+                    reportedBundleIdentifier: reported, resolvedBundleIdentifier: resolved, preferredBundleIdentifier: preferred
+                ))
+            }
+        }
     }
 
     func testTemporaryLockBecomesTheEffectiveMonitorSelection() {

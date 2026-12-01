@@ -27,7 +27,20 @@ class MenuBarController {
     init() {
         let outputDevices = OutputDevices()
         self.outputDevices = outputDevices
-        self.mrController = MediaRemoteController(outputDevices: outputDevices)
+        self.mrController = MediaRemoteController(
+            outputDevices: outputDevices,
+            directTrackVerifier: { [weak outputDevices] bundleIdentifier, expectedPID, completion in
+                guard let outputDevices else {
+                    completion(nil)
+                    return
+                }
+                outputDevices.playerPlaybackResolver.fetchDirectTrackSnapshot(
+                    for: bundleIdentifier,
+                    expectedPID: expectedPID,
+                    completion: completion
+                )
+            }
+        )
         
         // Startup catch-up: when a track was already loaded/paused before
         // launch, no trackDidChange event will fire for it. Fetch the current

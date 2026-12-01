@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.biking.RateSync.ProcessTapProbe</string>
+    <key>CFBundleName</key>
+    <string>RateSync Process Tap Probe</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>检查指定音乐播放器在当前输出设备上是否持续有声。音频只在内存中分析，不会保存或上传。</string>
+</dict>
+</plist>
