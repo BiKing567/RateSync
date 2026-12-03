@@ -3772,4 +3772,25 @@ final class SwitchingSupportTests: XCTestCase {
         XCTAssertTrue(newWindowGeneration == generation, "Fresh query matching current window is accepted.")
     }
 
+    func testUpdateChannelPolicyIsolatesStableFromBetaWhileAllowingBetaToReceiveBoth() {
+        XCTAssertTrue(UpdateChannelPolicy.allowedChannels(compiledAsBeta: false, infoDictionary: nil).isEmpty)
+        XCTAssertTrue(
+            UpdateChannelPolicy.allowedChannels(
+                compiledAsBeta: false,
+                infoDictionary: [UpdateChannelPolicy.infoPlistChannelKey: "stable"]
+            ).isEmpty
+        )
+        XCTAssertEqual(
+            UpdateChannelPolicy.allowedChannels(compiledAsBeta: true, infoDictionary: nil),
+            [UpdateChannelPolicy.betaChannelIdentifier]
+        )
+        XCTAssertEqual(
+            UpdateChannelPolicy.allowedChannels(
+                compiledAsBeta: false,
+                infoDictionary: [UpdateChannelPolicy.infoPlistChannelKey: " Beta "]
+            ),
+            [UpdateChannelPolicy.betaChannelIdentifier]
+        )
+    }
+
 }

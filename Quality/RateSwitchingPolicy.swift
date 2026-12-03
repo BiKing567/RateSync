@@ -2421,3 +2421,38 @@ enum OutputDeviceSelectionPolicy {
     }
 }
 
+/// Determines which Sparkle update channels a build is allowed to receive.
+/// Stable builds only accept the default (untagged) channel; beta builds
+/// accept both `beta` updates and default stable updates.
+enum UpdateChannelPolicy {
+    static let betaChannelIdentifier = "beta"
+    static let infoPlistChannelKey = "RateSyncUpdateChannel"
+
+    static var compiledDefaultChannel: String? {
+        #if RATESYNC_BETA_CHANNEL
+        return betaChannelIdentifier
+        #else
+        return nil
+        #endif
+    }
+
+    static func isBetaChannelValue(_ rawValue: String?) -> Bool {
+        rawValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() == betaChannelIdentifier
+    }
+
+    static func allowedChannels(
+        compiledAsBeta: Bool = (compiledDefaultChannel == betaChannelIdentifier),
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> Set<String> {
+        if compiledAsBeta {
+            return [betaChannelIdentifier]
+        }
+        if isBetaChannelValue(infoDictionary?[infoPlistChannelKey] as? String) {
+            return [betaChannelIdentifier]
+        }
+        return []
+    }
+}
+

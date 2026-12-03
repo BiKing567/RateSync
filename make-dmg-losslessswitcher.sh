@@ -3,7 +3,11 @@
 # create-dmg 8.1.0（node 版，内部用 appdmg，自带 660x422 浅灰底+深灰箭头背景）
 # 自动 patch macos-alias：修复 APFS 挂载卷 getVolumeName() 返回空串、
 # 导致 .DS_Store 中 backgroundImageAlias 卷名为空、Finder 背景不显示的问题。
-# 用法：./make-dmg-losslessswitcher.sh [输出.dmg 路径]（默认工程目录 RateSync-3.0.dmg）
+# 用法：./make-dmg-losslessswitcher.sh [输出.dmg 路径]（默认工程目录 RateSync-<版本>.dmg）
+# 更新频道策略：
+#   - main 分支默认生成 stable 包（仅接收无 channel 标签的稳定版更新）
+#   - test 分支默认生成 beta 包（同时接收 beta 频道与稳定版更新）
+#   - 可通过 RATESYNC_UPDATE_CHANNEL=stable|beta 显式覆盖
 # 测试包（跳过签名或公证）默认启用本地诊断日志；正式 Release 默认关闭。
 # 可通过 RATESYNC_LOCAL_DIAGNOSTIC_LOG=0/1 覆盖测试包的默认值。
 set -euo pipefail
@@ -13,7 +17,25 @@ APP_NAME="RateSync"
 VERSION="3.3.0"
 BUILD="50"
 BUILD_CONFIGURATION="${RATESYNC_BUILD_CONFIGURATION:-Release}"
-OUT="${1:-$PROJ_DIR/RateSync-$VERSION.dmg}"
+CURRENT_BRANCH="$(git -C "$PROJ_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
+if [[ -n "${RATESYNC_UPDATE_CHANNEL:-}" ]]; then
+    UPDATE_CHANNEL="$RATESYNC_UPDATE_CHANNEL"
+elif [[ "$CURRENT_BRANCH" == "test" ]]; then
+    UPDATE_CHANNEL="beta"
+else
+    UPDATE_CHANNEL="stable"
+fi
+if [[ "$UPDATE_CHANNEL" != "stable" && "$UPDATE_CHANNEL" != "beta" ]]; then
+    echo "==> 错误：RATESYNC_UPDATE_CHANNEL 只能是 stable 或 beta" >&2
+    exit 1
+fi
+if [[ -n "${1:-}" ]]; then
+    OUT="$1"
+elif [[ "$UPDATE_CHANNEL" == "beta" ]]; then
+    OUT="$PROJ_DIR/RateSync-$VERSION-beta.dmg"
+else
+    OUT="$PROJ_DIR/RateSync-$VERSION.dmg"
+fi
 
 if [[ "$BUILD_CONFIGURATION" != "Debug" && "$BUILD_CONFIGURATION" != "Release" ]]; then
     echo "==> 错误：RATESYNC_BUILD_CONFIGURATION 只能是 Debug 或 Release" >&2
@@ -63,22 +85,26 @@ fi
 
 # ---- 1. 构建 App（staging，不触碰本机 /Applications）----
 echo "==> 构建 ${APP_NAME}（${BUILD_CONFIGURATION}）到 staging"
+echo "==> 更新频道：${UPDATE_CHANNEL}（分支：${CURRENT_BRANCH:-detached}）"
 mkdir -p "$BUILD_STAGING/Applications"
+SWIFT_CONDITIONS='$(inherited)'
 if [[ "$LOCAL_DIAGNOSTIC_LOG" == "1" ]]; then
     echo "==> 本地诊断文件日志已启用（本地测试包）"
-    xcodebuild -project "$PROJ_DIR/Quality.xcodeproj" -scheme RateSync -configuration "$BUILD_CONFIGURATION" \
-      -derivedDataPath "$BUILD_STAGING/DerivedData" \
-      -clonedSourcePackagesDirPath "$SOURCE_PACKAGES_DIR" \
-      'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) RATESYNC_LOCAL_DIAGNOSTIC_LOG' \
-      CODE_SIGNING_ALLOWED=NO -disableAutomaticPackageResolution build > "$BUILD_STAGING/build.log" 2>&1
+    SWIFT_CONDITIONS="$SWIFT_CONDITIONS RATESYNC_LOCAL_DIAGNOSTIC_LOG"
 else
     echo "==> 本地诊断文件日志已关闭"
-    xcodebuild -project "$PROJ_DIR/Quality.xcodeproj" -scheme RateSync -configuration "$BUILD_CONFIGURATION" \
-      -derivedDataPath "$BUILD_STAGING/DerivedData" \
-      -clonedSourcePackagesDirPath "$SOURCE_PACKAGES_DIR" \
-      'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited)' \
-      CODE_SIGNING_ALLOWED=NO -disableAutomaticPackageResolution build > "$BUILD_STAGING/build.log" 2>&1
 fi
+if [[ "$UPDATE_CHANNEL" == "beta" ]]; then
+    echo "==> Sparkle 更新频道已设为 beta（可接收测试版与稳定版更新）"
+    SWIFT_CONDITIONS="$SWIFT_CONDITIONS RATESYNC_BETA_CHANNEL"
+else
+    echo "==> Sparkle 更新频道已设为 stable（仅接收稳定版更新）"
+fi
+xcodebuild -project "$PROJ_DIR/Quality.xcodeproj" -scheme RateSync -configuration "$BUILD_CONFIGURATION" \
+  -derivedDataPath "$BUILD_STAGING/DerivedData" \
+  -clonedSourcePackagesDirPath "$SOURCE_PACKAGES_DIR" \
+  "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$SWIFT_CONDITIONS" \
+  CODE_SIGNING_ALLOWED=NO -disableAutomaticPackageResolution build > "$BUILD_STAGING/build.log" 2>&1
 if [[ -x "$LSREGISTER" ]]; then
     "$LSREGISTER" -u "$BUILD_PRODUCT" >/dev/null 2>&1 || true
 fi
@@ -89,6 +115,9 @@ if [[ ! -d "$APP" ]]; then
     echo "==> 错误：build 产物不存在：$APP" >&2
     exit 1
 fi
+
+/usr/libexec/PlistBuddy -c "Delete :RateSyncUpdateChannel" "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :RateSyncUpdateChannel string $UPDATE_CHANNEL" "$APP/Contents/Info.plist"
 
 # ---- 2.5 证书签名（稳定 TCC 授权身份）----
 # 未签名/ad-hoc 签名 app 的辅助功能授权绑定二进制指纹，每次重新构建
@@ -172,7 +201,7 @@ verify_macos_dylib_team_identifiers() {
         fi
         dylib_team="$(codesign -dv --verbose=4 "$embedded_dylib" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
         if [[ "$dylib_team" != "$app_team" ]]; then
-            echo "==> 错误：动态库 Team ID 与 App 不一致：$embedded_dylib（${dylib_team:-缺失} != $app_team）" >&2
+            echo "==> 错误：动态库 Team ID 与 App 不一致：$embedded_dylib（${dylib_team:-缺失} != ${app_team}）" >&2
             exit 1
         fi
     done < <(find "$app_path/Contents/MacOS" -maxdepth 1 -type f -name "*.dylib" -print0)
@@ -293,7 +322,7 @@ verify_packaged_app() {
         set -e
         local mount_point
         mount_point="$(mktemp -d "${TMPDIR:-/tmp}/ratesync-dmg-verify.XXXXXX")"
-        trap 'hdiutil detach "$mount_point" -quiet >/dev/null 2>&1 || true; rmdir "$mount_point" 2>/dev/null || true' EXIT
+        trap 'rc=$?; hdiutil detach "$mount_point" -quiet >/dev/null 2>&1 || true; rmdir "$mount_point" 2>/dev/null || true; exit "$rc"' EXIT
 
         hdiutil attach "$dmg_path" -nobrowse -readonly -mountpoint "$mount_point" >/dev/null
 
@@ -316,7 +345,13 @@ verify_packaged_app() {
         verify_macos_dylib_team_identifiers "$packaged_app"
         verify_macos_dylib_team_identifiers "$packaged_widget"
         verify_entitlement_value "$packaged_widget" "[Key] com.apple.security.app-sandbox"
-        echo "==> DMG 内 App 与 Widget 签名校验通过"
+        local packaged_channel
+        packaged_channel="$(/usr/libexec/PlistBuddy -c "Print :RateSyncUpdateChannel" "$packaged_app/Contents/Info.plist" 2>/dev/null || true)"
+        if [[ "${packaged_channel}" != "${UPDATE_CHANNEL}" ]]; then
+            echo "==> 错误：DMG 内 App 的更新频道不匹配（预期 ${UPDATE_CHANNEL}，实际 ${packaged_channel:-缺失}）" >&2
+            exit 1
+        fi
+        echo "==> DMG 内 App 与 Widget 签名校验通过（更新频道：${packaged_channel}）"
     )
 }
 
@@ -351,14 +386,24 @@ if [[ -n "$SIGN_UPDATE" && -x "$SIGN_UPDATE" ]]; then
     SIG="$(printf '%s' "$SIG_OUT" | sed -E 's/^sparkle:edSignature="([^"]+)".*/\1/')"
     LEN="$(printf '%s' "$SIG_OUT" | sed -E 's/.*length="([0-9]+)".*/\1/')"
     echo ""
-    echo "==> Sparkle 签名完成，请将以下 <item> 追加到仓库根目录 appcast.xml："
+    echo "==> Sparkle 签名完成，请将以下 <item> 追加到 main 分支根目录 appcast.xml 顶部："
     SPARKLE_VERSION="$BUILD"
     SPARKLE_SHORTVERSION="$VERSION"
+    if [[ "$UPDATE_CHANNEL" == "beta" ]]; then
+        ITEM_TITLE="RateSync $VERSION Beta X（预发布测试版）"
+        ITEM_TAG="v$VERSION-beta.x"
+        CHANNEL_LINE="            <sparkle:channel>beta</sparkle:channel>"
+    else
+        ITEM_TITLE="Version $VERSION (构建 $BUILD)"
+        ITEM_TAG="v$VERSION"
+        CHANNEL_LINE=""
+    fi
     cat <<EOF
         <item>
-            <title>Version $VERSION (构建 $BUILD)</title>
+            <title>$ITEM_TITLE</title>
             <pubDate>$(date -u '+%a, %d %b %Y %H:%M:%S +0000')</pubDate>
-            <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
+${CHANNEL_LINE:+$CHANNEL_LINE
+}            <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
             <description xml:lang="zh-Hans" sparkle:format="markdown"><![CDATA[
 RateSync $VERSION 更新说明：
 
@@ -366,7 +411,7 @@ RateSync $VERSION 更新说明：
 
 - 更新内容...
 
-[查看 GitHub 完整说明](https://github.com/BiKing567/RateSync/releases/tag/v$VERSION)
+[查看 GitHub 完整说明](https://github.com/BiKing567/RateSync/releases/tag/$ITEM_TAG)
 ]]></description>
             <description xml:lang="en" sparkle:format="markdown"><![CDATA[
 RateSync $VERSION release notes:
@@ -375,9 +420,9 @@ RateSync $VERSION release notes:
 
 - Notes...
 
-[View on GitHub](https://github.com/BiKing567/RateSync/releases/tag/v$VERSION)
+[View on GitHub](https://github.com/BiKing567/RateSync/releases/tag/$ITEM_TAG)
 ]]></description>
-            <enclosure url="https://github.com/BiKing567/RateSync/releases/download/v$VERSION/$(basename "$OUT")" sparkle:version="$SPARKLE_VERSION" sparkle:shortVersionString="$SPARKLE_SHORTVERSION" sparkle:edSignature="$SIG" length="$LEN" type="application/octet-stream"/>
+            <enclosure url="https://github.com/BiKing567/RateSync/releases/download/$ITEM_TAG/$(basename "$OUT")" sparkle:version="$SPARKLE_VERSION" sparkle:shortVersionString="$SPARKLE_SHORTVERSION" sparkle:edSignature="$SIG" length="$LEN" type="application/octet-stream"/>
         </item>
 EOF
 else

@@ -8,6 +8,7 @@
         <item>
             <title>RateSync 3.3.0 Beta 2（预发布测试版）</title>
             <pubDate>Tue, 01 Dec 2026 15:42:34 +0000</pubDate>
+            <sparkle:channel>beta</sparkle:channel>
             <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
             <description xml:lang="zh-Hans" sparkle:format="markdown"><![CDATA[
 RateSync 3.3.0 Beta 2（构建 50）合入了社区贡献的外接 DAC 切换前暂停重播实验性功能，并进一步收紧了播放器交接与格式写入前的核验逻辑：
@@ -52,6 +53,7 @@ This is a pre-release beta. Please report any issues via GitHub Issues!
         <item>
             <title>RateSync 3.3.0 Beta 1（预发布测试版）</title>
             <pubDate>Tue, 24 Nov 2026 07:40:20 +0000</pubDate>
+            <sparkle:channel>beta</sparkle:channel>
             <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
             <description xml:lang="zh-Hans" sparkle:format="markdown"><![CDATA[
 RateSync 3.3.0 Beta 1 带来全新的音乐软件自适应识别功能，省去繁琐的手动音源设置，同时优化了软件内更新弹窗的显示体验：
@@ -255,6 +257,7 @@ If you still encounter any incorrect sample rate or bit depth switching, feedbac
         <item>
             <title>RateSync 3.2.7 Beta 5（预发布测试版）</title>
             <pubDate>Sun, 18 Oct 2026 17:30:27 +0000</pubDate>
+            <sparkle:channel>beta</sparkle:channel>
             <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
             <description><![CDATA[
                 <p><strong>预发布测试版 / PRE-RELEASE BETA</strong></p>
@@ -281,6 +284,7 @@ If you still encounter any incorrect sample rate or bit depth switching, feedbac
         <item>
             <title>RateSync 3.2.7 Beta 4（预发布测试版）</title>
             <pubDate>Fri, 16 Oct 2026 12:07:22 +0000</pubDate>
+            <sparkle:channel>beta</sparkle:channel>
             <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
             <description><![CDATA[
                 <p><strong>预发布测试版 / PRE-RELEASE BETA</strong></p>
@@ -303,6 +307,7 @@ If you still encounter any incorrect sample rate or bit depth switching, feedbac
         <item>
             <title>RateSync 3.2.7 Beta 3（预发布测试版）</title>
             <pubDate>Fri, 16 Oct 2026 10:29:34 +0000</pubDate>
+            <sparkle:channel>beta</sparkle:channel>
             <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
             <description><![CDATA[
                 <p><strong>预发布测试版 / PRE-RELEASE BETA</strong></p>
@@ -327,6 +332,7 @@ If you still encounter any incorrect sample rate or bit depth switching, feedbac
         <item>
             <title>RateSync 3.2.7 Beta 2（预发布测试版）</title>
             <pubDate>Sun, 11 Oct 2026 07:50:49 +0000</pubDate>
+            <sparkle:channel>beta</sparkle:channel>
             <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
             <description><![CDATA[
                 <p><strong>预发布测试版 / PRE-RELEASE BETA</strong></p>
@@ -351,6 +357,7 @@ If you still encounter any incorrect sample rate or bit depth switching, feedbac
         <item>
             <title>RateSync 3.2.7 Beta 1（预发布测试版）</title>
             <pubDate>Wed, 07 Oct 2026 12:22:56 +0000</pubDate>
+            <sparkle:channel>beta</sparkle:channel>
             <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
             <description><![CDATA[
                 <p><strong>预发布测试版 / PRE-RELEASE BETA</strong></p>
@@ -475,6 +482,7 @@ If you still encounter any incorrect sample rate or bit depth switching, feedbac
         <item>
             <title>Version 3.1.0-beta (构建 11)</title>
             <pubDate>Wed, 02 Sep 2026 15:10:20 +0000</pubDate>
+            <sparkle:channel>beta</sparkle:channel>
             <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
             <description><![CDATA[
                 <p>这是一个测试版，想尝鲜的朋友可以先试试，遇到问题欢迎反馈～</p>

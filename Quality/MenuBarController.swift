@@ -19,10 +19,17 @@ class MenuBarController {
     @ObservationIgnored
     private var mrController: MediaRemoteController!
     
+    @ObservationIgnored
+    private lazy var updaterDelegate = SparkleUpdaterDelegate()
+
     // Lazy so the updater is only started once the app is fully up
     // (SPUStandardUpdaterController starts SPUUpdater on init).
     @ObservationIgnored
-    lazy var updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    lazy var updaterController = SPUStandardUpdaterController(
+        startingUpdater: true,
+        updaterDelegate: updaterDelegate,
+        userDriverDelegate: nil
+    )
     
     init() {
         let outputDevices = OutputDevices()
@@ -51,5 +58,11 @@ class MenuBarController {
             outputDevices.refreshWidgetTimelineOnLaunch()
             outputDevices.reevaluateNowPlaying()
         }
+    }
+}
+
+private final class SparkleUpdaterDelegate: NSObject, SPUUpdaterDelegate {
+    func allowedChannels(for updater: SPUUpdater) -> Set<String> {
+        UpdateChannelPolicy.allowedChannels()
     }
 }
