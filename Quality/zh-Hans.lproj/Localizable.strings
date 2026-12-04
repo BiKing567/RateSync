@@ -44,6 +44,9 @@
 "Build - %@" = "构建 - %@";
 
 /* Updates */
+"Update Channel" = "更新通道";
+"Stable Channel" = "稳定版";
+"Beta Channel" = "测试版（含稳定版）";
 "Check for Updates..." = "检查更新...";
 
 /* Scripting menu */

@@ -66,6 +66,13 @@ class Defaults: ObservableObject {
         self.pauseBeforeSampleRateSwitch = UserDefaults.standard.bool(forKey: kPauseBeforeSampleRateSwitch)
         let delay = UserDefaults.standard.double(forKey: kDACSettleDelay)
         self.dacSettleDelay = Self.dacSettleDelays.contains(delay) ? delay : 0.5
+        self.updateChannel = UpdateChannelPolicy.resolvedChannel()
+    }
+
+    @Published var updateChannel: UpdateChannel {
+        willSet {
+            UserDefaults.standard.set(newValue.rawValue, forKey: UpdateChannelPolicy.userDefaultsKey)
+        }
     }
 
     @Published var pauseBeforeSampleRateSwitch: Bool {

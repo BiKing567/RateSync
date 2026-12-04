@@ -5,8 +5,9 @@
 # 导致 .DS_Store 中 backgroundImageAlias 卷名为空、Finder 背景不显示的问题。
 # 用法：./make-dmg-losslessswitcher.sh [输出.dmg 路径]（默认工程目录 RateSync-<版本>.dmg）
 # 更新频道策略：
-#   - main 分支默认生成 stable 包（仅接收无 channel 标签的稳定版更新）
-#   - test 分支默认生成 beta 包（同时接收 beta 频道与稳定版更新）
+#   - main 分支默认生成 stable 包（默认仅接收无 channel 标签的稳定版更新）
+#   - test 分支默认生成 beta 包（默认同时接收 beta 频道与稳定版更新）
+#   - 安装后用户也可在「关于 → 更新通道」中手动切换稳定版或测试版
 #   - 可通过 RATESYNC_UPDATE_CHANNEL=stable|beta 显式覆盖
 # 测试包（跳过签名或公证）默认启用本地诊断日志；正式 Release 默认关闭。
 # 可通过 RATESYNC_LOCAL_DIAGNOSTIC_LOG=0/1 覆盖测试包的默认值。

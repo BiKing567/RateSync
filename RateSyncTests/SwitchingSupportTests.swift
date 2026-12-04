@@ -3773,23 +3773,51 @@ final class SwitchingSupportTests: XCTestCase {
     }
 
     func testUpdateChannelPolicyIsolatesStableFromBetaWhileAllowingBetaToReceiveBoth() {
-        XCTAssertTrue(UpdateChannelPolicy.allowedChannels(compiledAsBeta: false, infoDictionary: nil).isEmpty)
+        // Fresh installs with no explicit selection inherit their build default.
+        XCTAssertEqual(
+            UpdateChannelPolicy.resolvedChannel(persistedRawValue: nil, compiledAsBeta: false, infoDictionary: nil),
+            .stable
+        )
+        XCTAssertTrue(
+            UpdateChannelPolicy.allowedChannels(persistedRawValue: nil, compiledAsBeta: false, infoDictionary: nil).isEmpty
+        )
         XCTAssertTrue(
             UpdateChannelPolicy.allowedChannels(
+                persistedRawValue: nil,
                 compiledAsBeta: false,
                 infoDictionary: [UpdateChannelPolicy.infoPlistChannelKey: "stable"]
             ).isEmpty
         )
         XCTAssertEqual(
-            UpdateChannelPolicy.allowedChannels(compiledAsBeta: true, infoDictionary: nil),
+            UpdateChannelPolicy.allowedChannels(persistedRawValue: nil, compiledAsBeta: true, infoDictionary: nil),
             [UpdateChannelPolicy.betaChannelIdentifier]
         )
         XCTAssertEqual(
             UpdateChannelPolicy.allowedChannels(
+                persistedRawValue: nil,
                 compiledAsBeta: false,
                 infoDictionary: [UpdateChannelPolicy.infoPlistChannelKey: " Beta "]
             ),
             [UpdateChannelPolicy.betaChannelIdentifier]
+        )
+
+        // Explicit selections from About -> Update Channel override the build default in either direction.
+        XCTAssertEqual(
+            UpdateChannelPolicy.allowedChannels(persistedRawValue: "beta", compiledAsBeta: false, infoDictionary: nil),
+            [UpdateChannelPolicy.betaChannelIdentifier]
+        )
+        XCTAssertTrue(
+            UpdateChannelPolicy.allowedChannels(persistedRawValue: " STABLE ", compiledAsBeta: true, infoDictionary: nil).isEmpty
+        )
+
+        // Unknown values fall back to the build's default channel.
+        XCTAssertEqual(
+            UpdateChannelPolicy.resolvedChannel(persistedRawValue: "nightly", compiledAsBeta: true, infoDictionary: nil),
+            .beta
+        )
+        XCTAssertEqual(
+            UpdateChannelPolicy.resolvedChannel(persistedRawValue: "  ", compiledAsBeta: false, infoDictionary: nil),
+            .stable
         )
     }
 

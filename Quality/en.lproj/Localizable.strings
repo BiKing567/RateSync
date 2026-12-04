@@ -45,6 +45,9 @@
 "About" = "About";
 "Version - %@" = "Version - %@";
 "Build - %@" = "Build - %@";
+"Update Channel" = "Update Channel";
+"Stable Channel" = "Stable";
+"Beta Channel" = "Beta (Includes Stable)";
 "Check for Updates..." = "Check for Updates...";
 
 /* Scripting menu */

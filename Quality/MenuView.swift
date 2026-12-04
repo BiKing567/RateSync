@@ -80,6 +80,18 @@ struct MenuView: View {
             Menu {
                 Text("Version - \(currentVersion)", comment: "About menu: app version, %@ is the version string")
                 Text("Build - \(currentBuild)", comment: "About menu: build number, %@ is the build string")
+                Picker(selection: $defaults.updateChannel) {
+                    Text("Stable Channel", comment: "About menu: receive stable updates only")
+                        .tag(UpdateChannel.stable)
+                    Text("Beta Channel", comment: "About menu: receive beta and stable updates")
+                        .tag(UpdateChannel.beta)
+                } label: {
+                    Text("Update Channel", comment: "About menu: select update channel")
+                }
+                .pickerStyle(.menu)
+                .onChange(of: defaults.updateChannel) { _, _ in
+                    MenuBarController.shared.updaterController.updater.resetUpdateCycle()
+                }
                 Button {
                     // User-initiated check; button actions run on the main thread.
                     MenuBarController.shared.updaterController.updater.checkForUpdates()

@@ -2421,12 +2421,28 @@ enum OutputDeviceSelectionPolicy {
     }
 }
 
+/// Selectable Sparkle update channels exposed in the About menu.
+enum UpdateChannel: String, CaseIterable {
+    case stable
+    case beta
+
+    var allowedSparkleChannels: Set<String> {
+        switch self {
+        case .stable:
+            return []
+        case .beta:
+            return [UpdateChannelPolicy.betaChannelIdentifier]
+        }
+    }
+}
+
 /// Determines which Sparkle update channels a build is allowed to receive.
-/// Stable builds only accept the default (untagged) channel; beta builds
-/// accept both `beta` updates and default stable updates.
+/// A persisted user selection in UserDefaults takes precedence over the build's
+/// default channel (stable builds default to `stable`; beta builds default to `beta`).
 enum UpdateChannelPolicy {
     static let betaChannelIdentifier = "beta"
     static let infoPlistChannelKey = "RateSyncUpdateChannel"
+    static let userDefaultsKey = "com.biking.RateSync-Key-UpdateChannel"
 
     static var compiledDefaultChannel: String? {
         #if RATESYNC_BETA_CHANNEL
@@ -2436,23 +2452,50 @@ enum UpdateChannelPolicy {
         #endif
     }
 
-    static func isBetaChannelValue(_ rawValue: String?) -> Bool {
-        rawValue?
+    static func parseChannel(_ rawValue: String?) -> UpdateChannel? {
+        guard let normalized = rawValue?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased() == betaChannelIdentifier
+            .lowercased(),
+              !normalized.isEmpty else {
+            return nil
+        }
+        return UpdateChannel(rawValue: normalized)
+    }
+
+    static func defaultChannel(
+        compiledAsBeta: Bool = (compiledDefaultChannel == betaChannelIdentifier),
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> UpdateChannel {
+        if compiledAsBeta {
+            return .beta
+        }
+        if parseChannel(infoDictionary?[infoPlistChannelKey] as? String) == .beta {
+            return .beta
+        }
+        return .stable
+    }
+
+    static func resolvedChannel(
+        persistedRawValue: String? = UserDefaults.standard.string(forKey: userDefaultsKey),
+        compiledAsBeta: Bool = (compiledDefaultChannel == betaChannelIdentifier),
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> UpdateChannel {
+        if let persisted = parseChannel(persistedRawValue) {
+            return persisted
+        }
+        return defaultChannel(compiledAsBeta: compiledAsBeta, infoDictionary: infoDictionary)
     }
 
     static func allowedChannels(
+        persistedRawValue: String? = UserDefaults.standard.string(forKey: userDefaultsKey),
         compiledAsBeta: Bool = (compiledDefaultChannel == betaChannelIdentifier),
         infoDictionary: [String: Any]? = Bundle.main.infoDictionary
     ) -> Set<String> {
-        if compiledAsBeta {
-            return [betaChannelIdentifier]
-        }
-        if isBetaChannelValue(infoDictionary?[infoPlistChannelKey] as? String) {
-            return [betaChannelIdentifier]
-        }
-        return []
+        resolvedChannel(
+            persistedRawValue: persistedRawValue,
+            compiledAsBeta: compiledAsBeta,
+            infoDictionary: infoDictionary
+        ).allowedSparkleChannels
     }
 }
 
