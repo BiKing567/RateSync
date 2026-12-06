@@ -16,7 +16,7 @@ set -euo pipefail
 PROJ_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="RateSync"
 VERSION="3.3.0"
-BUILD="50"
+BUILD="51"
 BUILD_CONFIGURATION="${RATESYNC_BUILD_CONFIGURATION:-Release}"
 CURRENT_BRANCH="$(git -C "$PROJ_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
 if [[ -n "${RATESYNC_UPDATE_CHANNEL:-}" ]]; then
