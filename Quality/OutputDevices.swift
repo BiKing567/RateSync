@@ -31,8 +31,12 @@ class OutputDevices: ObservableObject {
     var activeSelectedOutputDevice: AudioDevice?
     var activeDefaultOutputDevice: AudioDevice?
     var isBitDepthDetectionEnabledOnProcessQueue: Bool = Defaults.shared.userPreferBitDepthDetection
+    var isSampleRateMultiplesPreferredOnProcessQueue: Bool = Defaults.shared.userPreferSampleRateMultiples
+    var isAutoEQEnabledOnProcessQueue: Bool = Defaults.shared.autoEQEnabled
     var isPauseBeforeSwitchEnabledOnProcessQueue: Bool = Defaults.shared.pauseBeforeSampleRateSwitch
     var dacSettleDelayOnProcessQueue: TimeInterval = Defaults.shared.dacSettleDelay
+    private var sampleRateMultiplesCancellable: AnyCancellable?
+    private var autoEQEnabledCancellable: AnyCancellable?
     private var pauseBeforeSwitchCancellable: AnyCancellable?
     private var dacSettleDelayCancellable: AnyCancellable?
 
@@ -155,12 +159,57 @@ class OutputDevices: ObservableObject {
     /// mid-track format change creates a new AudioQueue and therefore a new
     /// line - is still picked up on the next poll.
     static let logStatsTTL: TimeInterval = 1.5
-    /// Caches the PARSED stats, not the post-filter result: cached entries
-    /// are re-filtered against `lastTrackChangeDate` on every read, so a
-    /// cached line from the previous track can never be applied to the new
-    /// one. Only non-empty results are cached (see statsFromLogs) so the
-    /// "log line not written yet" retry always re-queries.
+    static let emptyLogStatsTTL: TimeInterval = 0.45
+    let logStatsCacheLock = NSLock()
+    private var logStatsCacheEpoch: UInt64 = 0
+    /// Caches parsed OSLog stats keyed by `(process, generation, since)`.
+    /// Protected by `logStatsCacheLock` so both `processQueue` and
+    /// `appleMusicAtmosProbeQueue` share results without duplicate scans.
     var logStatsCache: [String : (stats: [CMPlayerStats], at: Date)] = [:]
+    var cachedDeviceFormats: (deviceID: AudioObjectID, nominalRates: [Float64], formats: [AudioStreamBasicDescription])?
+
+    func clearLogStatsCache() {
+        logStatsCacheLock.lock()
+        logStatsCacheEpoch &+= 1
+        logStatsCache.removeAll()
+        logStatsCacheLock.unlock()
+    }
+
+    func fetchCachedLogStats(
+        key: String,
+        generation: UInt64,
+        ttl: TimeInterval = OutputDevices.logStatsTTL,
+        emptyTTL: TimeInterval = OutputDevices.emptyLogStatsTTL,
+        fetch: () -> [CMPlayerStats]
+    ) -> [CMPlayerStats] {
+        let now = Date()
+        logStatsCacheLock.lock()
+        let epochBefore = logStatsCacheEpoch
+        LogStatsCachePolicy.prune(
+            &logStatsCache,
+            currentGeneration: generation,
+            now: now,
+            ttl: ttl
+        )
+        if let cached = logStatsCache[key] {
+            let effectiveTTL = cached.stats.isEmpty ? emptyTTL : ttl
+            if now.timeIntervalSince(cached.at) < effectiveTTL {
+                logStatsCacheLock.unlock()
+                RateSyncLog.switching.info("[LogCache] hit key=\(key, privacy: .public) (\(cached.stats.count) stats)")
+                return cached.stats
+            }
+        }
+        logStatsCacheLock.unlock()
+
+        let stats = fetch()
+        let storedAt = Date()
+        logStatsCacheLock.lock()
+        if logStatsCacheEpoch == epochBefore {
+            logStatsCache[key] = (stats, storedAt)
+        }
+        logStatsCacheLock.unlock()
+        return stats
+    }
 
     /// Bounded MediaRemote and OSLog format probe budget for the active
     /// non-Apple-Music track or resume window. Prevents repeated 1.0 s timeouts
@@ -223,6 +272,7 @@ class OutputDevices: ObservableObject {
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
                     guard let self else { return }
+                    self.cachedDeviceFormats = nil
                     let devices = self.coreAudio.allOutputDevices
                     self.outputDevices = devices
                     let reconciliation = OutputDeviceSelectionPolicy.reconcile(
@@ -253,6 +303,9 @@ class OutputDevices: ObservableObject {
                 guard let self,
                       let device = notification.object as? AudioDevice else { return }
                 self.processQueue.async {
+                    if self.cachedDeviceFormats?.deviceID == device.id {
+                        self.cachedDeviceFormats = nil
+                    }
                     guard let monitoredDevice = self.controlledOutputDevice,
                           device.uid == monitoredDevice.uid else { return }
                     self.refreshCurrentOutputFormat()
@@ -265,8 +318,12 @@ class OutputDevices: ObservableObject {
                       let stream = notification.object as? AudioStream,
                       stream.scope == .output else { return }
                 self.processQueue.async {
+                    let owningDevice = stream.owningDevice
+                    if let owningDevice, self.cachedDeviceFormats?.deviceID == owningDevice.id {
+                        self.cachedDeviceFormats = nil
+                    }
                     guard let monitoredDevice = self.controlledOutputDevice,
-                          stream.owningDevice?.uid == monitoredDevice.uid else { return }
+                          owningDevice?.uid == monitoredDevice.uid else { return }
                     self.refreshCurrentOutputFormat()
                 }
             }
@@ -287,6 +344,20 @@ class OutputDevices: ObservableObject {
                 }
                 self.processQueue.async {
                     self.isBitDepthDetectionEnabledOnProcessQueue = newValue
+                }
+            }
+
+        sampleRateMultiplesCancellable = Defaults.shared.$userPreferSampleRateMultiples
+            .sink { [weak self] newValue in
+                self?.processQueue.async {
+                    self?.isSampleRateMultiplesPreferredOnProcessQueue = newValue
+                }
+            }
+
+        autoEQEnabledCancellable = Defaults.shared.$autoEQEnabled
+            .sink { [weak self] newValue in
+                self?.processQueue.async {
+                    self?.isAutoEQEnabledOnProcessQueue = newValue
                 }
             }
 
@@ -330,6 +401,8 @@ class OutputDevices: ObservableObject {
         timerCancellable?.cancel()
         pollCancellable?.cancel()
         enableBitDepthDetectionCancellable?.cancel()
+        sampleRateMultiplesCancellable?.cancel()
+        autoEQEnabledCancellable?.cancel()
         pauseBeforeSwitchCancellable?.cancel()
         dacSettleDelayCancellable?.cancel()
         appleMusicResumeRetryWorkItem?.cancel()
@@ -353,6 +426,7 @@ class OutputDevices: ObservableObject {
     }
 
     private func renewTimerOnMain() {
+        timerCalls = 0
         if timerCancellable != nil { return }
         timerCancellable = Timer
             .publish(every: 2, on: .main, in: .default)
@@ -403,11 +477,15 @@ class OutputDevices: ObservableObject {
     /// OSLog entries are filtered by this name (e.g. "Music",
     /// "NeteaseMusic", "Spotify").
     static func resolveProcessName(track: MediaTrack?) -> String? {
-        guard let pid = track?.pid, pid > 0,
-              let url = NSRunningApplication(processIdentifier: pid)?.executableURL else {
-            return nil
+        if let pid = track?.pid, pid > 0,
+           let url = NSRunningApplication(processIdentifier: pid)?.executableURL {
+            return url.lastPathComponent
         }
-        return url.lastPathComponent
+        if let bundleID = resolveBundleIdentifier(track: track),
+           let profile = PlayerProfile.profile(for: bundleID) {
+            return profile.processName
+        }
+        return nil
     }
 
     /// AppleScript queries the Music app specifically, and the decoder log
@@ -506,6 +584,34 @@ class OutputDevices: ObservableObject {
                 processes: processes,
                 controlledDeviceID: activeDeviceID
             )
+            let activeOutputPIDs = PlaybackWriteAuthorityPolicy.activeOutputPIDs(
+                in: processes,
+                on: activeDeviceID
+            )
+            if let currentTrack = self.currentTrack,
+               let trackBundleID = Self.resolveBundleIdentifier(track: currentTrack),
+               !self.isArbitrationPending,
+               !self.isMultiPlayerConflictActiveOnProcessQueue,
+               activePlayers == self.arbitrationTracker.lastKnownActivePlayers,
+               activeOutputPIDs == self.arbitrationEvaluatedOutputPIDs,
+               self.arbitrationEvaluatedDeviceID == activeDeviceID,
+               self.arbitrationConfirmedSinglePlayer == trackBundleID,
+               self.resolvedPlaybackStatuses[trackBundleID] == .playing,
+               !activePlayers.contains(where: { (self.resolvedPlaybackStatuses[$0] ?? .unknown) == .unknown }),
+               self.isTrackLockedOnDevice(currentTrack, device: activeDevice),
+               self.isCurrentDeviceMatched(for: currentTrack, device: activeDevice),
+               !SteadyStatePollingPolicy.shouldPollTrack(
+                   hasCurrentTrack: true,
+                   isTrackLocked: true,
+                   isDeviceMatched: true,
+                   hasPendingCandidate: self.pendingCandidate != nil,
+                   appleMusicState: self.appleMusicSampleRateState,
+                   trackStartedAt: self.currentTrackRequeryStartedAt ?? self.currentTrackStartedAt,
+                   now: Date(),
+                   isPlaybackPaused: !self.isAppleMusicSource && self.formatProbeBudget.isPaused
+               ) {
+                return
+            }
             if PlaybackWriteAuthorityPolicy.needsPollingQuery(
                 activePlayers: activePlayers,
                 evaluatedPlayers: self.arbitrationTracker.lastKnownActivePlayers,
@@ -684,8 +790,8 @@ class OutputDevices: ObservableObject {
     }
 
     func refreshWidgetTimelineOnLaunch() {
-        RateSyncWidgetConfiguration.migrateLegacyState()
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            RateSyncWidgetConfiguration.migrateLegacyState()
             self?.terminateStaleWidgetHost()
 
             for (attempt, delay) in RateSyncWidgetConfiguration.launchRefreshDelays.enumerated() {
@@ -834,10 +940,11 @@ class OutputDevices: ObservableObject {
         self.previousTrack = self.currentTrack
         self.currentTrack = incomingTrack
         let trackChanged = self.previousTrack != self.currentTrack
+        let incomingSanitizedArtwork = RateSyncWidgetConfiguration.sanitizedArtworkDataBase64(newTrack.payload.artworkDataBase64)
         let sharedTrack = RateSyncWidgetConfiguration.loadNowPlayingTrack()
         let widgetMetadataChanged = sharedTrack?.title != newTrack.payload.title
             || sharedTrack?.artist != newTrack.payload.artist
-            || sharedTrack?.artworkDataBase64 != newTrack.payload.artworkDataBase64
+            || !(sharedTrack?.matchesArtwork(base64: incomingSanitizedArtwork) ?? (incomingSanitizedArtwork == nil))
 
         if trackChanged || widgetMetadataChanged {
             RateSyncWidgetConfiguration.saveNowPlayingTrack(
@@ -910,7 +1017,7 @@ class OutputDevices: ObservableObject {
             self.appleMusicFallbackAttemptedForTrack = false
             self.appleMusicMinimumLogDate = nil
             self.resetNonAppleMusicProbeWindow()
-            self.logStatsCache.removeAll()
+            self.clearLogStatsCache()
             self.pendingCandidate = nil
             self.renewTimer()
             // Track change: apply Apple Music's EQ preset for the new genre
@@ -987,12 +1094,14 @@ class OutputDevices: ObservableObject {
         }
         // Snapshot the track this task was scheduled for, so the stale-task guard
         // in switchLatestSampleRate can discard it if the track changes first.
+        if trackChanged && !isAppleMusicSource && newTrack.payload.isPlaying == false {
+            self.formatProbeBudget.setPaused(true)
+            self.evaluateMultiPlayerActivity()
+            return
+        }
         let trackSnapshot = MediaTrack(trackInfo: newTrack)
         if !isMultiPlayerConflictActiveOnProcessQueue {
             self.switchLatestSampleRate(for: trackSnapshot, generation: currentTrackGeneration)
-        }
-        if trackChanged && !isAppleMusicSource && newTrack.payload.isPlaying == false {
-            self.formatProbeBudget.setPaused(true)
         }
         self.evaluateMultiPlayerActivity()
     }
@@ -1009,7 +1118,7 @@ class OutputDevices: ObservableObject {
             lastTrackChangeDatesByPlayer[bundleID] = lastTrackChangeDate
             confirmedPlayerFormats.removeValue(forKey: bundleID)
         }
-        logStatsCache.removeAll()
+        clearLogStatsCache()
         trackDeviceMatch.removeValue(forKey: track)
         trackAndSample.removeValue(forKey: track)
         trackAndBitDepth.removeValue(forKey: track)
@@ -1060,7 +1169,7 @@ class OutputDevices: ObservableObject {
         self.trackAndBitDepth.removeAll()
         self.trackLockedDeviceUID.removeAll()
         self.trackDeviceMatch.removeAll()
-        self.logStatsCache.removeAll()
+        self.clearLogStatsCache()
         self.appleMusicFormatEvidence = nil
         self.appleMusicDecoderFormatEvidence = nil
         self.appleMusicFallbackFormat = nil

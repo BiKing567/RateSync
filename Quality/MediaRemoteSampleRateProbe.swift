@@ -89,6 +89,37 @@ enum MediaRemoteSampleRateProbe {
     ///   this probe. When another app is the currently active player (e.g.
     ///   two players running at once), the Now Playing dict belongs to that
     ///   other app, so the result is discarded to avoid cross-app data.
+    private static let pidBundleCacheLock = NSLock()
+    private static var pidBundleCache: [pid_t: (bundleID: String, expiresAt: TimeInterval)] = [:]
+
+    private static func bundleIdentifier(forPID pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        pidBundleCacheLock.lock()
+        if let cached = pidBundleCache[pid],
+           cached.expiresAt > now,
+           kill(pid, 0) == 0 || errno == EPERM {
+            pidBundleCacheLock.unlock()
+            return cached.bundleID
+        }
+        pidBundleCacheLock.unlock()
+
+        guard let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else {
+            pidBundleCacheLock.lock()
+            pidBundleCache.removeValue(forKey: pid)
+            pidBundleCacheLock.unlock()
+            return nil
+        }
+
+        pidBundleCacheLock.lock()
+        if pidBundleCache.count >= 64 {
+            pidBundleCache = pidBundleCache.filter { $0.value.expiresAt > now }
+        }
+        pidBundleCache[pid] = (bundleID, now + 30)
+        pidBundleCacheLock.unlock()
+        return bundleID
+    }
+
     static func fetchAudioFormat(
         expectedPID: pid_t?,
         expectedBundleIdentifier: String? = nil,
@@ -132,7 +163,7 @@ enum MediaRemoteSampleRateProbe {
                 completeOnce.complete((nil, nil))
                 return
             }
-            let bundleID = NSRunningApplication(processIdentifier: snapshot.pid)?.bundleIdentifier
+            let bundleID = bundleIdentifier(forPID: snapshot.pid)
             guard MediaRemoteFormatSnapshotPolicy.accepts(
                 expectedPID: expectedPID,
                 expectedBundleIdentifier: expectedBundleIdentifier,
@@ -209,7 +240,7 @@ enum MediaRemoteSampleRateProbe {
             }
         ) { snapshot in
             guard let snapshot else { completeOnce.complete(nil); return }
-            guard let bundleID = NSRunningApplication(processIdentifier: snapshot.pid)?.bundleIdentifier else {
+            guard let bundleID = bundleIdentifier(forPID: snapshot.pid) else {
                 completeOnce.complete(nil)
                 return
             }

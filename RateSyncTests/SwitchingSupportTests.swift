@@ -3821,4 +3821,49 @@ final class SwitchingSupportTests: XCTestCase {
         )
     }
 
+    func testUserScriptValidatorRejectsWritablePermissionsAndSymlinks() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RateSyncScriptValidator-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let safeScript = directory.appendingPathComponent("safe.sh")
+        try "#!/bin/sh\nexit 0\n".write(to: safeScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: safeScript.path)
+        XCTAssertTrue(UserScriptValidator.isValid(at: safeScript.path))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: safeScript.path)
+        XCTAssertFalse(UserScriptValidator.isValid(at: safeScript.path))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o757], ofItemAtPath: safeScript.path)
+        XCTAssertFalse(UserScriptValidator.isValid(at: safeScript.path))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: safeScript.path)
+        let symlinkScript = directory.appendingPathComponent("link.sh")
+        try FileManager.default.createSymbolicLink(at: symlinkScript, withDestinationURL: safeScript)
+        XCTAssertFalse(UserScriptValidator.isValid(at: symlinkScript.path))
+    }
+
+    func testArtworkDigestAndSharedNowPlayingTrackArtworkMatching() {
+        let rawBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02])
+        let base64 = rawBytes.base64EncodedString()
+        let bridgedNSString = NSString(string: base64) as String
+
+        XCTAssertEqual(
+            TrackEventIdentity.ArtworkDigest(base64),
+            TrackEventIdentity.ArtworkDigest(bridgedNSString)
+        )
+
+        let rawBackedTrack = SharedNowPlayingTrack(
+            title: "Track",
+            artist: "Artist",
+            artworkDataBase64: nil,
+            artworkData: rawBytes,
+            updatedAt: Date()
+        )
+        XCTAssertTrue(rawBackedTrack.matchesArtwork(base64: base64))
+        XCTAssertFalse(rawBackedTrack.matchesArtwork(base64: nil))
+        XCTAssertFalse(rawBackedTrack.matchesArtwork(base64: Data([0x01]).base64EncodedString()))
+    }
+
 }

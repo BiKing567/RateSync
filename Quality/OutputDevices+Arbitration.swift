@@ -73,10 +73,11 @@ extension OutputDevices {
         // Update widget metadata on pause if needed without triggering format switches
         self.previousTrack = self.currentTrack
         self.currentTrack = newMediaTrack
+        let incomingSanitizedArtwork = RateSyncWidgetConfiguration.sanitizedArtworkDataBase64(trackInfo.payload.artworkDataBase64)
         let sharedTrack = RateSyncWidgetConfiguration.loadNowPlayingTrack()
         let widgetMetadataChanged = sharedTrack?.title != trackInfo.payload.title
             || sharedTrack?.artist != trackInfo.payload.artist
-            || sharedTrack?.artworkDataBase64 != trackInfo.payload.artworkDataBase64
+            || !(sharedTrack?.matchesArtwork(base64: incomingSanitizedArtwork) ?? (incomingSanitizedArtwork == nil))
         if widgetMetadataChanged {
             RateSyncWidgetConfiguration.saveNowPlayingTrack(
                 title: trackInfo.payload.title,
@@ -336,6 +337,7 @@ extension OutputDevices {
             guard PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: currentProcesses, on: controlledDeviceID) == outputPIDs else {
                 self.arbitrationEvaluatedAt = nil
                 self.arbitrationConfirmedSinglePlayer = nil
+                self.evaluateMultiPlayerActivity()
                 return
             }
             var trackChangedFromDirectQuery = Set<String>()
@@ -389,11 +391,11 @@ extension OutputDevices {
                             self.appleMusicDecoderFormatEvidence = nil
                             self.appleMusicFallbackFormat = nil
                             self.appleMusicFallbackAttemptedForTrack = false
-                            self.appleMusicMinimumLogDate = (identity.playerTrackID != nil && identity.sampleRate == nil) ? Date() : nil
+                            self.appleMusicMinimumLogDate = (identity.playerTrackID != nil && identity.sampleRate == nil) ? evaluatedAt : nil
                             self.appleMusicAtmosProbeScheduledGeneration = nil
                             self.appleMusicAtmosProbeCompletedGeneration = nil
                             self.appleMusicAtmosProbeLastCompletedAt = nil
-                            self.logStatsCache.removeAll()
+                            self.clearLogStatsCache()
                         }
                         self.trackStartedAtByPlayer[player] = evaluatedAt
                         self.lastTrackChangeDatesByPlayer[player] = evaluatedAt.addingTimeInterval(-0.5)
@@ -409,8 +411,8 @@ extension OutputDevices {
                             self.appleMusicFallbackFormat = nil
                             self.appleMusicFallbackAttemptedForTrack = false
                             self.appleMusicLastKnownCurrentTrackSampleRate = nil
-                            self.appleMusicMinimumLogDate = Date()
-                            self.logStatsCache.removeAll()
+                            self.appleMusicMinimumLogDate = evaluatedAt
+                            self.clearLogStatsCache()
                         }
                         self.confirmedPlayerTrackIdentifiers[player] = trackID
                     }
@@ -438,8 +440,8 @@ extension OutputDevices {
                             self.appleMusicFallbackFormat = nil
                             self.appleMusicFallbackAttemptedForTrack = false
                             self.appleMusicLastKnownCurrentTrackSampleRate = nil
-                            self.appleMusicMinimumLogDate = Date()
-                            self.logStatsCache.removeAll()
+                            self.appleMusicMinimumLogDate = evaluatedAt
+                            self.clearLogStatsCache()
                         }
                         self.confirmedPlayerTrackIdentifiers[player] = trackID
                     }
@@ -672,7 +674,10 @@ extension OutputDevices {
                 guard self.conflictPlaybackPIDs(in: liveProcesses, on: deviceID) == candidates,
                       PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: liveProcesses, on: deviceID) == outputPIDs,
                       self.isPlaybackEvaluationCurrent(processes: liveProcesses, deviceID: deviceID),
-                      liveDevice.nominalSampleRates?.contains(targetRate) == true else { return }
+                      liveDevice.nominalSampleRates?.contains(targetRate) == true else {
+                    self.evaluateMultiPlayerActivity()
+                    return
+                }
 
                 let now = ProcessInfo.processInfo.systemUptime
                 guard now <= deadline else { return }

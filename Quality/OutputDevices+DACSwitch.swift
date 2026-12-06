@@ -118,10 +118,19 @@ extension OutputDevices {
     func beginDACSwitch(_ token: DACSwitchToken<MediaTrack>, change: DeviceFormatChange,
                         scriptRate: Double?, expectedTrackIdentifier: String? = nil,
                         sampleRateMatchMode: SampleRateMatchMode = .ignore,
+                        onSkippedToDirectFallback: (() -> Void)? = nil,
                         recordResult: @escaping (Bool) -> Void) {
-        guard dacTerminationCompletion == nil, dacSwitch == nil,
-              dacHistory.begin(token, formatAlreadyApplied: change.isApplied()),
-              let session = authorizingDACProbe ?? playbackSession(for: token.track, player: token.player) else { return }
+        guard dacTerminationCompletion == nil, dacSwitch == nil else { return }
+        if change.isApplied() {
+            dacHistory.verifiedWrite(token)
+            recordResult(true)
+            return
+        }
+        guard dacHistory.begin(token, formatAlreadyApplied: false),
+              let session = authorizingDACProbe ?? playbackSession(for: token.track, player: token.player) else {
+            onSkippedToDirectFallback?()
+            return
+        }
         let op = DACSwitchOperation(token: token, change: change, scriptRate: scriptRate,
                                     expectedTrackIdentifier: expectedTrackIdentifier,
                                     sampleRateMatchMode: sampleRateMatchMode,

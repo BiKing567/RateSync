@@ -217,6 +217,7 @@ struct RateSyncWidgetProvider: TimelineProvider {
 }
 
 private struct AlbumArtworkView: View {
+    let artworkData: Data?
     let artworkDataBase64: String?
     let size: CGFloat
     let cornerRadius: CGFloat
@@ -263,12 +264,18 @@ private struct AlbumArtworkView: View {
     }
 
     private var decodedArtwork: NSImage? {
-        guard let artworkDataBase64,
-              artworkDataBase64.utf8.count <= RateSyncWidgetConfiguration.maxArtworkBase64Length,
-              let data = Data(base64Encoded: artworkDataBase64) else {
-            return nil
+        let resolvedData: Data?
+        if let artworkData, artworkData.count <= RateSyncWidgetConfiguration.maxArtworkDataBytes {
+            resolvedData = artworkData
+        } else if let artworkDataBase64,
+                  artworkDataBase64.utf8.count <= RateSyncWidgetConfiguration.maxArtworkBase64Length,
+                  let decoded = Data(base64Encoded: artworkDataBase64),
+                  decoded.count <= RateSyncWidgetConfiguration.maxArtworkDataBytes {
+            resolvedData = decoded
+        } else {
+            resolvedData = nil
         }
-        guard data.count <= RateSyncWidgetConfiguration.maxArtworkDataBytes,
+        guard let data = resolvedData,
               let image = NSImage(data: data),
               image.size.width.isFinite,
               image.size.height.isFinite,
@@ -287,6 +294,7 @@ private struct NowPlayingMetadataView: View {
     var body: some View {
         HStack(alignment: .center, spacing: layout.metadataSpacing) {
             AlbumArtworkView(
+                artworkData: track?.artworkData,
                 artworkDataBase64: track?.artworkDataBase64,
                 size: layout.artworkSize,
                 cornerRadius: layout.artworkCornerRadius
@@ -395,6 +403,7 @@ struct RateSyncWidgetView: View {
         if widgetFamily == .systemMedium {
             HStack(alignment: .center, spacing: RateSyncWidgetStyle.mediumMetadataSpacing) {
                 AlbumArtworkView(
+                    artworkData: entry.nowPlayingTrack?.artworkData,
                     artworkDataBase64: entry.nowPlayingTrack?.artworkDataBase64,
                     size: RateSyncWidgetStyle.mediumArtworkSize,
                     cornerRadius: RateSyncWidgetStyle.mediumArtworkCornerRadius

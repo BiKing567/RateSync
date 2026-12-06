@@ -739,4 +739,20 @@ extension DACSwitchTests {
         }
         XCTAssertEqual(capturedSnapshotID, "persistent-99")
     }
+
+    func testCanBeginIsNonMutatingAndPreservesSingleReservationPerGeneration() {
+        var history = DACSwitchHistory<String>()
+        let first = token(generation: 1)
+
+        XCTAssertFalse(history.canBegin(first, formatAlreadyApplied: true))
+        XCTAssertTrue(history.canBegin(first, formatAlreadyApplied: false))
+        XCTAssertTrue(history.begin(first, formatAlreadyApplied: false))
+        XCTAssertFalse(history.canBegin(first, formatAlreadyApplied: false))
+        XCTAssertFalse(history.begin(first, formatAlreadyApplied: false))
+
+        let nextGeneration = token(generation: 2)
+        XCTAssertTrue(history.canBegin(nextGeneration, formatAlreadyApplied: false))
+        history.verifiedWrite(first)
+        XCTAssertTrue(history.begin(nextGeneration, formatAlreadyApplied: false))
+    }
 }

@@ -20,6 +20,26 @@ enum EntryType: String {
 }
 
 class Console {
+    private static let storeLock = NSLock()
+    private static var cachedLocalStore: OSLogStore?
+
+    private static func localStore() throws -> OSLogStore {
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        if let cachedLocalStore {
+            return cachedLocalStore
+        }
+        let store = try OSLogStore.local()
+        cachedLocalStore = store
+        return store
+    }
+
+    private static func invalidateLocalStore() {
+        storeLock.lock()
+        cachedLocalStore = nil
+        storeLock.unlock()
+    }
+
     static func getRecentEntries(type: EntryType, process: String = PlayerProfile.appleMusic.processName, durationSeconds: TimeInterval = 5.0) throws -> [SimpleConsole] {
         try getRecentEntries(types: [type], process: process, durationSeconds: durationSeconds)
     }
@@ -27,11 +47,19 @@ class Console {
     static func getRecentEntries(types: [EntryType], process: String, durationSeconds: TimeInterval) throws -> [SimpleConsole] {
         var messages = [SimpleConsole]()
         try autoreleasepool {
-            let store = try OSLogStore.local()
+            let store = try localStore()
             let duration = store.position(timeIntervalSinceEnd: -durationSeconds)
             let subsystems = types.map(\.rawValue)
             let predicate = NSPredicate(format: "(subsystem IN %@) AND (process = %@)", argumentArray: [subsystems, process])
-            let entries = try store.getEntries(with: [], at: duration, matching: predicate)
+            let entries: AnySequence<OSLogEntry>
+            do {
+                entries = try store.getEntries(with: [], at: duration, matching: predicate)
+            } catch {
+                invalidateLocalStore()
+                let freshStore = try localStore()
+                let freshDuration = freshStore.position(timeIntervalSinceEnd: -durationSeconds)
+                entries = try freshStore.getEntries(with: [], at: freshDuration, matching: predicate)
+            }
             var trustedPIDCache = [pid_t: Bool]()
             for entry in entries {
                 autoreleasepool {
@@ -60,7 +88,7 @@ class Console {
 
     private static func isTrustedLogEntry(_ entry: OSLogEntryLog, expectedProcess: String) -> Bool {
         let pid = entry.processIdentifier
-        guard pid > 0 else { return true }
+        guard pid > 0 else { return false }
         guard let app = NSRunningApplication(processIdentifier: pid) else {
             return false
         }

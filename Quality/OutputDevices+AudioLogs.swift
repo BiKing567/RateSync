@@ -376,7 +376,7 @@ extension OutputDevices {
             // AudioQueue session pairing boundary must remain strictly consistent across retries.
             // Widening the boundary for retries would pull in previous-track converter logs (e.g. t - 0.8s)
             // that erroneously suppress the new track's hardware output logs (t), causing wrong switches.
-            let bundleID = (track ?? currentTrack)?.bundleIdentifier
+            let bundleID = Self.resolveBundleIdentifier(track: track ?? currentTrack)
             let playerBoundary = bundleID.flatMap { self.lastTrackChangeDatesByPlayer[$0] }
             let aqBoundary = playerBoundary ?? lastTrackChangeDate
             allStats = self.cachedAudioQueueStats(process: processName, since: aqBoundary)
@@ -387,56 +387,19 @@ extension OutputDevices {
         return allStats
     }
 
-    /// Prunes expired entries from `logStatsCache` so old generation/track entries
-    /// do not accumulate across songs.
-    func pruneLogStatsCache(now: Date = Date()) {
-        LogStatsCachePolicy.prune(
-            &logStatsCache,
-            currentGeneration: currentTrackGeneration,
-            now: now,
-            ttl: Self.logStatsTTL
-        )
-    }
-
-    /// AudioQueue stats for `process`, reusing a recent parse when possible.
-    ///
-    /// One OSLog query costs ~0.70 s of blocking work regardless of window
-    /// size, and the gate re-evaluates every 0.5 s, so an uncached chain pays
-    /// for a dozen near-identical queries per track change. Results are
-    /// cached for `logStatsTTL`.
-    ///
-    /// Only NON-EMPTY results are cached: an empty result usually means the
-    /// log line has not been written yet, and caching that would freeze the
-    /// retry loop into returning nothing until the TTL expires.
-    ///
-    /// The cached value is keyed by process, generation, and since boundary,
-    /// with pre-filtering by `since` ensuring companion suppression only evaluates
-    /// entries belonging to the current playback window.
     func cachedAudioQueueStats(process: String, since: Date? = nil) -> [CMPlayerStats] {
-        pruneLogStatsCache()
         let key = LogStatsCachePolicy.audioQueueCacheKey(
             process: process,
             generation: currentTrackGeneration,
             since: since
         )
-        if let cached = logStatsCache[key],
-           Date().timeIntervalSince(cached.at) < Self.logStatsTTL {
-            RateSyncLog.switching.info("[LogCache] hit for \(process, privacy: .public) (\(cached.stats.count) stats)")
-            return cached.stats
+        return fetchCachedLogStats(key: key, generation: currentTrackGeneration) {
+            self.getAllStats(
+                process: process,
+                parser: { CMPlayerParser.parseAudioQueueConsoleLogs($0, since: since) },
+                durationSeconds: 60
+            )
         }
-        let stats = self.getAllStats(process: process,
-                                     parser: { CMPlayerParser.parseAudioQueueConsoleLogs($0, since: since) },
-                                     durationSeconds: 60)
-        if stats.isEmpty {
-            // Do not cache "nothing found" - the line may simply not be
-            // written yet, and the gate must be able to re-query.
-            logStatsCache.removeValue(forKey: key)
-            RateSyncLog.switching.info("[LogCache] miss for \(process, privacy: .public) (no stats, not cached)")
-        } else {
-            logStatsCache[key] = (stats, Date())
-            RateSyncLog.switching.info("[LogCache] stored for \(process, privacy: .public) (\(stats.count) stats)")
-        }
-        return stats
     }
 
     /// Applies the best matching device format for the given stats, and
@@ -478,7 +441,8 @@ extension OutputDevices {
         var didFindStat = false
 
         if let first = allStats.first,
-           let supported = defaultDevice?.nominalSampleRates,
+           let device = defaultDevice,
+           let supported = self.supportedSampleRates(for: device),
            // Reject implausible rates before they can reach CoreAudio:
            // 0 Hz / negative rates would select the LOWEST supported rate
            // and absurd rates the highest, silently forcing the device to
@@ -494,9 +458,7 @@ extension OutputDevices {
                 pendingFormatWriteCheck = nil
             }
             let sampleRate = Float64(first.sampleRate)
-            let currentOutputBitDepth = defaultDevice?.streams(scope: .output)?.first?.physicalFormat
-                .map { Int($0.mBitsPerChannel) }
-                .flatMap { $0 > 0 ? $0 : nil }
+            let currentOutputBitDepth = outputBitDepth(for: device)
             // This is only a selector hint; the final 24-bit fallback must never count as evidence
             // for changing bit depth when the source did not report one.
             let selectionHintBitDepth = first.bitDepth ?? currentOutputBitDepth ?? previousBitDepth ?? 24
@@ -532,8 +494,7 @@ extension OutputDevices {
             )
             if rateDiffersFromDevice && !fastGate {
                 let alreadyConfirmedForTrack = currentTrack.map { track in
-                    trackAndSample[track] == sampleRate
-                        || (sinceTrackChange >= policy.boundary && trackDeviceMatch[track]?.sourceSampleRate == sampleRate)
+                    trackDeviceMatch[track]?.sourceSampleRate == sampleRate
                 } ?? false
                 if !alreadyConfirmedForTrack {
                     let now = Date()
@@ -583,7 +544,7 @@ extension OutputDevices {
             pendingCandidate = nil
 
             guard let defaultDevice = defaultDevice,
-                  let formats = self.getFormats(device: defaultDevice) else { return }
+                  let formats = self.getFormats(device: defaultDevice, supportedRates: supported) else { return }
 
             let availableDepthsAtTargetRate = formats
                 .filter { $0.mSampleRate == sampleRate }
@@ -602,7 +563,7 @@ extension OutputDevices {
                 bitDepth: bitDepth,
                 supportedSampleRates: supported,
                 formats: formats,
-                preferSampleRateMultiples: Defaults.shared.userPreferSampleRateMultiples
+                preferSampleRateMultiples: isSampleRateMultiplesPreferredOnProcessQueue
             )
             RateSyncLog.switching.info("NEAREST FORMAT \(suitableFormat.map { "\($0.mSampleRate)Hz/\($0.mBitsPerChannel)bit" } ?? "none", privacy: .public)")
 
@@ -618,7 +579,7 @@ extension OutputDevices {
                 if let currentTrack = currentTrack,
                    let cachedSampleRate = trackAndSample[currentTrack],
                    isTrackLockedOnDevice(currentTrack, device: defaultDevice),
-                   cachedSampleRate == sampleRate {
+                   cachedSampleRate == suitableFormat.mSampleRate {
                     let bitDepthChanged = RateSwitchingPolicy.shouldApplyBitDepthChange(
                         isEnabled: isBitDepthDetectionEnabledOnProcessQueue,
                         reportedBitDepth: first.bitDepth,
@@ -643,6 +604,7 @@ extension OutputDevices {
                                 sourceBitDepth: firstBitDepth
                             )
                         }
+                        self.cancelRetryTimer()
                         RateSyncLog.switching.info("same track, sample rate already applied, skip")
                         return
                     }
@@ -658,9 +620,7 @@ extension OutputDevices {
                 )
                 let formatChanged = sampleRateChanged || bitDepthChanged
 
-                let readBackOutputBitDepth = defaultDevice.streams(scope: .output)?.first?.physicalFormat
-                    .map { Int($0.mBitsPerChannel) }
-                    .flatMap { $0 > 0 ? $0 : nil }
+                let readBackOutputBitDepth = outputBitDepth(for: defaultDevice)
                 let appliedBitDepth = DeviceFormatVerification.resolveAppliedBitDepth(
                     isBitDepthDetectionEnabled: isBitDepthDetectionEnabledOnProcessQueue,
                     sourceReportedBitDepth: first.bitDepth,
@@ -737,8 +697,17 @@ extension OutputDevices {
                 // Several HAL clients can stay open when arbitration has
                 // verified only one player. Keep the standard write path when
                 // we cannot safely attribute the silence to one client.
-                let useDACPause = (mode == .pause && activePlayers.count == 1 && !hasOtherAudioSource)
-                if useDACPause, let uid = defaultDevice.uid, let track = targetTrack {
+                let directWrite: () -> Void = { [weak self] in
+                    self?.applyConfirmedFormat(
+                        suitableFormat, to: defaultDevice, sourceRate: sampleRate,
+                        sourceBitDepth: first.bitDepth, generation: generation
+                    )
+                }
+                if mode == .pause,
+                   activePlayers.count == 1,
+                   !hasOtherAudioSource,
+                   let uid = defaultDevice.uid,
+                   let track = targetTrack {
                     let change = DeviceFormatChange(
                         device: defaultDevice,
                         format: suitableFormat,
@@ -752,27 +721,49 @@ extension OutputDevices {
                         sampleRate: suitableFormat.mSampleRate,
                         bitDepth: change.writesBitDepth ? Int(suitableFormat.mBitsPerChannel) : nil
                     )
-                    let scriptRate: Double? = (source == .appleMusicCurrentTrack ? sampleRate : nil)
-                    let beginPauseSwitch: () -> Void = { [weak self] in
-                        guard let self else { return }
-                        self.beginDACSwitch(
-                            token,
-                            change: change,
-                            scriptRate: scriptRate,
-                            expectedTrackIdentifier: expectedTrackIdentifier,
-                            sampleRateMatchMode: sampleRateMatchMode
-                        ) { [weak self] success in
-                            self?.recordFormatWrite(
-                                success,
+                    if dacHistory.canBegin(token, formatAlreadyApplied: change.isApplied()) {
+                        let scriptRate: Double? = (source == .appleMusicCurrentTrack ? sampleRate : nil)
+                        let beginPauseSwitch: () -> Void = { [weak self] in
+                            guard let self else { return }
+                            self.beginDACSwitch(
+                                token,
                                 change: change,
-                                source: first,
-                                currentOutputBitDepth: currentOutputBitDepth,
-                                generation: generation
+                                scriptRate: scriptRate,
+                                expectedTrackIdentifier: expectedTrackIdentifier,
+                                sampleRateMatchMode: sampleRateMatchMode,
+                                onSkippedToDirectFallback: directWrite
+                            ) { [weak self] success in
+                                self?.recordFormatWrite(
+                                    success,
+                                    change: change,
+                                    source: first,
+                                    currentOutputBitDepth: currentOutputBitDepth,
+                                    generation: generation
+                                )
+                            }
+                        }
+                        if self.authorizingDACProbe != nil {
+                            beginPauseSwitch()
+                        } else {
+                            self.confirmPlaybackBeforeFormatWrite(
+                                bundleID: bundleID,
+                                deviceID: defaultDeviceID,
+                                expectedTrack: targetTrack,
+                                generation: generation,
+                                sourceFormat: first,
+                                expectedTrackIdentifier: expectedTrackIdentifier,
+                                sampleRateMatchMode: sampleRateMatchMode,
+                                write: beginPauseSwitch
                             )
                         }
-                    }
-                    if self.authorizingDACProbe != nil {
-                        beginPauseSwitch()
+                    } else if change.isApplied() {
+                        recordFormatWrite(
+                            true,
+                            change: change,
+                            source: first,
+                            currentOutputBitDepth: currentOutputBitDepth,
+                            generation: generation
+                        )
                     } else {
                         self.confirmPlaybackBeforeFormatWrite(
                             bundleID: bundleID,
@@ -782,7 +773,7 @@ extension OutputDevices {
                             sourceFormat: first,
                             expectedTrackIdentifier: expectedTrackIdentifier,
                             sampleRateMatchMode: sampleRateMatchMode,
-                            write: beginPauseSwitch
+                            write: directWrite
                         )
                     }
                 } else {
@@ -793,13 +784,9 @@ extension OutputDevices {
                         generation: generation,
                         sourceFormat: first,
                         expectedTrackIdentifier: expectedTrackIdentifier,
-                        sampleRateMatchMode: sampleRateMatchMode
-                    ) { [weak self] in
-                        self?.applyConfirmedFormat(
-                            suitableFormat, to: defaultDevice, sourceRate: sampleRate,
-                            sourceBitDepth: first.bitDepth, generation: generation
-                        )
-                    }
+                        sampleRateMatchMode: sampleRateMatchMode,
+                        write: directWrite
+                    )
                 }
             }
         }
@@ -855,6 +842,7 @@ extension OutputDevices {
             case verifyTargetAfterPeers
         }
         typealias TimedAnswers = [String: (status: PlayerPlaybackStatus, at: TimeInterval)]
+        var refreshedStalePeersAfterVerify = false
 
         func read(_ players: Set<String>, keeping recentAnswers: TimedAnswers, phase: CheckPhase) {
             let group = DispatchGroup()
@@ -871,7 +859,7 @@ extension OutputDevices {
                     lock.unlock()
                     group.leave()
                 }
-                if phase == .verifyTargetAfterPeers {
+                if phase == .verifyTargetAfterPeers && player == bundleID {
                     playerPlaybackResolver.resolveDirectTrackPlaybackStatus(
                         for: player, activeProcessIDs: pids, latestRecord: latestPlayerRecords[player],
                         expectedTrackIdentifier: expectedTrackIdentifier,
@@ -937,10 +925,16 @@ extension OutputDevices {
                         return
                     }
                 }
-                if now < deadline, answersAgree, phase == .initial, !freshAnswers.isEmpty {
+                let canRefreshStalePeers = phase == .initial
+                    || (phase == .verifyTargetAfterPeers && !refreshedStalePeersAfterVerify)
+                if now < deadline, answersAgree, canRefreshStalePeers, !freshAnswers.isEmpty {
                     // Retry only the earlier answers, once, without extending the deadline.
+                    if phase == .verifyTargetAfterPeers {
+                        refreshedStalePeersAfterVerify = true
+                    }
                     refreshing = true
-                    read(livePlayers.subtracting(freshAnswers.keys), keeping: freshAnswers, phase: .refreshOlderAnswers)
+                    let nextPhase: CheckPhase = phase == .verifyTargetAfterPeers ? .verifyTargetAfterPeers : .refreshOlderAnswers
+                    read(livePlayers.subtracting(freshAnswers.keys), keeping: freshAnswers, phase: nextPhase)
                     return
                 }
 
@@ -1058,6 +1052,7 @@ extension OutputDevices {
             previousBitDepth: previousBitDepth
         )
         self.updateSampleRate(suitableFormat.mSampleRate, bitDepth: finalAppliedBitDepth, runUserScript: true)
+        self.cancelRetryTimer()
         if let currentTrack = currentTrack {
             self.cacheTrackResult(
                 currentTrack,

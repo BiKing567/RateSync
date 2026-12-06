@@ -18,7 +18,7 @@ extension OutputDevices {
     }
 
     func scheduleAppleMusicEQUpdate() {
-        let isEnabled = Defaults.shared.autoEQEnabled
+        let isEnabled = isAutoEQEnabledOnProcessQueue
         let isCurrentSource = isAppleMusicSource
         DispatchQueue.global(qos: .userInitiated).async { [appleMusic] in
             appleMusic.applyEQIfNeeded(isEnabled: isEnabled, isCurrentSource: isCurrentSource)
@@ -517,10 +517,9 @@ extension OutputDevices {
 
         appleMusicAtmosProbeQueue.async { [weak self] in
             guard let self else { return }
-            let stats = self.getAllStats(
+            let stats = self.cachedAppleMusicStats(
                 process: PlayerProfile.appleMusic.processName,
-                parser: CMPlayerParser.parseAppleMusicConsoleLogs,
-                durationSeconds: AppleMusicFormatParser.logWindowSeconds
+                generation: generation
             ).filter { stat in
                 guard let logThreshold else { return true }
                 return stat.date >= logThreshold
@@ -687,26 +686,18 @@ extension OutputDevices {
         appleMusicDecoderFormatEvidence = incoming
     }
 
-    func cachedAppleMusicStats(process: String) -> [CMPlayerStats] {
-        pruneLogStatsCache()
+    func cachedAppleMusicStats(process: String, generation: UInt64? = nil) -> [CMPlayerStats] {
         let key = LogStatsCachePolicy.appleMusicCacheKey(process: process)
-        if let cached = logStatsCache[key],
-           Date().timeIntervalSince(cached.at) < Self.logStatsTTL {
-            RateSyncLog.switching.info("[LogCache] hit for Apple Music (\(cached.stats.count) stats)")
-            return cached.stats
+        return fetchCachedLogStats(
+            key: key,
+            generation: generation ?? currentTrackGeneration
+        ) {
+            self.getAllStats(
+                process: process,
+                parser: CMPlayerParser.parseAppleMusicConsoleLogs,
+                durationSeconds: AppleMusicFormatParser.logWindowSeconds
+            )
         }
-        let stats = self.getAllStats(
-            process: process,
-            parser: CMPlayerParser.parseAppleMusicConsoleLogs,
-            durationSeconds: AppleMusicFormatParser.logWindowSeconds
-        )
-        if stats.isEmpty {
-            logStatsCache.removeValue(forKey: key)
-        } else {
-            logStatsCache[key] = (stats, Date())
-            RateSyncLog.switching.info("[LogCache] stored for Apple Music (\(stats.count) stats)")
-        }
-        return stats
     }
 
     func effectiveAppleMusicLogThreshold(recursion: Bool) -> Date? {
@@ -750,36 +741,54 @@ extension OutputDevices {
             trackDeviceMatch.removeValue(forKey: track)
         }
         appleMusic.invalidatePlaybackStateCache()
-        appleMusicRateBoundTrack = nil
-        appleMusicLastKnownCurrentTrackSampleRate = nil
-        appleMusicFormatEvidence = nil
-        appleMusicDecoderFormatEvidence = nil
-        appleMusicFallbackFormat = nil
-        appleMusicFallbackAttemptedForTrack = false
-        appleMusicMinimumLogDate = now
-        currentTrackStartedAt = now
-        currentTrackRequeryStartedAt = now
-        lastTrackChangeDate = now
-        trackStartedAtByPlayer[appleMusicBundleID] = now
-        lastTrackChangeDatesByPlayer[appleMusicBundleID] = now
-        appleMusicSampleRateState = .waiting
-        appleMusicSampleRateWaitStartedAt = now
-        appleMusicSampleRateLastQueriedAt = nil
-        appleMusicSampleRateQueryID &+= 1
-        appleMusicAtmosProbeScheduledGeneration = nil
-        appleMusicAtmosProbeCompletedGeneration = nil
-        appleMusicAtmosProbeLastCompletedAt = nil
-        appleMusicResumeRetryWorkItem?.cancel()
-        appleMusicResumeRetryWorkItem = nil
-        appleMusicResumeCheckAttempts = 0
-        appleMusicRecoveryWorkItem?.cancel()
-        appleMusicRecoveryWorkItem = nil
-        appleMusicRecoveryAttempts = 0
-        logStatsCache.removeAll()
+        let keepAttributedFormatEvidence = appleMusicFormatEvidence.map {
+            $0.isAttributed(trackID: trackID, title: expectedTrack?.title)
+        } == true
+        let keepAttributedDecoderEvidence = appleMusicDecoderFormatEvidence.map {
+            $0.isAttributed(trackID: trackID, title: expectedTrack?.title)
+        } == true
+        if keepAttributedFormatEvidence, let evidence = appleMusicFormatEvidence {
+            appleMusicRateBoundTrack = (
+                generation: currentTrackGeneration,
+                trackIdentifier: trackID,
+                sampleRate: evidence.sampleRate
+            )
+            appleMusicMinimumLogDate = nil
+            RateSyncLog.switching.info(
+                "[AM TrackID] discovered trackID=\(trackID, privacy: .public) matching attributed format log (\(evidence.sampleRate, privacy: .public) Hz); preserving evidence"
+            )
+        } else {
+            appleMusicRateBoundTrack = nil
+            appleMusicLastKnownCurrentTrackSampleRate = nil
+            appleMusicFormatEvidence = nil
+            appleMusicDecoderFormatEvidence = keepAttributedDecoderEvidence ? appleMusicDecoderFormatEvidence : nil
+            appleMusicFallbackFormat = nil
+            appleMusicFallbackAttemptedForTrack = false
+            appleMusicMinimumLogDate = now
+            currentTrackStartedAt = now
+            currentTrackRequeryStartedAt = now
+            lastTrackChangeDate = now
+            trackStartedAtByPlayer[appleMusicBundleID] = now
+            lastTrackChangeDatesByPlayer[appleMusicBundleID] = now
+            appleMusicSampleRateState = .waiting
+            appleMusicSampleRateWaitStartedAt = now
+            appleMusicSampleRateLastQueriedAt = nil
+            appleMusicSampleRateQueryID &+= 1
+            appleMusicAtmosProbeScheduledGeneration = nil
+            appleMusicAtmosProbeCompletedGeneration = nil
+            appleMusicAtmosProbeLastCompletedAt = nil
+            appleMusicResumeRetryWorkItem?.cancel()
+            appleMusicResumeRetryWorkItem = nil
+            appleMusicResumeCheckAttempts = 0
+            appleMusicRecoveryWorkItem?.cancel()
+            appleMusicRecoveryWorkItem = nil
+            appleMusicRecoveryAttempts = 0
+            clearLogStatsCache()
 
-        RateSyncLog.switching.info(
-            "[AM TrackID] discovered trackID=\(trackID, privacy: .public) without live sample rate; discarding prior candidate and re-querying"
-        )
+            RateSyncLog.switching.info(
+                "[AM TrackID] discovered trackID=\(trackID, privacy: .public) without live sample rate; discarding prior candidate and re-querying"
+            )
+        }
         guard isAppleMusicSource, let track = currentTrack else { return }
         switchLatestSampleRate(for: track, generation: currentTrackGeneration)
     }

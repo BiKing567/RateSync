@@ -62,6 +62,11 @@ class MediaRemoteController {
         }
 
         let receivedAt = Date()
+        let notificationArtwork = trackInfo.payload.artworkDataBase64
+        let notificationArtworkMimeType = trackInfo.payload.artworkMimeType
+        let notificationTitle = trackInfo.payload.title
+        let notificationArtist = trackInfo.payload.artist
+        let notificationAlbum = trackInfo.payload.album
         stateQueue.async { [weak self] in
             guard let self else { return }
             self.generation &+= 1
@@ -72,15 +77,24 @@ class MediaRemoteController {
             // after the active source changed. Use the PID-bracketed global
             // re-read when it matches; otherwise ask the target player directly
             // when a verifier is configured instead of trusting the notification.
-            MediaRemoteSampleRateProbe.fetchNowPlayingInfo(includeArtwork: true) { [weak self] snapshot in
+            // Skip fetching artwork again when the notification already brought it.
+            MediaRemoteSampleRateProbe.fetchNowPlayingInfo(includeArtwork: notificationArtwork == nil) { [weak self] snapshot in
                 guard let self else { return }
                 if let snapshot,
                    snapshot.payload.PID == pid,
                    snapshot.payload.bundleIdentifier == bundleID,
                    let title = snapshot.payload.title, !title.isEmpty {
+                    let enriched = Self.mergingArtwork(
+                        artworkDataBase64: notificationArtwork,
+                        artworkMimeType: notificationArtworkMimeType,
+                        matchingTitle: notificationTitle,
+                        artist: notificationArtist,
+                        album: notificationAlbum,
+                        into: snapshot
+                    )
                     self.stateQueue.async { [weak self] in
                         guard let self, self.latestGenerationByBundleID[bundleID] == generation else { return }
-                        self.deliver(snapshot, bundleID: bundleID, receivedAt: receivedAt)
+                        self.deliver(enriched, bundleID: bundleID, receivedAt: receivedAt)
                     }
                     return
                 }
@@ -97,6 +111,44 @@ class MediaRemoteController {
                 }
             }
         }
+    }
+
+    private static func mergingArtwork(
+        artworkDataBase64: String?,
+        artworkMimeType: String?,
+        matchingTitle: String?,
+        artist: String?,
+        album: String?,
+        into trackInfo: TrackInfo
+    ) -> TrackInfo {
+        let payload = trackInfo.payload
+        guard payload.artworkDataBase64 == nil,
+              let artworkDataBase64,
+              payload.title == matchingTitle,
+              payload.artist == artist,
+              payload.album == album else {
+            return trackInfo
+        }
+        return TrackInfo(
+            payload: TrackInfo.Payload(
+                title: payload.title,
+                artist: payload.artist,
+                album: payload.album,
+                isPlaying: payload.isPlaying,
+                durationMicros: payload.durationMicros,
+                elapsedTimeMicros: payload.elapsedTimeMicros,
+                applicationName: payload.applicationName,
+                bundleIdentifier: payload.bundleIdentifier,
+                artworkDataBase64: artworkDataBase64,
+                artworkMimeType: payload.artworkMimeType ?? artworkMimeType,
+                timestampEpochMicros: payload.timestampEpochMicros,
+                PID: payload.PID,
+                shuffleMode: payload.shuffleMode,
+                repeatMode: payload.repeatMode,
+                playbackRate: payload.playbackRate,
+                artwork: payload.artwork
+            )
+        )
     }
 
     private func deliver(_ trackInfo: TrackInfo, bundleID: String, receivedAt: Date) {

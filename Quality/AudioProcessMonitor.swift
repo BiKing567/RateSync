@@ -24,6 +24,8 @@ final class CoreAudioProcessMonitor: AudioProcessMonitoring {
 
     private static let monitorQueueKey = DispatchSpecificKey<Void>()
     private let monitorQueue = DispatchQueue(label: "com.biking.RateSync.audioProcessMonitor", qos: .userInitiated)
+    private let processCacheLock = NSLock()
+    private var cachedProcessMetadata: [AudioObjectID: (pid: pid_t, bundleIdentifier: String?)] = [:]
     private var isMonitoring = false
     private var processListListenerBlock: AudioObjectPropertyListenerBlock?
     private var observedProcessListeners: [AudioObjectID: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)]] = [:]
@@ -76,7 +78,10 @@ final class CoreAudioProcessMonitor: AudioProcessMonitoring {
             return []
         }
 
+        pruneProcessMetadataCache(keeping: Set(processIDs))
+
         var snapshots: [AudioProcessSnapshot] = []
+        snapshots.reserveCapacity(processIDs.count)
         for pidObj in processIDs {
             if let snapshot = readProcessSnapshot(pidObj) {
                 snapshots.append(snapshot)
@@ -85,7 +90,20 @@ final class CoreAudioProcessMonitor: AudioProcessMonitoring {
         return snapshots
     }
 
-    private func readProcessSnapshot(_ pidObj: AudioObjectID) -> AudioProcessSnapshot? {
+    private func pruneProcessMetadataCache(keeping activeObjectIDs: Set<AudioObjectID>) {
+        processCacheLock.lock()
+        cachedProcessMetadata = cachedProcessMetadata.filter { activeObjectIDs.contains($0.key) }
+        processCacheLock.unlock()
+    }
+
+    private func readProcessMetadata(_ pidObj: AudioObjectID) -> (pid: pid_t, bundleIdentifier: String?)? {
+        processCacheLock.lock()
+        let cached = cachedProcessMetadata[pidObj]
+        processCacheLock.unlock()
+        if let cached {
+            return cached
+        }
+
         var pidVal: pid_t = 0
         var pidSize = UInt32(MemoryLayout<pid_t>.size)
         var pidAddr = AudioObjectPropertyAddress(
@@ -113,6 +131,18 @@ final class CoreAudioProcessMonitor: AudioProcessMonitoring {
             bundleIdentifier = NSRunningApplication(processIdentifier: pidVal)?.bundleIdentifier
         }
 
+        let metadata = (pid: pidVal, bundleIdentifier: bundleIdentifier)
+        processCacheLock.lock()
+        cachedProcessMetadata[pidObj] = metadata
+        processCacheLock.unlock()
+        return metadata
+    }
+
+    private func readProcessSnapshot(_ pidObj: AudioObjectID) -> AudioProcessSnapshot? {
+        guard let metadata = readProcessMetadata(pidObj) else {
+            return nil
+        }
+
         var isRunning: UInt32 = 0
         var isRunningSize = UInt32(MemoryLayout<UInt32>.size)
         var isRunningAddr = AudioObjectPropertyAddress(
@@ -122,34 +152,38 @@ final class CoreAudioProcessMonitor: AudioProcessMonitoring {
         )
         _ = AudioObjectGetPropertyData(pidObj, &isRunningAddr, 0, nil, &isRunningSize, &isRunning)
 
+        // Idle audio clients have no active output devices needed by arbitration;
+        // skipping device queries cuts 2-4 HAL IPC calls for most processes.
         var devices: [AudioObjectID] = []
-        var devSize: UInt32 = 0
-        var devAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyDevices,
-            mScope: kAudioObjectPropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectGetPropertyDataSize(pidObj, &devAddr, 0, nil, &devSize) == noErr && devSize > 0 {
-            let devCount = Int(devSize) / MemoryLayout<AudioObjectID>.size
-            devices = [AudioObjectID](repeating: 0, count: devCount)
-            _ = AudioObjectGetPropertyData(pidObj, &devAddr, 0, nil, &devSize, &devices)
-        } else {
-            // Fall back to global scope if output scope returned no devices
-            var globalDevAddr = AudioObjectPropertyAddress(
+        if isRunning > 0 {
+            var devSize: UInt32 = 0
+            var devAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioProcessPropertyDevices,
-                mScope: kAudioObjectPropertyScopeGlobal,
+                mScope: kAudioObjectPropertyScopeOutput,
                 mElement: kAudioObjectPropertyElementMain
             )
-            if AudioObjectGetPropertyDataSize(pidObj, &globalDevAddr, 0, nil, &devSize) == noErr && devSize > 0 {
+            if AudioObjectGetPropertyDataSize(pidObj, &devAddr, 0, nil, &devSize) == noErr && devSize > 0 {
                 let devCount = Int(devSize) / MemoryLayout<AudioObjectID>.size
                 devices = [AudioObjectID](repeating: 0, count: devCount)
-                _ = AudioObjectGetPropertyData(pidObj, &globalDevAddr, 0, nil, &devSize, &devices)
+                _ = AudioObjectGetPropertyData(pidObj, &devAddr, 0, nil, &devSize, &devices)
+            } else {
+                // Fall back to global scope if output scope returned no devices
+                var globalDevAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioProcessPropertyDevices,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                if AudioObjectGetPropertyDataSize(pidObj, &globalDevAddr, 0, nil, &devSize) == noErr && devSize > 0 {
+                    let devCount = Int(devSize) / MemoryLayout<AudioObjectID>.size
+                    devices = [AudioObjectID](repeating: 0, count: devCount)
+                    _ = AudioObjectGetPropertyData(pidObj, &globalDevAddr, 0, nil, &devSize, &devices)
+                }
             }
         }
 
         return AudioProcessSnapshot(
-            pid: pidVal,
-            bundleIdentifier: bundleIdentifier,
+            pid: metadata.pid,
+            bundleIdentifier: metadata.bundleIdentifier,
             isRunningOutput: isRunning > 0,
             outputDeviceIDs: devices
         )
@@ -291,6 +325,7 @@ final class PlayerPlaybackStatusResolver {
 
     private let appleMusic: AppleMusicService
     private let statusQueue = DispatchQueue(label: "com.biking.RateSync.playerPlaybackStatusResolver", qos: .userInitiated)
+    private var compiledSpotifyPlaybackScript: NSAppleScript?
 
     init(appleMusic: AppleMusicService) {
         self.appleMusic = appleMusic
@@ -683,10 +718,22 @@ final class PlayerPlaybackStatusResolver {
             end if
         end tell
         """
-        guard let appleScript = NSAppleScript(source: script) else { return nil }
+        let appleScript: NSAppleScript
+        if let cached = compiledSpotifyPlaybackScript {
+            appleScript = cached
+        } else {
+            guard let compiled = NSAppleScript(source: script) else { return nil }
+            var compileError: NSDictionary?
+            guard compiled.compileAndReturnError(&compileError) else { return nil }
+            compiledSpotifyPlaybackScript = compiled
+            appleScript = compiled
+        }
         var error: NSDictionary?
         let result = appleScript.executeAndReturnError(&error)
-        if error != nil { return nil }
+        if error != nil {
+            compiledSpotifyPlaybackScript = nil
+            return nil
+        }
         guard let raw = result.stringValue else { return nil }
         return Self.parseSpotifyPlaybackStateOutput(raw)
     }

@@ -99,10 +99,14 @@ extension OutputDevices {
         return true
     }
 
-    func isCurrentDeviceMatched(for track: MediaTrack, device: AudioDevice?) -> Bool {
-        let currentBitDepth = device?.streams(scope: .output)?.first?.physicalFormat
+    func outputBitDepth(for device: AudioDevice?) -> Int? {
+        device?.streams(scope: .output)?.first?.physicalFormat
             .map { Int($0.mBitsPerChannel) }
             .flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    func isCurrentDeviceMatched(for track: MediaTrack, device: AudioDevice?) -> Bool {
+        let currentBitDepth = outputBitDepth(for: device)
         return SteadyStatePollingPolicy.isDeviceMatched(
             lockedSampleRate: trackAndSample[track],
             lockedBitDepth: trackAndBitDepth[track],
@@ -131,9 +135,7 @@ extension OutputDevices {
             return
         }
 
-        let bitDepth = device?.streams(scope: .output)?.first?.physicalFormat
-            .map { Int($0.mBitsPerChannel) }
-            .flatMap { $0 > 0 ? $0 : nil }
+        let bitDepth = outputBitDepth(for: device)
         let previousFormat = RateSyncWidgetConfiguration.loadAudioFormat()
         let formatChanged = previousFormat?.sampleRate != sampleRate
             || previousFormat?.bitDepth != bitDepth
@@ -150,11 +152,27 @@ extension OutputDevices {
         reloadWidgetTimeline(reason: "output format refreshed")
     }
 
-    func getFormats(device: AudioDevice) -> [AudioStreamBasicDescription]? {
+    func supportedSampleRates(for device: AudioDevice) -> [Float64]? {
+        if let cached = cachedDeviceFormats, cached.deviceID == device.id {
+            return cached.nominalRates
+        }
+        guard let rates = device.nominalSampleRates else { return nil }
+        if let formats = getFormats(device: device, supportedRates: rates) {
+            cachedDeviceFormats = (device.id, rates, formats)
+        }
+        return rates
+    }
+
+    func getFormats(device: AudioDevice, supportedRates: [Float64]? = nil) -> [AudioStreamBasicDescription]? {
+        if let cached = cachedDeviceFormats, cached.deviceID == device.id {
+            return cached.formats
+        }
         let streams = device.streams(scope: .output)
         guard let rangedFormats = streams?.first?.availablePhysicalFormats else { return nil }
-        let supportedRates = device.nominalSampleRates ?? []
-        return AudioFormatSelector.expandRangedFormats(rangedFormats, supportedSampleRates: supportedRates)
+        let rates = supportedRates ?? device.nominalSampleRates ?? []
+        let expanded = AudioFormatSelector.expandRangedFormats(rangedFormats, supportedSampleRates: rates)
+        cachedDeviceFormats = (device.id, rates, expanded)
+        return expanded
     }
 
     func setFormats(device: AudioDevice?, format: AudioStreamBasicDescription?) {
@@ -206,9 +224,7 @@ extension OutputDevices {
             return
         }
 
-        let postApplyReadBackBitDepth = defaultDevice.streams(scope: .output)?.first?.physicalFormat
-            .map { Int($0.mBitsPerChannel) }
-            .flatMap { $0 > 0 ? $0 : nil }
+        let postApplyReadBackBitDepth = outputBitDepth(for: defaultDevice)
         let finalAppliedBitDepth = DeviceFormatVerification.resolveAppliedBitDepth(
             isBitDepthDetectionEnabled: isBitDepthDetectionEnabledOnProcessQueue,
             sourceReportedBitDepth: first.bitDepth,
@@ -218,6 +234,7 @@ extension OutputDevices {
             previousBitDepth: previousBitDepth
         )
         self.updateSampleRate(suitableFormat.mSampleRate, bitDepth: finalAppliedBitDepth, runUserScript: true)
+        self.cancelRetryTimer()
         if let currentTrack = currentTrack {
             self.cacheTrackResult(
                 currentTrack,

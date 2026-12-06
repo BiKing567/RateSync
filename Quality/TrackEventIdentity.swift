@@ -7,9 +7,31 @@ struct TrackEventIdentity: Equatable {
         let sha256: SHA256.Digest
 
         init(_ base64: String) {
-            let data = Data(base64.utf8)
-            self.utf8Count = data.count
-            self.sha256 = SHA256.hash(data: data)
+            var hasher = SHA256()
+            var count = 0
+            let contiguous = base64.utf8.withContiguousStorageIfAvailable { buffer -> Int in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(buffer))
+                return buffer.count
+            }
+            if let contiguous {
+                count = contiguous
+            } else {
+                var scratch = [UInt8]()
+                scratch.reserveCapacity(4096)
+                for byte in base64.utf8 {
+                    scratch.append(byte)
+                    count += 1
+                    if scratch.count == 4096 {
+                        scratch.withUnsafeBytes { hasher.update(bufferPointer: $0) }
+                        scratch.removeAll(keepingCapacity: true)
+                    }
+                }
+                if !scratch.isEmpty {
+                    scratch.withUnsafeBytes { hasher.update(bufferPointer: $0) }
+                }
+            }
+            self.utf8Count = count
+            self.sha256 = hasher.finalize()
         }
     }
 

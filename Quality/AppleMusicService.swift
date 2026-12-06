@@ -39,6 +39,8 @@ final class AppleMusicService {
 
     private var lastAppliedEQPreset: String?
     private let eqLock = NSLock()
+    private let scriptCacheLock = NSLock()
+    private var compiledScripts: [String: NSAppleScript] = [:]
     private let playbackQueue = DispatchQueue(label: "AppleMusicService.playback", qos: .userInitiated)
     private var cachedPlaybackState: (result: PlaybackStateReadResult, date: Date)?
     private static let playbackCacheTTL: TimeInterval = 0.25
@@ -325,14 +327,35 @@ final class AppleMusicService {
     }
 
     private func execute(_ source: String, logPrefix: String) -> String? {
+        scriptCacheLock.lock()
+        defer { scriptCacheLock.unlock() }
+
+        let appleScript: NSAppleScript
+        if let cached = compiledScripts[source] {
+            appleScript = cached
+        } else {
+            guard let compiled = NSAppleScript(source: source) else { return nil }
+            var compileError: NSDictionary?
+            guard compiled.compileAndReturnError(&compileError) else {
+                if let compileError {
+                    RateSyncLog.switching.info("\(logPrefix) compile error: \(String(describing: compileError), privacy: .public)")
+                }
+                return nil
+            }
+            compiledScripts[source] = compiled
+            appleScript = compiled
+        }
+
         var error: NSDictionary?
-        guard let output = NSAppleScript(source: source)?.executeAndReturnError(&error).stringValue else {
+        guard let output = appleScript.executeAndReturnError(&error).stringValue else {
             if let error {
+                compiledScripts.removeValue(forKey: source)
                 RateSyncLog.switching.info("\(logPrefix) error: \(String(describing: error), privacy: .public)")
             }
             return nil
         }
         if let error {
+            compiledScripts.removeValue(forKey: source)
             RateSyncLog.switching.info("\(logPrefix) error: \(String(describing: error), privacy: .public)")
         }
         return output
