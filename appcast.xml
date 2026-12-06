@@ -6,6 +6,48 @@
         <description>RateSync 更新清单</description>
         <language>zh-cn</language>
         <item>
+            <title>RateSync 3.3.0 Beta 3（预发布测试版）</title>
+            <pubDate>Sun, 06 Dec 2026 10:57:52 +0000</pubDate>
+            <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
+            <description xml:lang="zh-Hans" sparkle:format="markdown"><![CDATA[
+RateSync 3.3.0 Beta 3（构建 51）聚焦性能优化、普通用户兼容、实验性音频流冲突探测及多处外接 DAC / 播放器切换稳定性修复（暂不分流，面向测试版与稳定版用户统一推送）：
+
+#### 新功能与体验改进
+
+- **普通用户非致命降级与自动恢复**：不再在非管理员账户下强制弹窗退出；标准用户可正常启动使用 CoreAudio 切换、AppleScript（Apple Music / Spotify）、MediaRemote 与外接 DAC 暂停重播等功能。仅当系统禁止读取 `OSLogStore` 时显示受限模式提示并跳过无效日志查询；若权限临时异常触发连续失败，支持每 45 秒自动重试恢复。
+- **冲突音频流信号探针（实验性功能）**：新增默认关闭的「实验性功能 → 冲突音频流信号探针（实验性）」开关。开启后，当网易云音乐与 QQ 音乐等播放器同时输出且无法独立判别后台状态时，支持并发采样 `ProcessTap` 音频流并在切档仲裁前执行快速实况确认（含单流保护、静音退避与权限拒绝冷却）。
+
+#### 性能与修复
+
+- **热路径缓存与小组件二进制存储**：为系统日志、进程活动、MediaRemote 与 AppleScript 查询增加缓存与节流，小组件共享状态改用二进制 PropertyList 并拆分封面存储。
+- **外接 DAC 写入与格式选档加固**：统一直接切换与暂停切换写入路径，支持 USB DAC 异步回读重试及在途写入取消；仅匹配 `kAudioFormatLinearPCM` 并优先当前输出/2ch 立体声声道。
+- **权限边界与启动时序**：修复关闭中的 Apple Music / Spotify 被 AppleScript 意外拉起的问题，加固用户脚本符号链接与可写权限校验，启动时若首选 DAC 未连接则保留设备记忆并在重连时自动恢复。
+
+这是预发布测试版，暂不分流推送；欢迎通过 GitHub Issues 反馈使用体验！
+
+[查看 GitHub 完整说明](https://github.com/BiKing567/RateSync/releases/tag/v3.3.0-beta.3)
+]]></description>
+            <description xml:lang="en" sparkle:format="markdown"><![CDATA[
+RateSync 3.3.0 Beta 3 (build 51) focuses on hot-path performance, standard-user compatibility, an opt-in audio stream conflict probe, and external DAC / player switching reliability fixes (delivered to all channels without channel splitting for this beta):
+
+#### What's New & Improvements
+
+- **Non-fatal Standard-User Mode & OSLog Recovery**: RateSync no longer terminates on non-administrator accounts; CoreAudio switching, AppleScript (Apple Music / Spotify), MediaRemote, and DAC pause-and-restart work normally. When `OSLogStore` access is unavailable, a concise limited-mode notice is shown and futile queries are skipped, with a 45-second automatic recovery cooldown.
+- **Conflict Signal Probe (Experimental)**: Added an opt-in **Experimental Features → Conflict Signal Probe (Experimental)** toggle (off by default). When enabled, RateSync samples targeted `ProcessTap` streams concurrently and runs a quick live signal check before arbitration when multiple audio-queue players share an output with unknown status.
+
+#### Performance & Fixes
+
+- **Hot-path caching & binary widget storage**: Added caching/throttling across OSLog, CoreAudio process monitoring, MediaRemote, and AppleScript lookups, and moved widget state to binary PropertyList with split artwork storage.
+- **DAC write reliability & format matching**: Shared USB async readback retry and cancellation across direct and DAC-pause paths; restricted format selection to `kAudioFormatLinearPCM` with current/stereo channel preference.
+- **Safety & startup ordering**: Prevented AppleScript probes from auto-launching closed Music/Spotify apps, hardened user script symlink/permission checks, ordered system access checks before service startup, and preserved saved `selectedDeviceUID` when an external DAC is unplugged at launch.
+
+This is a pre-release beta delivered across all channels for this release. Please report any issues via GitHub Issues!
+
+[View full release notes on GitHub](https://github.com/BiKing567/RateSync/releases/tag/v3.3.0-beta.3)
+]]></description>
+            <enclosure url="https://github.com/BiKing567/RateSync/releases/download/v3.3.0-beta.3/RateSync-3.3.0-beta.3.dmg" sparkle:version="51" sparkle:shortVersionString="3.3.0" sparkle:edSignature="WXLlrIqmIc3T/ZBu103vZntHd/+2wtaB+o0PMi4laKvZCZLJvgCmsN79jwO1aQFxWKrACkBfR1GjmoboNRhzCw==" length="5525264" type="application/octet-stream"/>
+        </item>
+        <item>
             <title>RateSync 3.3.0 Beta 2（预发布测试版）</title>
             <pubDate>Tue, 01 Dec 2026 15:42:34 +0000</pubDate>
             <sparkle:channel>beta</sparkle:channel>
