@@ -468,7 +468,7 @@ extension OutputDevices {
         expectedTrack: MediaTrack?,
         targetBundleID: String,
         source: RateSource,
-        policy: RateGateDecisionPolicy.GatePolicy,
+        policy: RateGatePolicy,
         activePlayersCount: Int,
         hasOtherAudioSource: Bool,
         generation: UInt64
