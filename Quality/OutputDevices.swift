@@ -318,10 +318,11 @@ class OutputDevices: ObservableObject {
 
         bindPreference(
             Defaults.shared.$userPreferBitDepthDetection,
-            mirrorKeyPath: \.isBitDepthDetectionEnabledOnProcessQueue
-        ) { outputDevices, newValue in
-            outputDevices.enableBitDepthDetection = newValue
-        }
+            mirrorKeyPath: \.isBitDepthDetectionEnabledOnProcessQueue,
+            mainThreadUpdate: { outputDevices, newValue in
+                outputDevices.enableBitDepthDetection = newValue
+            }
+        )
         bindPreference(Defaults.shared.$userPreferSampleRateMultiples, mirrorKeyPath: \.isSampleRateMultiplesPreferredOnProcessQueue)
         bindPreference(Defaults.shared.$autoEQEnabled, mirrorKeyPath: \.isAutoEQEnabledOnProcessQueue)
         bindPreference(Defaults.shared.$pauseBeforeSampleRateSwitch, mirrorKeyPath: \.isPauseBeforeSwitchEnabledOnProcessQueue)
