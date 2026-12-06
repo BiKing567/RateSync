@@ -40,6 +40,7 @@ extension OutputDevices {
             self.currentTrackGeneration &+= 1
             self.pendingCandidate = nil
             self.writeConfirmationCoordinator.invalidate()
+            self.signalProbe.invalidate(deviceID: nil)
             self.arbitrationTracker.resetConflict()
             self.setMultiPlayerConflictActive(false)
             self.isArbitrationPending = false

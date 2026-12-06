@@ -20,6 +20,12 @@ struct MenuView: View {
                 Text("Multiple players active, output 48 kHz", comment: "Status shown when multiple players are outputting audio simultaneously")
             }
 
+            if !outputDevices.isOSLogAvailable {
+                Text("Limited mode: OSLog detection requires Administrator privileges", comment: "Status shown when OSLog sample rate detection is unavailable")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
             Divider()
 
             Button {
@@ -59,6 +65,7 @@ struct MenuView: View {
                         outputDevices.applyAppleMusicEQIfNeeded()
                     }
                 }
+                Toggle("Conflict Signal Probe (Experimental)", isOn: $defaults.enableProcessTapConflictProbe)
             } label: {
                 Text("Experimental Features", comment: "Submenu title for experimental toggles")
             }

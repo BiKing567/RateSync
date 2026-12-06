@@ -355,6 +355,36 @@ extension OutputDevices {
                     trackChangedFromDirectQuery.insert(player)
                 }
             }
+            if self.isProcessTapConflictProbeEnabledOnProcessQueue,
+               activeOutputPlayers.count >= 2,
+               let deviceUID = currentDevice?.uid {
+                let probeNow = Date()
+                for player in activeOutputPlayers {
+                    guard PlayerProfile.profile(for: player)?.formatDetection == .audioQueueLogs,
+                          statuses[player] == .unknown else {
+                        continue
+                    }
+                    let playerPIDs = playerActivePIDs[player] ?? []
+                    if let refinedStatus = self.cachedSignalRefinedStatus(
+                        for: player,
+                        deviceID: controlledDeviceID,
+                        activeProcessIDs: playerPIDs,
+                        now: probeNow
+                    ) {
+                        statuses[player] = refinedStatus
+                    } else {
+                        self.signalProbe.probeIfNeeded(
+                            for: player,
+                            deviceID: controlledDeviceID,
+                            deviceUID: deviceUID,
+                            activeProcessIDs: playerPIDs
+                        ) { [weak self] _ in
+                            self?.evaluateMultiPlayerActivity()
+                        }
+                    }
+                }
+            }
+
             self.arbitrationEvaluatedAt = evaluatedAt
             self.arbitrationEvaluatedDeviceID = controlledDeviceID
             self.arbitrationEvaluatedOutputPIDs = outputPIDs
@@ -584,6 +614,7 @@ extension OutputDevices {
             let group = DispatchGroup()
             let lock = NSLock()
             var playingAnswers = recentAnswers
+            var unknownCandidates: [String: TimeInterval] = [:]
             for (bundleID, pids) in players {
                 group.enter()
                 playerPlaybackResolver.resolvePlaybackStatus(
@@ -594,6 +625,10 @@ extension OutputDevices {
                     if status == .playing {
                         lock.lock()
                         playingAnswers[bundleID] = answeredAt
+                        lock.unlock()
+                    } else if status == .unknown {
+                        lock.lock()
+                        unknownCandidates[bundleID] = answeredAt
                         lock.unlock()
                     }
                     group.leave()
@@ -607,6 +642,21 @@ extension OutputDevices {
                       let liveDevice = self.controlledOutputDevice,
                       liveDevice.id == deviceID,
                       liveDevice.uid == device.uid else { return }
+
+                if self.isProcessTapConflictProbeEnabledOnProcessQueue {
+                    let probeNow = Date()
+                    for (bundleID, answeredAt) in unknownCandidates {
+                        let pids = players[bundleID] ?? []
+                        if self.cachedSignalRefinedStatus(
+                            for: bundleID,
+                            deviceID: deviceID,
+                            activeProcessIDs: pids,
+                            now: probeNow
+                        ) == .playing {
+                            playingAnswers[bundleID] = answeredAt
+                        }
+                    }
+                }
 
                 let liveProcesses = self.audioProcessMonitor.currentAudioProcesses()
                 guard self.conflictPlaybackPIDs(in: liveProcesses, on: deviceID) == candidates,
@@ -632,6 +682,27 @@ extension OutputDevices {
             }
         }
         confirm(candidates, keeping: [:])
+    }
+
+    private func cachedSignalRefinedStatus(
+        for player: String,
+        deviceID: AudioObjectID,
+        activeProcessIDs: Set<pid_t>,
+        now: Date
+    ) -> PlayerPlaybackStatus? {
+        guard PlayerProfile.profile(for: player)?.formatDetection == .audioQueueLogs,
+              let verdict = signalProbe.cachedVerdict(
+                  for: player,
+                  deviceID: deviceID,
+                  activeProcessIDs: activeProcessIDs,
+                  now: now
+              ) else {
+            return nil
+        }
+        return SignalProbeArbitrationPolicy.effectiveStatus(
+            baseStatus: .unknown,
+            signalVerdict: verdict
+        )
     }
 
     private func conflictPlaybackPIDs(in processes: [AudioProcessSnapshot], on deviceID: AudioObjectID) -> [String: Set<pid_t>] {

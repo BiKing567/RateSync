@@ -23,10 +23,14 @@ class OutputDevices: ObservableObject {
     @Published var currentBitDepth: Int?
     @Published var enableBitDepthDetection = Defaults.shared.userPreferBitDepthDetection
     @Published var isMultiPlayerConflictActive: Bool = false
+    @Published var isOSLogAvailable: Bool = true
 
     /// `processQueue`-owned mirrors of UI-facing `@Published` properties so CoreAudio
     /// switching and arbitration never race with SwiftUI main-thread reads/writes.
     var isMultiPlayerConflictActiveOnProcessQueue: Bool = false
+    var isOSLogAvailableOnProcessQueue: Bool = true
+    var consecutiveOSLogFailures: Int = 0
+    let osLogAccessLock = NSLock()
     var activeSelectedOutputDevice: AudioDevice?
     var activeDefaultOutputDevice: AudioDevice?
     var isBitDepthDetectionEnabledOnProcessQueue: Bool = Defaults.shared.userPreferBitDepthDetection
@@ -34,6 +38,7 @@ class OutputDevices: ObservableObject {
     var isAutoEQEnabledOnProcessQueue: Bool = Defaults.shared.autoEQEnabled
     var isPauseBeforeSwitchEnabledOnProcessQueue: Bool = Defaults.shared.pauseBeforeSampleRateSwitch
     var dacSettleDelayOnProcessQueue: TimeInterval = Defaults.shared.dacSettleDelay
+    var isProcessTapConflictProbeEnabledOnProcessQueue: Bool = Defaults.shared.enableProcessTapConflictProbe
 
     var controlledOutputDevice: AudioDevice? {
         activeSelectedOutputDevice ?? activeDefaultOutputDevice
@@ -53,9 +58,43 @@ class OutputDevices: ObservableObject {
         }
     }
     
+    func applySystemAccessStatus(_ status: SystemAccessStatus) {
+        let available = status.isOSLogAvailable
+        syncOSLogAvailableOnMain(available)
+        osLogAccessLock.withLock {
+            isOSLogAvailableOnProcessQueue = available
+            if available {
+                consecutiveOSLogFailures = 0
+            }
+        }
+        processQueue.async { [weak self] in
+            guard let self else { return }
+            self.osLogAccessLock.withLock {
+                self.isOSLogAvailableOnProcessQueue = available
+                if available {
+                    self.consecutiveOSLogFailures = 0
+                }
+            }
+        }
+    }
+
+    func syncOSLogAvailableOnMain(_ available: Bool) {
+        if Thread.isMainThread {
+            if isOSLogAvailable != available {
+                isOSLogAvailable = available
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isOSLogAvailable != available else { return }
+                self.isOSLogAvailable = available
+            }
+        }
+    }
+    
     let coreAudioController: CoreAudioDeviceController
     let appleMusic = AppleMusicService()
     let audioProcessMonitor: AudioProcessMonitoring
+    let signalProbe: SignalActivityProbing
     lazy var playerPlaybackResolver = PlayerPlaybackStatusResolver(appleMusic: self.appleMusic)
     var latestPlayerRecords: [String: PlayerTrackRecord] = [:]
     var multiPlayerStabilizationWorkItem: DispatchWorkItem?
@@ -204,9 +243,11 @@ class OutputDevices: ObservableObject {
     
     init(
         audioProcessMonitor: AudioProcessMonitoring = CoreAudioProcessMonitor(),
+        signalProbe: SignalActivityProbing = ProcessTapSignalProbe(),
         startImmediately: Bool = true
     ) {
         self.audioProcessMonitor = audioProcessMonitor
+        self.signalProbe = signalProbe
         self.coreAudioController = CoreAudioDeviceController(
             processQueue: processQueue,
             dacWriteQueue: dacWriteQueue
@@ -285,6 +326,15 @@ class OutputDevices: ObservableObject {
         bindPreference(Defaults.shared.$autoEQEnabled, mirrorKeyPath: \.isAutoEQEnabledOnProcessQueue)
         bindPreference(Defaults.shared.$pauseBeforeSampleRateSwitch, mirrorKeyPath: \.isPauseBeforeSwitchEnabledOnProcessQueue)
         bindPreference(Defaults.shared.$dacSettleDelay, mirrorKeyPath: \.dacSettleDelayOnProcessQueue)
+        bindPreference(
+            Defaults.shared.$enableProcessTapConflictProbe,
+            mirrorKeyPath: \.isProcessTapConflictProbeEnabledOnProcessQueue,
+            processQueueUpdate: { outputDevices, isEnabled in
+                if !isEnabled {
+                    outputDevices.signalProbe.invalidate(deviceID: nil)
+                }
+            }
+        )
 
         startPolling()
     }
@@ -292,7 +342,8 @@ class OutputDevices: ObservableObject {
     private func bindPreference<Value, P: Publisher>(
         _ publisher: P,
         mirrorKeyPath: ReferenceWritableKeyPath<OutputDevices, Value>,
-        mainThreadUpdate: ((OutputDevices, Value) -> Void)? = nil
+        mainThreadUpdate: ((OutputDevices, Value) -> Void)? = nil,
+        processQueueUpdate: ((OutputDevices, Value) -> Void)? = nil
     ) where P.Output == Value, P.Failure == Never {
         publisher
             .sink { [weak self] newValue in
@@ -308,7 +359,9 @@ class OutputDevices: ObservableObject {
                     }
                 }
                 self.processQueue.async { [weak self] in
-                    self?[keyPath: mirrorKeyPath] = newValue
+                    guard let self else { return }
+                    self[keyPath: mirrorKeyPath] = newValue
+                    processQueueUpdate?(self, newValue)
                 }
             }
             .store(in: &cancellables)
@@ -333,6 +386,7 @@ class OutputDevices: ObservableObject {
         timerCancellable?.cancel()
         pollCancellable?.cancel()
         appleMusicState.cancelTimersAndInvalidateQuery()
+        signalProbe.invalidate(deviceID: nil)
         if hasStarted {
             audioProcessMonitor.stopMonitoring()
         }
@@ -1074,6 +1128,7 @@ class OutputDevices: ObservableObject {
         self.appleMusicState.waitStartedAt = nil
         self.appleMusicState.lastQueriedAt = nil
         self.appleMusicState.cancelTimersAndInvalidateQuery(resetAtmosLatches: true)
+        self.signalProbe.invalidate(deviceID: nil)
         self.pendingNowPlayingClear?.cancel()
         self.pendingNowPlayingClear = nil
         self.currentTrack = nil

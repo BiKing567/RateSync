@@ -493,6 +493,10 @@ extension OutputDevices {
     }
 
     func scheduleAppleMusicAtmosProbeIfNeeded(expectedTrack: MediaTrack, generation: UInt64) {
+        guard osLogAccessLock.withLock({ isOSLogAvailableOnProcessQueue }) else {
+            appleMusicState.markAtmosProbeCompleted(generation: generation)
+            return
+        }
         guard AppleMusicFormatProbePolicy.shouldSchedule(
             generation: generation,
             scheduledGeneration: appleMusicState.atmosProbeScheduledGeneration,

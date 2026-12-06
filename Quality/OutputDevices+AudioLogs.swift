@@ -9,9 +9,45 @@ import SimplyCoreAudio
 import OSLog
 
 extension OutputDevices {
+    func canQueryOSLog() -> Bool {
+        osLogAccessLock.withLock {
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: isOSLogAvailableOnProcessQueue,
+                consecutiveStoreFailures: consecutiveOSLogFailures
+            )
+        }
+    }
+
+    private func recordOSLogQuerySuccess() {
+        osLogAccessLock.withLock {
+            consecutiveOSLogFailures = 0
+        }
+    }
+
+    private func recordOSLogQueryFailure() {
+        let result = osLogAccessLock.withLock { () -> (latchedUnavailable: Bool, failures: Int) in
+            consecutiveOSLogFailures += 1
+            let canContinue = SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: isOSLogAvailableOnProcessQueue,
+                consecutiveStoreFailures: consecutiveOSLogFailures
+            )
+            if !canContinue && isOSLogAvailableOnProcessQueue {
+                isOSLogAvailableOnProcessQueue = false
+                return (true, consecutiveOSLogFailures)
+            }
+            return (false, consecutiveOSLogFailures)
+        }
+        if result.latchedUnavailable {
+            RateSyncLog.switching.info("[SystemAccess] OSLog store unavailable after \(result.failures, privacy: .public) consecutive failures; switching to limited mode")
+            syncOSLogAvailableOnMain(false)
+        }
+    }
+
     func getAllStats(process: String = PlayerProfile.appleMusic.processName,
                      parser: ([SimpleConsole]) -> [CMPlayerStats] = CMPlayerParser.parseCoreAudioConsoleLogs,
                      durationSeconds: TimeInterval = 5.0) -> [CMPlayerStats] {
+        guard canQueryOSLog() else { return [] }
+
         var allStats = [CMPlayerStats]()
 
         do {
@@ -19,11 +55,13 @@ extension OutputDevices {
                 ? [.coreAudio, .appleMusic]
                 : [.coreAudio]
             let logs = try Console.getRecentEntries(types: entryTypes, process: process, durationSeconds: durationSeconds)
+            recordOSLogQuerySuccess()
             allStats.append(contentsOf: parser(logs))
             let statsSummary = allStats.map { "\($0.sampleRate)Hz/\($0.bitDepth.map { "\($0)bit" } ?? "nil")" }.joined(separator: ", ")
             RateSyncLog.switching.info("[getAllStats] count=\(allStats.count, privacy: .public) [\(statsSummary, privacy: .public)]")
         }
         catch {
+            recordOSLogQueryFailure()
             RateSyncLog.switching.info("[getAllStats, error] \(String(describing: error), privacy: .public)")
         }
 
@@ -128,7 +166,8 @@ extension OutputDevices {
         let validProbeDepth = TrackFormatResolutionPolicy.validBitDepth(probeBitDepth)
         let hasVerifiedMediaRemoteBitDepth = validProbeDepth != nil
             || cachedBitDepthEvidence?.source == .mediaRemoteReport
-        let shouldQueryLogs = formatProbeBudget.shouldProbeLogs(
+        let osLogAvailable = osLogAccessLock.withLock { isOSLogAvailableOnProcessQueue }
+        let shouldQueryLogs = osLogAvailable && formatProbeBudget.shouldProbeLogs(
             hasPresetSampleRate: presetRate != nil,
             hasMediaRemoteBitDepth: hasVerifiedMediaRemoteBitDepth,
             enableBitDepthDetection: isBitDepthDetectionEnabledOnProcessQueue,
