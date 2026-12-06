@@ -58,14 +58,6 @@ final class AppleMusicService {
         }
     }
 
-    /// Reads Apple Music's current track sample rate. A missing rate is distinct
-    /// from a stopped player or an unavailable/permission-denied AppleScript API.
-    func fetchCurrentTrackSampleRate(completion: @escaping (AppleMusicSampleRateQueryResult) -> Void) {
-        fetchCurrentTrackState { result, _ in
-            completion(result)
-        }
-    }
-
     /// Reads Apple Music's current track sample rate along with playback metadata
     /// and persistent track identifier, bracketing the identifier read before and
     /// after property access so mid-query track transitions return `.unavailable`.
@@ -347,13 +339,7 @@ final class AppleMusicService {
         }
 
         var error: NSDictionary?
-        guard let output = appleScript.executeAndReturnError(&error).stringValue else {
-            if let error {
-                compiledScripts.removeValue(forKey: source)
-                RateSyncLog.switching.info("\(logPrefix) error: \(String(describing: error), privacy: .public)")
-            }
-            return nil
-        }
+        let output = appleScript.executeAndReturnError(&error).stringValue
         if let error {
             compiledScripts.removeValue(forKey: source)
             RateSyncLog.switching.info("\(logPrefix) error: \(String(describing: error), privacy: .public)")

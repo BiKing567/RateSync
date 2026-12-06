@@ -152,24 +152,6 @@ private enum RateSyncWidgetLayout {
             2
         }
     }
-
-    var formatAlignment: Alignment {
-        switch self {
-        case .small:
-            .leading
-        case .medium:
-            .leading
-        }
-    }
-
-    var formatHorizontalAlignment: HorizontalAlignment {
-        switch self {
-        case .small:
-            .leading
-        case .medium:
-            .leading
-        }
-    }
 }
 
 struct RateSyncWidgetEntry: TimelineEntry {
@@ -347,14 +329,14 @@ private struct AudioFormatReadoutView: View {
     let layout: RateSyncWidgetLayout
 
     var body: some View {
-        VStack(alignment: layout.formatHorizontalAlignment, spacing: layout.readoutSpacing) {
+        VStack(alignment: .leading, spacing: layout.readoutSpacing) {
             Text(audioFormat?.sampleRateText ?? "— kHz")
                 .font(layout.sampleRateFont)
                 .foregroundStyle(.primary)
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(RateSyncWidgetStyle.sampleRateMinimumScaleFactor)
-                .frame(maxWidth: .infinity, alignment: layout.formatAlignment)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(alignment: .center, spacing: layout.readoutSpacing) {
                 RoundedRectangle(cornerRadius: RateSyncWidgetStyle.signalBarRadius)
@@ -372,9 +354,9 @@ private struct AudioFormatReadoutView: View {
                     .minimumScaleFactor(RateSyncWidgetStyle.bitDepthMinimumScaleFactor)
                     .foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, alignment: layout.formatAlignment)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: layout.formatAlignment)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

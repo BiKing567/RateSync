@@ -331,6 +331,20 @@ final class PlayerPlaybackStatusResolver {
         self.appleMusic = appleMusic
     }
 
+    private static func isProcessInstanceValid(
+        pid: pid_t,
+        bundleIdentifier: String,
+        launchDate: Date
+    ) -> Bool {
+        guard let currentApp = NSRunningApplication(processIdentifier: pid),
+              !currentApp.isTerminated,
+              currentApp.bundleIdentifier == bundleIdentifier,
+              currentApp.launchDate == launchDate else {
+            return false
+        }
+        return true
+    }
+
     func fetchDirectTrackSnapshot(
         for bundleIdentifier: String,
         expectedPID: pid_t,
@@ -344,20 +358,11 @@ final class PlayerPlaybackStatusResolver {
                 completion(nil)
                 return
             }
-            let isRunningInstanceValid: () -> Bool = {
-                guard let currentApp = NSRunningApplication(processIdentifier: expectedPID),
-                      !currentApp.isTerminated,
-                      currentApp.bundleIdentifier == bundleIdentifier,
-                      currentApp.launchDate == launchDate else {
-                    return false
-                }
-                return true
-            }
 
             switch bundleIdentifier {
             case PlayerProfile.appleMusic.bundleIdentifier:
                 self.appleMusic.fetchPlaybackState(allowCached: false) { state in
-                    guard isRunningInstanceValid(),
+                    guard Self.isProcessInstanceValid(pid: expectedPID, bundleIdentifier: bundleIdentifier, launchDate: launchDate),
                           let state, state.isPlaying,
                           let title = state.title?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !title.isEmpty else {
@@ -376,7 +381,7 @@ final class PlayerPlaybackStatusResolver {
 
             case PlayerProfile.spotify.bundleIdentifier:
                 guard let spotifyState = self.querySpotifyPlaybackState(),
-                      isRunningInstanceValid(),
+                      Self.isProcessInstanceValid(pid: expectedPID, bundleIdentifier: bundleIdentifier, launchDate: launchDate),
                       spotifyState.status == .playing,
                       let title = spotifyState.title?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !title.isEmpty else {
@@ -431,20 +436,11 @@ final class PlayerPlaybackStatusResolver {
                 durationMicros: cached.durationMicros,
                 sampleRate: expectedSampleRate
             )
-            let isRunningInstanceValid: () -> Bool = {
-                guard let currentApp = NSRunningApplication(processIdentifier: pid),
-                      !currentApp.isTerminated,
-                      currentApp.bundleIdentifier == bundleIdentifier,
-                      currentApp.launchDate == launchDate else {
-                    return false
-                }
-                return true
-            }
-
             switch bundleIdentifier {
             case PlayerProfile.appleMusic.bundleIdentifier:
                 self.appleMusic.fetchPlaybackState(allowCached: false) { state in
-                    guard isRunningInstanceValid(), let state else {
+                    guard Self.isProcessInstanceValid(pid: pid, bundleIdentifier: bundleIdentifier, launchDate: launchDate),
+                          let state else {
                         completion(.unknown)
                         return
                     }
@@ -476,7 +472,7 @@ final class PlayerPlaybackStatusResolver {
 
             case PlayerProfile.spotify.bundleIdentifier:
                 guard let spotifyState = self.querySpotifyPlaybackState(),
-                      isRunningInstanceValid() else {
+                      Self.isProcessInstanceValid(pid: pid, bundleIdentifier: bundleIdentifier, launchDate: launchDate) else {
                     completion(.unknown)
                     return
                 }
@@ -507,7 +503,11 @@ final class PlayerPlaybackStatusResolver {
                     requiresLiveEvidence: true,
                     maxFreshness: Self.defaultMaxCacheAge
                 ) { status in
-                    completion(isRunningInstanceValid() ? status : .unknown)
+                    completion(
+                        Self.isProcessInstanceValid(pid: pid, bundleIdentifier: bundleIdentifier, launchDate: launchDate)
+                            ? status
+                            : .unknown
+                    )
                 }
             }
         }
