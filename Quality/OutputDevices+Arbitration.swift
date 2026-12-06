@@ -266,13 +266,19 @@ extension OutputDevices {
         )
         var statuses = statuses
         if isProcessTapConflictProbeEnabledOnProcessQueue, activeOutputPlayers.count >= 2, let deviceUID = currentDevice?.uid {
-            let probeNow = Date()
+            let probeNowUptime = ProcessInfo.processInfo.systemUptime
             for player in activeOutputPlayers where PlayerProfile.profile(for: player)?.formatDetection == .audioQueueLogs && statuses[player] == .unknown {
                 let playerPIDs = playerActivePIDs[player] ?? []
-                if let refined = cachedSignalRefinedStatus(for: player, deviceID: controlledDeviceID, activeProcessIDs: playerPIDs, now: probeNow) {
+                if let refined = cachedSignalRefinedStatus(for: player, deviceID: controlledDeviceID, activeProcessIDs: playerPIDs, nowUptime: probeNowUptime) {
                     statuses[player] = refined
                 } else {
-                    signalProbe.probeIfNeeded(for: player, deviceID: controlledDeviceID, deviceUID: deviceUID, activeProcessIDs: playerPIDs) { [weak self] verdict in
+                    signalProbe.probeIfNeeded(
+                        for: player,
+                        deviceID: controlledDeviceID,
+                        deviceUID: deviceUID,
+                        activeProcessIDs: playerPIDs,
+                        mode: .sustained
+                    ) { [weak self] verdict in
                         guard verdict == .sustainedAudible else { return }
                         self?.evaluateMultiPlayerActivity()
                     }
@@ -485,24 +491,68 @@ extension OutputDevices {
         let trackGeneration = currentTrackGeneration
         let outputPIDs = PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: processes, on: deviceID)
         let maxAnswerAge = PlaybackWriteAuthorityPolicy.maxLiveAnswerAge
+        let isProcessTapConflictProbeEnabled = isProcessTapConflictProbeEnabledOnProcessQueue
+        let deviceUID = device.uid ?? ""
 
         func confirm(_ players: [String: Set<pid_t>], keeping recentAnswers: [String: TimeInterval]) {
             let group = DispatchGroup()
             let lock = NSLock()
             var playingAnswers = recentAnswers
-            var unknownCandidates: [String: TimeInterval] = [:]
             for (bundleID, pids) in players {
                 group.enter()
                 playerPlaybackResolver.resolvePlaybackStatus(
                     for: bundleID, activeProcessIDs: pids, latestRecord: latestPlayerRecords[bundleID],
                     hasOtherAudioSource: true, requiresLiveEvidence: true
-                ) { status in
+                ) { [weak self] status in
                     let answeredAt = ProcessInfo.processInfo.systemUptime
-                    lock.withLock {
-                        if status == .playing { playingAnswers[bundleID] = answeredAt }
-                        else if status == .unknown { unknownCandidates[bundleID] = answeredAt }
+                    if status == .playing {
+                        lock.withLock { playingAnswers[bundleID] = answeredAt }
+                        group.leave()
+                        return
                     }
-                    group.leave()
+                    guard let self,
+                          status == .unknown,
+                          isProcessTapConflictProbeEnabled,
+                          PlayerProfile.profile(for: bundleID)?.formatDetection == .audioQueueLogs else {
+                        group.leave()
+                        return
+                    }
+                    let probeNowUptime = ProcessInfo.processInfo.systemUptime
+                    let reading = self.signalProbe.cachedReading(
+                        for: bundleID,
+                        deviceID: deviceID,
+                        activeProcessIDs: pids,
+                        nowUptime: probeNowUptime
+                    )
+                    if let confirmedUptime = SignalProbeReadingPolicy.confirmedPlayingTimestamp(
+                        for: bundleID,
+                        reading: reading,
+                        nowUptime: probeNowUptime
+                    ) {
+                        lock.withLock { playingAnswers[bundleID] = confirmedUptime }
+                        group.leave()
+                        return
+                    }
+                    self.signalProbe.probeIfNeeded(
+                        for: bundleID,
+                        deviceID: deviceID,
+                        deviceUID: deviceUID,
+                        activeProcessIDs: pids,
+                        mode: .quickConfirmation
+                    ) { [weak self] verdict in
+                        if verdict == .sustainedAudible {
+                            let lookupNowUptime = ProcessInfo.processInfo.systemUptime
+                            let refreshedReading = self?.signalProbe.cachedReading(
+                                for: bundleID,
+                                deviceID: deviceID,
+                                activeProcessIDs: pids,
+                                nowUptime: lookupNowUptime
+                            )
+                            let observedUptime = refreshedReading?.observedUptime ?? ProcessInfo.processInfo.systemUptime
+                            lock.withLock { playingAnswers[bundleID] = observedUptime }
+                        }
+                        group.leave()
+                    }
                 }
             }
 
@@ -512,26 +562,6 @@ extension OutputDevices {
                       self.currentTrackGeneration == trackGeneration,
                       let liveDevice = self.controlledOutputDevice,
                       liveDevice.id == deviceID, liveDevice.uid == device.uid else { return }
-
-                if self.isProcessTapConflictProbeEnabledOnProcessQueue {
-                    let probeNow = Date()
-                    for (bundleID, answeredAt) in unknownCandidates {
-                        let reading = self.signalProbe.cachedReading(
-                            for: bundleID,
-                            deviceID: deviceID,
-                            activeProcessIDs: players[bundleID] ?? [],
-                            now: probeNow
-                        )
-                        if let confirmedTimestamp = SignalProbeReadingPolicy.confirmedPlayingTimestamp(
-                            for: bundleID,
-                            reading: reading,
-                            answeredAt: answeredAt,
-                            now: probeNow
-                        ) {
-                            playingAnswers[bundleID] = confirmedTimestamp
-                        }
-                    }
-                }
 
                 let liveProcesses = self.audioProcessMonitor.currentAudioProcesses()
                 guard self.conflictPlaybackPIDs(in: liveProcesses, on: deviceID) == candidates,
@@ -557,9 +587,14 @@ extension OutputDevices {
         confirm(candidates, keeping: [:])
     }
 
-    private func cachedSignalRefinedStatus(for player: String, deviceID: AudioObjectID, activeProcessIDs: Set<pid_t>, now: Date) -> PlayerPlaybackStatus? {
+    private func cachedSignalRefinedStatus(
+        for player: String,
+        deviceID: AudioObjectID,
+        activeProcessIDs: Set<pid_t>,
+        nowUptime: TimeInterval
+    ) -> PlayerPlaybackStatus? {
         guard PlayerProfile.profile(for: player)?.formatDetection == .audioQueueLogs,
-              let verdict = signalProbe.cachedVerdict(for: player, deviceID: deviceID, activeProcessIDs: activeProcessIDs, now: now) else { return nil }
+              let verdict = signalProbe.cachedVerdict(for: player, deviceID: deviceID, activeProcessIDs: activeProcessIDs, nowUptime: nowUptime) else { return nil }
         return SignalProbeArbitrationPolicy.effectiveStatus(baseStatus: .unknown, signalVerdict: verdict)
     }
 

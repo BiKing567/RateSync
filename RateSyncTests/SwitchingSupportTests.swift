@@ -3710,4 +3710,63 @@ final class SwitchingSupportTests: XCTestCase {
         )
     }
 
+    func testSystemAccessPolicyRecoverySymmetryAfterCooldownAndReset() {
+        let latchedAt = Date(timeIntervalSince1970: 2_000)
+
+        // Missing failure timestamp never opens recovery prematurely.
+        XCTAssertFalse(
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: false,
+                consecutiveStoreFailures: 2,
+                osLogGrantedAtLaunch: true,
+                lastFailureAt: nil,
+                now: latchedAt.addingTimeInterval(120.0)
+            )
+        )
+
+        // Non-finite or negative cooldown never opens recovery.
+        XCTAssertFalse(
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: false,
+                consecutiveStoreFailures: 2,
+                osLogGrantedAtLaunch: true,
+                lastFailureAt: latchedAt,
+                now: latchedAt.addingTimeInterval(120.0),
+                recoveryCooldown: .nan
+            )
+        )
+
+        // Recovery probe opens after 45s cooldown regardless of caller (runLogChain or Atmos probe).
+        let recoveredAt = latchedAt.addingTimeInterval(45.0)
+        XCTAssertTrue(
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: false,
+                consecutiveStoreFailures: 2,
+                osLogGrantedAtLaunch: true,
+                lastFailureAt: latchedAt,
+                now: recoveredAt
+            )
+        )
+
+        // Once the probe succeeds and resets state, subsequent queries are immediately allowed again.
+        XCTAssertTrue(
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: true,
+                consecutiveStoreFailures: 0,
+                osLogGrantedAtLaunch: true,
+                lastFailureAt: nil,
+                now: recoveredAt
+            )
+        )
+        XCTAssertTrue(
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: true,
+                consecutiveStoreFailures: 1,
+                osLogGrantedAtLaunch: true,
+                lastFailureAt: recoveredAt.addingTimeInterval(1.0),
+                now: recoveredAt.addingTimeInterval(1.0)
+            )
+        )
+    }
+
 }
