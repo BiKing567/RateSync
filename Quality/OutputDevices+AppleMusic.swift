@@ -33,7 +33,7 @@ extension OutputDevices {
         guard isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
         scheduleAppleMusicAtmosProbeIfNeeded(expectedTrack: expectedTrack, generation: generation)
 
-        switch appleMusicSampleRateState {
+        switch appleMusicState.sampleRateState {
         case .inactive:
             return
         case .querying:
@@ -45,17 +45,14 @@ extension OutputDevices {
             let resumedAt = Date()
             currentTrackStartedAt = resumedAt
             currentTrackRequeryStartedAt = resumedAt
-            appleMusicSampleRateState = .waiting
-            appleMusicSampleRateWaitStartedAt = resumedAt
-            appleMusicAtmosProbeCompletedGeneration = nil
-            appleMusicAtmosProbeLastCompletedAt = nil
+            appleMusicState.beginWaiting(at: resumedAt, resetQueryID: false, resetAtmosCompletion: true)
         case .resolved(let sampleRate):
             let now = Date()
             guard AppleMusicCurrentTrackRatePolicy.shouldRevalidate(
-                lastQueriedAt: appleMusicSampleRateLastQueriedAt,
+                lastQueriedAt: appleMusicState.lastQueriedAt,
                 now: now,
                 trackStartedAt: currentTrackRequeryStartedAt ?? currentTrackStartedAt,
-                isTrackLocked: hasConfirmedTrackFormat(for: expectedTrack)
+                isTrackLocked: trackFormatCache.hasConfirmedFormat(for: expectedTrack)
             ) else {
                 applyAppleMusicCurrentTrackSampleRate(
                     sampleRate,
@@ -72,101 +69,79 @@ extension OutputDevices {
             RateSyncLog.switching.info(
                 "[AM CurrentTrackRate] revalidating settled track after \(AppleMusicCurrentTrackRatePolicy.revalidationInterval, privacy: .public)s"
             )
-            appleMusicSampleRateState = .waiting
-            appleMusicSampleRateWaitStartedAt = now
+            appleMusicState.sampleRateState = .waiting
+            appleMusicState.waitStartedAt = now
         case .fallbackToLogs:
-            if !preserveAppleMusicCurrentTrackRateOrFallback(
+            fallbackAppleMusicToPreservedRateOrLogs(
                 expectedTrack: expectedTrack,
                 generation: generation,
                 recursion: recursion
-            ) {
-                runAppleMusicLogFallback(expectedTrack: expectedTrack, generation: generation, recursion: recursion)
-            }
+            )
             return
         case .waiting:
             break
         }
 
-        let startedAt = appleMusicSampleRateWaitStartedAt ?? Date()
-        appleMusicSampleRateWaitStartedAt = startedAt
+        let startedAt = appleMusicState.waitStartedAt ?? Date()
+        appleMusicState.waitStartedAt = startedAt
         let elapsed = Date().timeIntervalSince(startedAt)
         if elapsed >= AppleMusicSampleRatePolicy.maximumWait {
             logAppleMusicSampleRateDecision(
                 track: expectedTrack,
                 elapsed: elapsed,
                 result: "missing value",
-                fallback: appleMusicLastKnownCurrentTrackSampleRate == nil
+                fallback: appleMusicState.lastKnownSampleRate == nil
                     ? "timeout"
                     : "timeout_preserveCurrentTrack"
             )
-            if !preserveAppleMusicCurrentTrackRateOrFallback(
+            fallbackAppleMusicToPreservedRateOrLogs(
                 expectedTrack: expectedTrack,
                 generation: generation,
                 recursion: true
-            ) {
-                appleMusicSampleRateState = .fallbackToLogs
-                runAppleMusicLogFallback(
-                    expectedTrack: expectedTrack,
-                    generation: generation,
-                    recursion: true
-                )
-            }
+            )
             return
         }
 
-        appleMusicSampleRateQueryID &+= 1
-        let queryID = appleMusicSampleRateQueryID
-        appleMusicSampleRateState = .querying
-        appleMusicSampleRateLastQueriedAt = Date()
+        appleMusicState.queryID &+= 1
+        let queryID = appleMusicState.queryID
+        appleMusicState.sampleRateState = .querying
+        appleMusicState.lastQueriedAt = Date()
         let remaining = max(0, AppleMusicSampleRatePolicy.maximumWait - elapsed)
         processQueue.asyncAfter(deadline: .now() + remaining) { [weak self] in
             guard let self,
-                  AppleMusicSampleRateQueryPolicy.isCurrent(
-                      expectedQueryID: queryID,
-                      currentQueryID: self.appleMusicSampleRateQueryID
-                  ),
+                  self.appleMusicState.isCurrentQuery(queryID),
                   self.isExpectedTrackCurrent(expectedTrack, generation: generation),
-                  case .querying = self.appleMusicSampleRateState else { return }
+                  case .querying = self.appleMusicState.sampleRateState else { return }
             let timeoutElapsed = Date().timeIntervalSince(startedAt)
             self.logAppleMusicSampleRateDecision(
                 track: expectedTrack,
                 elapsed: timeoutElapsed,
                 result: "AppleScript request timed out",
-                fallback: self.appleMusicLastKnownCurrentTrackSampleRate == nil
+                fallback: self.appleMusicState.lastKnownSampleRate == nil
                     ? "timeout"
                     : "timeout_preserveCurrentTrack"
             )
-            if !self.preserveAppleMusicCurrentTrackRateOrFallback(
+            self.fallbackAppleMusicToPreservedRateOrLogs(
                 expectedTrack: expectedTrack,
                 generation: generation,
                 recursion: true
-            ) {
-                self.appleMusicSampleRateState = .fallbackToLogs
-                self.runAppleMusicLogFallback(
-                    expectedTrack: expectedTrack,
-                    generation: generation,
-                    recursion: true
-                )
-            }
+            )
         }
         let finishQuery: (AppleMusicSampleRateQueryResult, AppleMusicService.PlaybackState?) -> Void = { [weak self] result, state in
             guard let self else { return }
-            guard AppleMusicSampleRateQueryPolicy.isCurrent(
-                expectedQueryID: queryID,
-                currentQueryID: self.appleMusicSampleRateQueryID
-            ) else { return }
+            guard self.appleMusicState.isCurrentQuery(queryID) else { return }
             guard self.isExpectedTrackCurrent(expectedTrack, generation: generation) else {
                 RateSyncLog.switching.info("[AM CurrentTrackRate] stale AppleScript result discarded")
-                if case .querying = self.appleMusicSampleRateState {
-                    if let lastKnown = self.appleMusicLastKnownCurrentTrackSampleRate {
-                        self.appleMusicSampleRateState = .resolved(lastKnown)
+                if case .querying = self.appleMusicState.sampleRateState {
+                    if let lastKnown = self.appleMusicState.lastKnownSampleRate {
+                        self.appleMusicState.sampleRateState = .resolved(lastKnown)
                     } else {
-                        self.appleMusicSampleRateState = .waiting
+                        self.appleMusicState.sampleRateState = .waiting
                     }
                 }
                 return
             }
-            guard case .querying = self.appleMusicSampleRateState else { return }
+            guard case .querying = self.appleMusicState.sampleRateState else { return }
 
             let elapsed = Date().timeIntervalSince(startedAt)
             let resolution = elapsed >= AppleMusicSampleRatePolicy.maximumWait
@@ -183,51 +158,25 @@ extension OutputDevices {
 
             switch resolution {
             case .apply(let sampleRate):
-                if let state, state.title != nil || state.artist != nil || state.album != nil {
-                    let expectedIdentity = PlayerTrackIdentity(
-                        title: expectedTrack.title,
-                        artist: expectedTrack.artist,
-                        album: expectedTrack.album
-                    )
-                    let liveIdentity = PlayerTrackIdentity(
-                        playerTrackID: state.trackIdentifier,
-                        title: state.title,
-                        artist: state.artist,
-                        album: state.album
-                    )
-                    guard PlayerTrackIdentity.matches(
-                        expected: expectedIdentity,
-                        live: liveIdentity,
-                        sampleRateMatchMode: .ignore
-                    ) else {
-                        RateSyncLog.switching.info("[AM CurrentTrackRate] AppleScript returned metadata for a different track, retrying shortly")
-                        self.appleMusicSampleRateState = .waiting
-                        if case .retry(let delay) = AppleMusicSampleRatePolicy.resolution(for: .missingValue, elapsed: elapsed) {
-                            self.processQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                                guard let self,
-                                      AppleMusicSampleRateQueryPolicy.isCurrent(
-                                          expectedQueryID: queryID,
-                                          currentQueryID: self.appleMusicSampleRateQueryID
-                                      ),
-                                      self.isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
-                                self.switchLatestSampleRate(for: expectedTrack, recursion: true, generation: generation)
-                            }
-                        } else if !self.preserveAppleMusicCurrentTrackRateOrFallback(
+                guard self.matchesExpectedTrackMetadata(expectedTrack: expectedTrack, liveState: state) else {
+                    RateSyncLog.switching.info("[AM CurrentTrackRate] AppleScript returned metadata for a different track, retrying shortly")
+                    if case .retry(let delay) = AppleMusicSampleRatePolicy.resolution(for: .missingValue, elapsed: elapsed) {
+                        self.scheduleAppleMusicRateRetry(
+                            after: delay,
+                            expectedTrack: expectedTrack,
+                            generation: generation,
+                            queryID: queryID
+                        )
+                    } else {
+                        self.fallbackAppleMusicToPreservedRateOrLogs(
                             expectedTrack: expectedTrack,
                             generation: generation,
                             recursion: true
-                        ) {
-                            self.appleMusicSampleRateState = .fallbackToLogs
-                            self.runAppleMusicLogFallback(
-                                expectedTrack: expectedTrack,
-                                generation: generation,
-                                recursion: true
-                            )
-                        }
-                        return
+                        )
                     }
+                    return
                 }
-                self.appleMusicRateBoundTrack = (
+                self.appleMusicState.rateBoundTrack = AppleMusicSessionState.RateBoundTrack(
                     generation: generation,
                     trackIdentifier: state?.trackIdentifier,
                     sampleRate: sampleRate
@@ -242,33 +191,22 @@ extension OutputDevices {
                     recursion: recursion
                 )
             case .retry(let delay):
-                self.appleMusicSampleRateState = .waiting
-                self.processQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                    guard let self,
-                          AppleMusicSampleRateQueryPolicy.isCurrent(
-                              expectedQueryID: queryID,
-                              currentQueryID: self.appleMusicSampleRateQueryID
-                          ),
-                          self.isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
-                    self.switchLatestSampleRate(for: expectedTrack, recursion: true, generation: generation)
-                }
+                self.scheduleAppleMusicRateRetry(
+                    after: delay,
+                    expectedTrack: expectedTrack,
+                    generation: generation,
+                    queryID: queryID
+                )
             case .fallbackToLogs:
-                if !self.preserveAppleMusicCurrentTrackRateOrFallback(
+                self.fallbackAppleMusicToPreservedRateOrLogs(
                     expectedTrack: expectedTrack,
                     generation: generation,
                     recursion: true
-                ) {
-                    self.appleMusicSampleRateState = .fallbackToLogs
-                    self.runAppleMusicLogFallback(
-                        expectedTrack: expectedTrack,
-                        generation: generation,
-                        recursion: true
-                    )
-                }
+                )
             case .noPlayback:
-                self.appleMusicRateBoundTrack = nil
-                self.appleMusicSampleRateState = .notPlaying
-                self.appleMusicSampleRateWaitStartedAt = nil
+                self.appleMusicState.rateBoundTrack = nil
+                self.appleMusicState.sampleRateState = .notPlaying
+                self.appleMusicState.waitStartedAt = nil
                 self.scheduleAppleMusicResumeCheck(
                     expectedTrack: expectedTrack,
                     generation: generation
@@ -281,26 +219,86 @@ extension OutputDevices {
         }
     }
 
+    private func matchesExpectedTrackMetadata(
+        expectedTrack: MediaTrack,
+        liveState state: AppleMusicService.PlaybackState?
+    ) -> Bool {
+        guard let state, state.title != nil || state.artist != nil || state.album != nil else {
+            return true
+        }
+        let expectedIdentity = PlayerTrackIdentity(
+            title: expectedTrack.title,
+            artist: expectedTrack.artist,
+            album: expectedTrack.album
+        )
+        let liveIdentity = PlayerTrackIdentity(
+            playerTrackID: state.trackIdentifier,
+            title: state.title,
+            artist: state.artist,
+            album: state.album
+        )
+        return PlayerTrackIdentity.matches(
+            expected: expectedIdentity,
+            live: liveIdentity,
+            sampleRateMatchMode: .ignore
+        )
+    }
+
+    private func scheduleAppleMusicRateRetry(
+        after delay: TimeInterval,
+        expectedTrack: MediaTrack,
+        generation: UInt64,
+        queryID: UInt64
+    ) {
+        appleMusicState.sampleRateState = .waiting
+        processQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self,
+                  self.appleMusicState.isCurrentQuery(queryID),
+                  self.isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
+            self.switchLatestSampleRate(for: expectedTrack, recursion: true, generation: generation)
+        }
+    }
+
+    private func fallbackAppleMusicToPreservedRateOrLogs(
+        expectedTrack: MediaTrack,
+        generation: UInt64,
+        recursion: Bool
+    ) {
+        guard !preserveAppleMusicCurrentTrackRateOrFallback(
+            expectedTrack: expectedTrack,
+            generation: generation,
+            recursion: recursion
+        ) else {
+            return
+        }
+        appleMusicState.sampleRateState = .fallbackToLogs
+        runAppleMusicLogFallback(
+            expectedTrack: expectedTrack,
+            generation: generation,
+            recursion: recursion
+        )
+    }
+
     func scheduleAppleMusicResumeCheck(
         expectedTrack: MediaTrack,
         generation: UInt64
     ) {
         guard isExpectedTrackCurrent(expectedTrack, generation: generation),
-              appleMusicResumeRetryWorkItem == nil,
+              appleMusicState.resumeRetryWorkItem == nil,
               let delay = AppleMusicPlaybackRecoveryPolicy.retryDelay(
                   hasCurrentTrack: true,
-                  isTrackLocked: hasConfirmedTrackFormat(for: expectedTrack),
-                  attempts: appleMusicResumeCheckAttempts
+                  isTrackLocked: trackFormatCache.hasConfirmedFormat(for: expectedTrack),
+                  attempts: appleMusicState.resumeCheckAttempts
               ) else {
             return
         }
-        appleMusicResumeCheckAttempts += 1
+        appleMusicState.resumeCheckAttempts += 1
 
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.appleMusicResumeRetryWorkItem = nil
+            self.appleMusicState.resumeRetryWorkItem = nil
             guard self.isExpectedTrackCurrent(expectedTrack, generation: generation),
-                  case .notPlaying = self.appleMusicSampleRateState else {
+                  case .notPlaying = self.appleMusicState.sampleRateState else {
                 return
             }
             self.switchLatestSampleRate(
@@ -309,7 +307,7 @@ extension OutputDevices {
                 generation: generation
             )
         }
-        appleMusicResumeRetryWorkItem = workItem
+        appleMusicState.resumeRetryWorkItem = workItem
         processQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
@@ -323,8 +321,8 @@ extension OutputDevices {
 
         let effectiveRate = AppleMusicFormatPolicy.effectiveSampleRate(
             scriptRate: sampleRate,
-            decoderEvidence: appleMusicDecoderFormatEvidence,
-            formatEvidence: appleMusicFormatEvidence,
+            decoderEvidence: appleMusicState.decoderFormatEvidence,
+            formatEvidence: appleMusicState.formatEvidence,
             trackStartedAt: currentTrackStartedAt,
             expectedTrackID: expectedTrack.id,
             expectedTrackTitle: expectedTrack.title,
@@ -334,26 +332,26 @@ extension OutputDevices {
         if effectiveRate.isFinite,
            effectiveRate > 0,
            effectiveRate <= RateSwitchingPolicy.maxPlausibleSampleRate {
-            appleMusicLastKnownCurrentTrackSampleRate = effectiveRate
+            appleMusicState.lastKnownSampleRate = effectiveRate
         }
 
         // A later AppleScript or decoder answer for the same track is new evidence, not
         // jitter from another track. Drop the old same-track lock so the
         // normal stability gate can confirm and apply the corrected rate.
-        if let cachedSampleRate = trackAndSample[expectedTrack],
+        if let cachedSampleRate = trackFormatCache.lockedFormat(for: expectedTrack)?.sampleRate,
            cachedSampleRate != effectiveRate {
-            clearTrackFormatCache(for: expectedTrack, includeDeviceMatch: false)
+            trackFormatCache.clearLock(for: expectedTrack)
             pendingCandidate = nil
             RateSyncLog.switching.info(
                 "[AM CurrentTrackRate] replacing stale same-track rate \(cachedSampleRate, privacy: .public) with \(effectiveRate, privacy: .public)"
             )
         }
-        if let matched = trackDeviceMatch[expectedTrack],
+        if let matched = trackFormatCache.confirmedMatch(for: expectedTrack),
            matched.sourceSampleRate != effectiveRate,
            matched.sampleRate != effectiveRate {
-            trackDeviceMatch.removeValue(forKey: expectedTrack)
+            trackFormatCache.removeConfirmedMatch(for: expectedTrack)
         }
-        let atmosphere = appleMusicFormatEvidence.flatMap { stat -> CMPlayerStats? in
+        let atmosphere = appleMusicState.formatEvidence.flatMap { stat -> CMPlayerStats? in
             guard AppleMusicFormatPolicy.canOverrideConfirmedTrackRate(
                 formatEvidence: stat,
                 expectedTrackID: expectedTrack.id,
@@ -367,7 +365,7 @@ extension OutputDevices {
         let action = AppleMusicCurrentTrackRatePolicy.action(
             hasCurrentTrackRate: effectiveRate.isFinite && effectiveRate > 0,
             hasPriorityEvidence: atmosphere != nil,
-            atmosProbeCompleted: appleMusicAtmosProbeCompletedGeneration == generation
+            atmosProbeCompleted: appleMusicState.atmosProbeCompletedGeneration == generation
         )
 
         switch action {
@@ -382,10 +380,10 @@ extension OutputDevices {
             )
             return
         case .waitForAtmosProbe:
-            appleMusicSampleRateState = .resolved(effectiveRate)
+            appleMusicState.sampleRateState = .resolved(effectiveRate)
             return
         case .fallbackToLogs:
-            appleMusicSampleRateState = .fallbackToLogs
+            appleMusicState.sampleRateState = .fallbackToLogs
             runAppleMusicLogFallback(
                 expectedTrack: expectedTrack,
                 generation: generation,
@@ -396,11 +394,11 @@ extension OutputDevices {
             break
         }
 
-        appleMusicSampleRateState = .resolved(effectiveRate)
-        let atmosProbeStatus = appleMusicAtmosProbeCompletedGeneration == generation ? "complete" : "pending"
+        appleMusicState.sampleRateState = .resolved(effectiveRate)
+        let atmosProbeStatus = appleMusicState.atmosProbeCompletedGeneration == generation ? "complete" : "pending"
         let bitDepthEvidence = AppleMusicFormatPolicy.bitDepthEvidence(
-            formatEvidence: appleMusicFormatEvidence,
-            decoderEvidence: appleMusicDecoderFormatEvidence,
+            formatEvidence: appleMusicState.formatEvidence,
+            decoderEvidence: appleMusicState.decoderFormatEvidence,
             targetSampleRate: effectiveRate,
             expectedTrackID: expectedTrack.id,
             expectedTrackTitle: expectedTrack.title
@@ -430,15 +428,15 @@ extension OutputDevices {
         generation: UInt64,
         recursion: Bool
     ) -> Bool {
-        let hasKnownCurrentTrackRate = appleMusicLastKnownCurrentTrackSampleRate != nil
+        let hasKnownCurrentTrackRate = appleMusicState.lastKnownSampleRate != nil
         guard AppleMusicCurrentTrackRatePolicy.shouldPreserveCurrentTrackRateOnFallback(
                   hasKnownCurrentTrackRate: hasKnownCurrentTrackRate
               ),
-              let sampleRate = appleMusicLastKnownCurrentTrackSampleRate else {
+              let sampleRate = appleMusicState.lastKnownSampleRate else {
             return false
         }
 
-        appleMusicSampleRateState = .resolved(sampleRate)
+        appleMusicState.sampleRateState = .resolved(sampleRate)
         RateSyncLog.switching.info(
             "[AM CurrentTrackRate] revalidation fallback preserved last AppleScript rate \(sampleRate, privacy: .public)"
         )
@@ -463,52 +461,51 @@ extension OutputDevices {
 
     func scheduleAppleMusicRecoveryProbeIfNeeded(expectedTrack: MediaTrack, generation: UInt64) {
         guard AppleMusicCurrentTrackRatePolicy.shouldScheduleRecoveryProbe(
-            state: appleMusicSampleRateState,
-            hasKnownCurrentTrackRate: appleMusicLastKnownCurrentTrackSampleRate != nil,
-            attempts: appleMusicRecoveryAttempts
+            state: appleMusicState.sampleRateState,
+            hasKnownCurrentTrackRate: appleMusicState.lastKnownSampleRate != nil,
+            attempts: appleMusicState.recoveryAttempts
         ) else { return }
-        guard appleMusicRecoveryWorkItem == nil else { return }
+        guard appleMusicState.recoveryWorkItem == nil else { return }
 
-        let attempts = appleMusicRecoveryAttempts + 1
-        appleMusicRecoveryAttempts = attempts
+        let attempts = appleMusicState.recoveryAttempts + 1
+        appleMusicState.recoveryAttempts = attempts
         let delay = AppleMusicCurrentTrackRatePolicy.recoveryProbeInterval
         RateSyncLog.switching.info("[AM RecoveryProbe] scheduling recovery attempt \(attempts, privacy: .public)/\(AppleMusicCurrentTrackRatePolicy.maxRecoveryAttempts, privacy: .public) in \(delay, privacy: .public)s")
 
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.appleMusicRecoveryWorkItem = nil
+            self.appleMusicState.recoveryWorkItem = nil
             guard self.isExpectedTrackCurrent(expectedTrack, generation: generation),
                   self.isAppleMusicSource,
-                  case .fallbackToLogs = self.appleMusicSampleRateState,
-                  self.appleMusicLastKnownCurrentTrackSampleRate == nil else { return }
+                  case .fallbackToLogs = self.appleMusicState.sampleRateState,
+                  self.appleMusicState.lastKnownSampleRate == nil else { return }
 
             RateSyncLog.switching.info("[AM RecoveryProbe] attempting to recover primary AppleScript source (attempt \(attempts, privacy: .public))")
-            self.appleMusicSampleRateState = .waiting
-            self.appleMusicSampleRateWaitStartedAt = Date()
+            self.appleMusicState.beginWaiting(at: Date(), resetQueryID: false, resetAtmosCompletion: false)
             self.resolveAppleMusicCurrentTrackSampleRate(
                 expectedTrack: expectedTrack,
                 generation: generation,
                 recursion: true
             )
         }
-        appleMusicRecoveryWorkItem = workItem
+        appleMusicState.recoveryWorkItem = workItem
         processQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     func scheduleAppleMusicAtmosProbeIfNeeded(expectedTrack: MediaTrack, generation: UInt64) {
         guard AppleMusicFormatProbePolicy.shouldSchedule(
             generation: generation,
-            scheduledGeneration: appleMusicAtmosProbeScheduledGeneration,
-            completedGeneration: appleMusicAtmosProbeCompletedGeneration,
-            lastCompletedAt: appleMusicAtmosProbeLastCompletedAt,
+            scheduledGeneration: appleMusicState.atmosProbeScheduledGeneration,
+            completedGeneration: appleMusicState.atmosProbeCompletedGeneration,
+            lastCompletedAt: appleMusicState.atmosProbeLastCompletedAt,
             now: Date(),
             trackStartedAt: currentTrackRequeryStartedAt ?? currentTrackStartedAt,
-            sampleRateState: appleMusicSampleRateState
+            sampleRateState: appleMusicState.sampleRateState
         ) else { return }
-        appleMusicAtmosProbeScheduledGeneration = generation
-        let logThreshold = effectiveAppleMusicLogThreshold(recursion: false)
+        appleMusicState.atmosProbeScheduledGeneration = generation
+        let logThreshold = appleMusicState.effectiveLogThreshold(lastTrackChangeDate: lastTrackChangeDate, recursion: false)
         let trackID = expectedTrack.id ?? "unknown"
-        let probeStartedAt = appleMusicSampleRateWaitStartedAt ?? Date()
+        let probeStartedAt = appleMusicState.waitStartedAt ?? Date()
 
         appleMusicAtmosProbeQueue.async { [weak self] in
             guard let self else { return }
@@ -526,11 +523,11 @@ extension OutputDevices {
                       self.isAppleMusicSource else { return }
                 self.rememberAppleMusicFormat(from: stats, for: expectedTrack)
                 self.rememberAppleMusicDecoderFormat(from: stats, for: expectedTrack)
-                if let preferredFormat = self.appleMusicFormatEvidence,
+                if let preferredFormat = self.appleMusicState.formatEvidence,
                    preferredFormat.isPriorityAppleMusicFormat {
                     let isMismatched = preferredFormat.isMismatched(trackID: expectedTrack.id, title: expectedTrack.title)
                     if isMismatched || (self.currentTrackStartedAt.map { preferredFormat.date < $0 } == true && !preferredFormat.isAttributed(trackID: expectedTrack.id, title: expectedTrack.title)) {
-                        self.appleMusicFormatEvidence = nil
+                        self.appleMusicState.formatEvidence = nil
                     } else {
                         let canOverrideConfirmed = AppleMusicFormatPolicy.canOverrideConfirmedTrackRate(
                             formatEvidence: preferredFormat,
@@ -538,14 +535,12 @@ extension OutputDevices {
                             expectedTrackTitle: expectedTrack.title,
                             trackStartedAt: self.currentTrackStartedAt
                         )
-                        let canUseUnattributedFallback = (self.appleMusicSampleRateState == .fallbackToLogs)
-                            && (self.appleMusicLastKnownCurrentTrackSampleRate == nil)
+                        let canUseUnattributedFallback = (self.appleMusicState.sampleRateState == .fallbackToLogs)
+                            && (self.appleMusicState.lastKnownSampleRate == nil)
                             && !isMismatched
                         if canOverrideConfirmed || canUseUnattributedFallback {
-                            self.appleMusicAtmosProbeCompletedGeneration = generation
-                            self.appleMusicAtmosProbeScheduledGeneration = nil
-                            self.appleMusicAtmosProbeLastCompletedAt = Date()
-                            guard self.appleMusicSampleRateState != .notPlaying else { return }
+                            self.appleMusicState.markAtmosProbeCompleted(generation: generation)
+                            guard self.appleMusicState.sampleRateState != .notPlaying else { return }
 
                             let elapsed = Date().timeIntervalSince(probeStartedAt)
                             let evidenceType = preferredFormat.isDolbyAtmos ? "DolbyAtmos" : "spatialAudio"
@@ -563,10 +558,8 @@ extension OutputDevices {
                 }
 
                 let elapsed = Date().timeIntervalSince(probeStartedAt)
-                guard self.appleMusicSampleRateState != .notPlaying else {
-                    self.appleMusicAtmosProbeCompletedGeneration = generation
-                    self.appleMusicAtmosProbeScheduledGeneration = nil
-                    self.appleMusicAtmosProbeLastCompletedAt = Date()
+                guard self.appleMusicState.sampleRateState != .notPlaying else {
+                    self.appleMusicState.markAtmosProbeCompleted(generation: generation)
                     return
                 }
 
@@ -578,8 +571,8 @@ extension OutputDevices {
                     self.processQueue.asyncAfter(deadline: .now() + retryDelay) { [weak self] in
                         guard let self,
                               self.isExpectedTrackCurrent(expectedTrack, generation: generation),
-                              self.appleMusicAtmosProbeScheduledGeneration == generation else { return }
-                        self.appleMusicAtmosProbeScheduledGeneration = nil
+                              self.appleMusicState.atmosProbeScheduledGeneration == generation else { return }
+                        self.appleMusicState.atmosProbeScheduledGeneration = nil
                         self.scheduleAppleMusicAtmosProbeIfNeeded(
                             expectedTrack: expectedTrack,
                             generation: generation
@@ -588,11 +581,9 @@ extension OutputDevices {
                     return
                 }
 
-                self.appleMusicAtmosProbeCompletedGeneration = generation
-                self.appleMusicAtmosProbeScheduledGeneration = nil
-                self.appleMusicAtmosProbeLastCompletedAt = Date()
+                self.appleMusicState.markAtmosProbeCompleted(generation: generation)
                 RateSyncLog.switching.info("[AM AtmosEvidence] track=\(trackID, privacy: .public) found=false elapsed=\(elapsed, privacy: .public)s fallback=AppleScript")
-                if case .resolved(let sampleRate) = self.appleMusicSampleRateState {
+                if case .resolved(let sampleRate) = self.appleMusicState.sampleRateState {
                     self.applyAppleMusicCurrentTrackSampleRate(
                         sampleRate,
                         expectedTrack: expectedTrack,
@@ -616,9 +607,9 @@ extension OutputDevices {
 
     func rememberAppleMusicFormat(from stats: [CMPlayerStats], for track: MediaTrack? = nil) {
         let targetTrack = track ?? currentTrack
-        if let existing = appleMusicFormatEvidence,
+        if let existing = appleMusicState.formatEvidence,
            existing.isMismatched(trackID: targetTrack?.id, title: targetTrack?.title) {
-            appleMusicFormatEvidence = nil
+            appleMusicState.formatEvidence = nil
         }
         let trackStartedAt = currentTrackStartedAt
         let validStats = stats.filter { stat in
@@ -643,7 +634,7 @@ extension OutputDevices {
         guard let incoming else {
             return
         }
-        let existing = appleMusicFormatEvidence
+        let existing = appleMusicState.formatEvidence
         guard AppleMusicFormatPolicy.shouldReplaceCachedFormat(
             currentIsPriorityFormat: existing?.isPriorityAppleMusicFormat == true,
             incomingIsPriorityFormat: incoming.isPriorityAppleMusicFormat,
@@ -652,16 +643,16 @@ extension OutputDevices {
         ) else {
             return
         }
-        appleMusicFormatEvidence = incoming
+        appleMusicState.formatEvidence = incoming
     }
 
     func rememberAppleMusicDecoderFormat(from stats: [CMPlayerStats], for track: MediaTrack? = nil) {
         let targetTrack = track ?? currentTrack
-        if let existing = appleMusicDecoderFormatEvidence,
+        if let existing = appleMusicState.decoderFormatEvidence,
            existing.isMismatched(trackID: targetTrack?.id, title: targetTrack?.title) {
-            appleMusicDecoderFormatEvidence = nil
+            appleMusicState.decoderFormatEvidence = nil
         }
-        let minDate = effectiveAppleMusicLogThreshold(recursion: false) ?? currentTrackStartedAt
+        let minDate = appleMusicState.effectiveLogThreshold(lastTrackChangeDate: lastTrackChangeDate, recursion: false) ?? currentTrackStartedAt
         guard let incoming = stats
             .filter({ stat in
                 guard !stat.isAppleMusicFormat && stat.bitDepth != nil else { return false }
@@ -674,11 +665,11 @@ extension OutputDevices {
             .max(by: { $0.date < $1.date }) else {
             return
         }
-        if let existing = appleMusicDecoderFormatEvidence,
+        if let existing = appleMusicState.decoderFormatEvidence,
            incoming.date < existing.date {
             return
         }
-        appleMusicDecoderFormatEvidence = incoming
+        appleMusicState.decoderFormatEvidence = incoming
     }
 
     func cachedAppleMusicStats(process: String, generation: UInt64? = nil) -> [CMPlayerStats] {
@@ -696,38 +687,15 @@ extension OutputDevices {
     }
 
     func effectiveAppleMusicLogThreshold(recursion: Bool) -> Date? {
-        let base = recursion
-            ? lastTrackChangeDate?.addingTimeInterval(-1.5)
-            : lastTrackChangeDate
-        switch (base, appleMusicMinimumLogDate) {
-        case (let lhs?, let rhs?):
-            return max(lhs, rhs)
-        case (let lhs?, nil):
-            return lhs
-        case (nil, let rhs?):
-            return rhs
-        case (nil, nil):
-            return nil
-        }
+        appleMusicState.effectiveLogThreshold(lastTrackChangeDate: lastTrackChangeDate, recursion: recursion)
     }
 
     func cancelAppleMusicProbeTimersAndInvalidateQuery(resetAtmosLatches: Bool = false) {
-        appleMusicSampleRateQueryID &+= 1
-        appleMusicResumeRetryWorkItem?.cancel()
-        appleMusicResumeRetryWorkItem = nil
-        appleMusicResumeCheckAttempts = 0
-        appleMusicRecoveryWorkItem?.cancel()
-        appleMusicRecoveryWorkItem = nil
-        appleMusicRecoveryAttempts = 0
-        if resetAtmosLatches {
-            resetAppleMusicAtmosProbeLatches()
-        }
+        appleMusicState.cancelTimersAndInvalidateQuery(resetAtmosLatches: resetAtmosLatches)
     }
 
     func resetAppleMusicAtmosProbeLatches() {
-        appleMusicAtmosProbeScheduledGeneration = nil
-        appleMusicAtmosProbeCompletedGeneration = nil
-        appleMusicAtmosProbeLastCompletedAt = nil
+        appleMusicState.resetAtmosProbeLatches()
     }
 
     func resetAppleMusicFormatEvidence(
@@ -736,20 +704,12 @@ extension OutputDevices {
         resetAtmosLatches: Bool = false,
         minimumLogDate: Date?? = nil
     ) {
-        if clearRateBoundTrack {
-            appleMusicRateBoundTrack = nil
-        }
-        appleMusicLastKnownCurrentTrackSampleRate = nil
-        appleMusicFormatEvidence = nil
-        if clearDecoderEvidence {
-            appleMusicDecoderFormatEvidence = nil
-        }
-        if let minimumLogDate {
-            appleMusicMinimumLogDate = minimumLogDate
-        }
-        if resetAtmosLatches {
-            resetAppleMusicAtmosProbeLatches()
-        }
+        appleMusicState.clearEvidence(
+            clearRateBoundTrack: clearRateBoundTrack,
+            clearDecoderEvidence: clearDecoderEvidence,
+            resetAtmosLatches: resetAtmosLatches,
+            minimumLogDate: minimumLogDate
+        )
     }
 
     func handleDiscoveredAppleMusicTrackIdentifier(_ trackID: String, expectedTrack: MediaTrack?) {
@@ -771,28 +731,28 @@ extension OutputDevices {
         confirmedPlayerTrackIdentifiers[appleMusicBundleID] = trackID
         confirmedPlayerFormats.removeValue(forKey: appleMusicBundleID)
         if let track = expectedTrack ?? currentTrack {
-            clearTrackFormatCache(for: track)
+            trackFormatCache.remove(track)
         }
         appleMusic.invalidatePlaybackStateCache()
-        let keepAttributedFormatEvidence = appleMusicFormatEvidence.map {
+        let keepAttributedFormatEvidence = appleMusicState.formatEvidence.map {
             $0.isAttributed(trackID: trackID, title: expectedTrack?.title)
         } == true
-        let keepAttributedDecoderEvidence = appleMusicDecoderFormatEvidence.map {
+        let keepAttributedDecoderEvidence = appleMusicState.decoderFormatEvidence.map {
             $0.isAttributed(trackID: trackID, title: expectedTrack?.title)
         } == true
-        if keepAttributedFormatEvidence, let evidence = appleMusicFormatEvidence {
-            appleMusicRateBoundTrack = (
+        if keepAttributedFormatEvidence, let evidence = appleMusicState.formatEvidence {
+            appleMusicState.rateBoundTrack = AppleMusicSessionState.RateBoundTrack(
                 generation: currentTrackGeneration,
                 trackIdentifier: trackID,
                 sampleRate: evidence.sampleRate
             )
-            appleMusicMinimumLogDate = nil
+            appleMusicState.minimumLogDate = nil
             RateSyncLog.switching.info(
                 "[AM TrackID] discovered trackID=\(trackID, privacy: .public) matching attributed format log (\(evidence.sampleRate, privacy: .public) Hz); preserving evidence"
             )
         } else {
-            cancelAppleMusicProbeTimersAndInvalidateQuery(resetAtmosLatches: true)
-            resetAppleMusicFormatEvidence(
+            appleMusicState.cancelTimersAndInvalidateQuery(resetAtmosLatches: true)
+            appleMusicState.clearEvidence(
                 clearRateBoundTrack: true,
                 clearDecoderEvidence: !keepAttributedDecoderEvidence,
                 minimumLogDate: .some(now)
@@ -802,9 +762,7 @@ extension OutputDevices {
             lastTrackChangeDate = now
             trackStartedAtByPlayer[appleMusicBundleID] = now
             lastTrackChangeDatesByPlayer[appleMusicBundleID] = now
-            appleMusicSampleRateState = .waiting
-            appleMusicSampleRateWaitStartedAt = now
-            appleMusicSampleRateLastQueriedAt = nil
+            appleMusicState.beginWaiting(at: now, resetQueryID: false, resetAtmosCompletion: false)
             clearLogStatsCache()
 
             RateSyncLog.switching.info(
