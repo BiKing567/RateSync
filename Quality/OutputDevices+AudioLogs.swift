@@ -331,10 +331,11 @@ extension OutputDevices {
            first.sampleRate > 0,
            first.sampleRate <= RateSwitchingPolicy.maxPlausibleSampleRate {
             didFindStat = true
-            if let pending = pendingFormatWriteCheck,
-               pending.generation != generation || pending.sampleRate != first.sampleRate || pending.bitDepth != first.bitDepth {
-                pendingFormatWriteCheck = nil
-            }
+            writeConfirmationCoordinator.invalidateIfCandidateChanged(
+                generation: generation,
+                sampleRate: first.sampleRate,
+                bitDepth: first.bitDepth
+            )
             let sampleRate = Float64(first.sampleRate)
             let currentOutputBitDepth = outputBitDepth(for: device)
             // This is only a selector hint; the final 24-bit fallback must never count as evidence
@@ -692,151 +693,177 @@ extension OutputDevices {
         sampleRateMatchMode: SampleRateMatchMode = .ignore,
         write: @escaping () -> Void
     ) {
-        let processes = audioProcessMonitor.currentAudioProcesses()
-        let activePlayers = MultiPlayerArbitrationPolicy.registeredPlayersWithActiveOutput(
-            processes: processes, controlledDeviceID: deviceID
+        let request = PlaybackWriteConfirmationCoordinator.Request(
+            bundleID: bundleID,
+            deviceID: deviceID,
+            generation: generation,
+            sourceSampleRate: sourceFormat.sampleRate,
+            sourceBitDepth: sourceFormat.bitDepth,
+            expectedTrackIdentifier: expectedTrackIdentifier,
+            sampleRateMatchMode: Self.coordinatorRateMatchMode(sampleRateMatchMode),
+            maxLiveAnswerAge: PlaybackWriteAuthorityPolicy.maxLiveAnswerAge,
+            timeout: 2
         )
-        guard canWriteFormatForPlayer(bundleID, activePlayers: activePlayers, processes: processes, deviceID: deviceID) else {
-            return
-        }
-
-        let outputProcesses = processes.filter { $0.isRunningOutput && $0.outputDeviceIDs.contains(deviceID) }
-        let hasOtherAudioSource = outputProcesses.contains(where: { $0.bundleIdentifier != bundleID })
-
-        guard pendingFormatWriteCheck == nil else { return }
-        let id = UUID()
-        pendingFormatWriteCheck = (id, generation, sourceFormat.sampleRate, sourceFormat.bitDepth)
-        let queryGeneration = arbitrationTracker.queryGeneration
-        let outputPIDs = Set(outputProcesses.map(\.pid))
-        let timeout: TimeInterval = 2
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        processQueue.asyncAfter(deadline: .now() + timeout) { [weak self] in
-            guard let self, self.pendingFormatWriteCheck?.id == id else { return }
-            self.pendingFormatWriteCheck = nil
-        }
-
-        enum CheckPhase {
-            case initial
-            case refreshOlderAnswers
-            case verifyTargetAfterPeers
-        }
-        typealias TimedAnswers = [String: (status: PlayerPlaybackStatus, at: TimeInterval)]
-        var refreshedStalePeersAfterVerify = false
-
-        func read(_ players: Set<String>, keeping recentAnswers: TimedAnswers, phase: CheckPhase) {
-            let group = DispatchGroup()
-            let lock = NSLock()
-            var answers = recentAnswers
-            var discoveredAppleMusicTrackID: String?
-            for player in players {
-                group.enter()
-                let pids = Set(outputProcesses.filter { $0.bundleIdentifier == player }.map(\.pid))
-                let receive: (PlayerPlaybackStatus) -> Void = { status in
-                    let answeredAt = ProcessInfo.processInfo.systemUptime
-                    lock.lock()
-                    answers[player] = (status, answeredAt)
-                    lock.unlock()
-                    group.leave()
-                }
-                if phase == .verifyTargetAfterPeers && player == bundleID {
-                    playerPlaybackResolver.resolveDirectTrackPlaybackStatus(
-                        for: player, activeProcessIDs: pids, latestRecord: latestPlayerRecords[player],
-                        expectedTrackIdentifier: expectedTrackIdentifier,
-                        expectedSampleRate: sampleRateMatchMode == .ignore ? nil : sourceFormat.sampleRate,
-                        sampleRateMatchMode: sampleRateMatchMode,
-                        onDiscoveredAppleMusicTrackIdentifier: { discoveredID in
-                            lock.lock()
-                            discoveredAppleMusicTrackID = discoveredID
-                            lock.unlock()
-                        },
-                        completion: receive
-                    )
-                } else {
-                    playerPlaybackResolver.resolvePlaybackStatus(
-                        for: player, activeProcessIDs: pids, latestRecord: latestPlayerRecords[player],
-                        hasOtherAudioSource: hasOtherAudioSource, requiresLiveEvidence: true,
-                        completion: receive
-                    )
-                }
-            }
-
-            group.notify(queue: processQueue) { [weak self] in
-                guard let self, self.pendingFormatWriteCheck?.id == id else { return }
-                var refreshing = false
-                defer {
-                    if !refreshing, self.pendingFormatWriteCheck?.id == id {
-                        self.pendingFormatWriteCheck = nil
-                    }
-                }
-                guard self.arbitrationTracker.isQueryResultValid(queryGen: queryGeneration),
-                      self.isExpectedTrackCurrent(expectedTrack, generation: generation),
-                      self.controlledOutputDevice?.id == deviceID else { return }
-
-                let liveProcesses = self.audioProcessMonitor.currentAudioProcesses()
-                let livePlayers = MultiPlayerArbitrationPolicy.registeredPlayersWithActiveOutput(
-                    processes: liveProcesses, controlledDeviceID: deviceID
+        let environment = PlaybackWriteConfirmationCoordinator.Environment(
+            now: { ProcessInfo.processInfo.systemUptime },
+            dispatchToQueue: { [weak self] work in
+                self?.processQueue.async(execute: work)
+            },
+            scheduleAfter: { [weak self] delay, work in
+                self?.processQueue.asyncAfter(deadline: .now() + delay, execute: work)
+            },
+            currentProcesses: { [weak self] in
+                guard let self else { return [] }
+                return Self.coordinatorProcessSnapshots(self.audioProcessMonitor.currentAudioProcesses())
+            },
+            registeredActivePlayers: { snapshots, deviceID in
+                MultiPlayerArbitrationPolicy.registeredPlayersWithActiveOutput(
+                    processes: Self.audioProcessSnapshots(snapshots),
+                    controlledDeviceID: deviceID
                 )
-                guard livePlayers == activePlayers,
-                      PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: liveProcesses, on: deviceID) == outputPIDs,
-                      self.canWriteFormatForPlayer(
-                        bundleID, activePlayers: livePlayers, processes: liveProcesses, deviceID: deviceID
-                      ) else { return }
-
-                let now = ProcessInfo.processInfo.systemUptime
-                let freshAnswers = answers.filter { now - $0.value.at <= PlaybackWriteAuthorityPolicy.maxLiveAnswerAge }
-                let targetStatus = freshAnswers[bundleID]?.status ?? .unknown
-                let answersAgree = livePlayers.allSatisfy { player in
-                    let status = answers[player]?.status
-                    return player == bundleID ? status == .playing : (status == .paused || status == .stopped)
-                }
-                if now <= deadline, answersAgree, freshAnswers.count == livePlayers.count {
-                    if phase != .verifyTargetAfterPeers {
-                        if now < deadline {
-                            // Confirm live track identity and playing state directly for the target
-                            // (after any peer replies) before applying a format change.
-                            refreshing = true
-                            read([bundleID], keeping: freshAnswers.filter { $0.key != bundleID }, phase: .verifyTargetAfterPeers)
-                            return
-                        }
-                    } else {
-                        self.pendingFormatWriteCheck = nil
-                        write()
-                        return
-                    }
-                }
-                let canRefreshStalePeers = phase == .initial
-                    || (phase == .verifyTargetAfterPeers && !refreshedStalePeersAfterVerify)
-                if now < deadline, answersAgree, canRefreshStalePeers, !freshAnswers.isEmpty {
-                    // Retry only the earlier answers, once, without extending the deadline.
-                    if phase == .verifyTargetAfterPeers {
-                        refreshedStalePeersAfterVerify = true
-                    }
-                    refreshing = true
-                    let nextPhase: CheckPhase = phase == .verifyTargetAfterPeers ? .verifyTargetAfterPeers : .refreshOlderAnswers
-                    read(livePlayers.subtracting(freshAnswers.keys), keeping: freshAnswers, phase: nextPhase)
+            },
+            activeOutputPIDs: { snapshots, deviceID in
+                PlaybackWriteAuthorityPolicy.activeOutputPIDs(
+                    in: Self.audioProcessSnapshots(snapshots),
+                    on: deviceID
+                )
+            },
+            canWriteFormatForPlayer: { [weak self] player, activePlayers, snapshots, deviceID in
+                guard let self else { return false }
+                return self.canWriteFormatForPlayer(
+                    player,
+                    activePlayers: activePlayers,
+                    processes: Self.audioProcessSnapshots(snapshots),
+                    deviceID: deviceID
+                )
+            },
+            currentQueryGeneration: { [weak self] in
+                self?.arbitrationTracker.queryGeneration ?? 0
+            },
+            isQueryResultValid: { [weak self] queryGeneration in
+                self?.arbitrationTracker.isQueryResultValid(queryGen: queryGeneration) ?? false
+            },
+            isExpectedTrackCurrent: { [weak self] in
+                self?.isExpectedTrackCurrent(expectedTrack, generation: generation) ?? false
+            },
+            controlledDeviceID: { [weak self] in
+                self?.controlledOutputDevice?.id
+            },
+            resolvePlaybackStatus: { [weak self] player, activeProcessIDs, hasOtherAudioSource, completion in
+                guard let self else {
+                    completion(.unknown)
                     return
                 }
-
-                lock.lock()
-                let discoveredTrackID = discoveredAppleMusicTrackID
-                lock.unlock()
-                if now <= deadline,
-                   phase == .verifyTargetAfterPeers,
-                   let discoveredTrackID {
-                    self.pendingFormatWriteCheck = nil
-                    self.handleDiscoveredAppleMusicTrackIdentifier(discoveredTrackID, expectedTrack: expectedTrack)
+                self.playerPlaybackResolver.resolvePlaybackStatus(
+                    for: player,
+                    activeProcessIDs: activeProcessIDs,
+                    latestRecord: self.latestPlayerRecords[player],
+                    hasOtherAudioSource: hasOtherAudioSource,
+                    requiresLiveEvidence: true
+                ) { status in
+                    completion(Self.coordinatorPlaybackStatus(status))
+                }
+            },
+            resolveDirectTrackPlaybackStatus: { [weak self] player, activeProcessIDs, expectedTrackID, expectedSampleRate, matchMode, onDiscovered, completion in
+                guard let self else {
+                    completion(.unknown)
                     return
                 }
-
-                self.resolvedPlaybackStatuses[bundleID] = now <= deadline ? targetStatus : .unknown
+                self.playerPlaybackResolver.resolveDirectTrackPlaybackStatus(
+                    for: player,
+                    activeProcessIDs: activeProcessIDs,
+                    latestRecord: self.latestPlayerRecords[player],
+                    expectedTrackIdentifier: expectedTrackID,
+                    expectedSampleRate: expectedSampleRate,
+                    sampleRateMatchMode: Self.sampleRateMatchMode(matchMode),
+                    onDiscoveredAppleMusicTrackIdentifier: onDiscovered
+                ) { status in
+                    completion(Self.coordinatorPlaybackStatus(status))
+                }
+            },
+            onAuthorized: write,
+            onDiscoveredTrackIdentifier: { [weak self] discoveredTrackID in
+                self?.handleDiscoveredAppleMusicTrackIdentifier(discoveredTrackID, expectedTrack: expectedTrack)
+            },
+            onRejected: { [weak self] rejectedBundleID, targetStatus, hasOtherAudioSource in
+                guard let self else { return }
+                self.resolvedPlaybackStatuses[rejectedBundleID] = Self.playerPlaybackStatus(targetStatus)
                 self.arbitrationConfirmedSinglePlayer = nil
                 self.arbitrationEvaluatedAt = nil
                 self.invalidatePendingFormatWrites(
                     reason: "single-player playback could not be verified before \(hasOtherAudioSource ? "mixed-output" : "single-player") format write"
                 )
             }
+        )
+        writeConfirmationCoordinator.confirm(request, environment: environment)
+    }
+
+    private static func coordinatorProcessSnapshots(
+        _ processes: [AudioProcessSnapshot]
+    ) -> [PlaybackWriteConfirmationCoordinator.ProcessSnapshot] {
+        processes.map {
+            PlaybackWriteConfirmationCoordinator.ProcessSnapshot(
+                pid: $0.pid,
+                bundleIdentifier: $0.bundleIdentifier,
+                isRunningOutput: $0.isRunningOutput,
+                outputDeviceIDs: $0.outputDeviceIDs
+            )
         }
-        read(activePlayers, keeping: [:], phase: .initial)
+    }
+
+    private static func audioProcessSnapshots(
+        _ snapshots: [PlaybackWriteConfirmationCoordinator.ProcessSnapshot]
+    ) -> [AudioProcessSnapshot] {
+        snapshots.map {
+            AudioProcessSnapshot(
+                pid: $0.pid,
+                bundleIdentifier: $0.bundleIdentifier,
+                isRunningOutput: $0.isRunningOutput,
+                outputDeviceIDs: $0.outputDeviceIDs
+            )
+        }
+    }
+
+    private static func coordinatorPlaybackStatus(
+        _ status: PlayerPlaybackStatus
+    ) -> PlaybackWriteConfirmationCoordinator.PlaybackStatus {
+        switch status {
+        case .playing: return .playing
+        case .paused: return .paused
+        case .stopped: return .stopped
+        case .unknown: return .unknown
+        }
+    }
+
+    private static func playerPlaybackStatus(
+        _ status: PlaybackWriteConfirmationCoordinator.PlaybackStatus
+    ) -> PlayerPlaybackStatus {
+        switch status {
+        case .playing: return .playing
+        case .paused: return .paused
+        case .stopped: return .stopped
+        case .unknown: return .unknown
+        }
+    }
+
+    private static func coordinatorRateMatchMode(
+        _ mode: SampleRateMatchMode
+    ) -> PlaybackWriteConfirmationCoordinator.RateMatchMode {
+        switch mode {
+        case .ignore: return .ignore
+        case .requireExact: return .requireExact
+        case .rejectMismatchIfReported: return .rejectMismatchIfReported
+        }
+    }
+
+    private static func sampleRateMatchMode(
+        _ mode: PlaybackWriteConfirmationCoordinator.RateMatchMode
+    ) -> SampleRateMatchMode {
+        switch mode {
+        case .ignore: return .ignore
+        case .requireExact: return .requireExact
+        case .rejectMismatchIfReported: return .rejectMismatchIfReported
+        }
     }
 
     private func applyConfirmedFormat(

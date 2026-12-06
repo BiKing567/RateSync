@@ -74,7 +74,7 @@ class OutputDevices: ObservableObject {
     var arbitrationConfirmedSinglePlayer: String?
     var confirmedPlayerTrackIdentifiers: [String: String] = [:]
     var appleMusicRateBoundTrack: (generation: UInt64, trackIdentifier: String?, sampleRate: Double)?
-    var pendingFormatWriteCheck: (id: UUID, generation: UInt64, sampleRate: Double, bitDepth: Int?)?
+    let writeConfirmationCoordinator = PlaybackWriteConfirmationCoordinator()
     var pendingDirectFormatWrite: (id: UUID, work: DispatchWorkItem)?
     private var hasStarted = false
     let appleMusicAtmosProbeQueue = DispatchQueue(
@@ -576,7 +576,7 @@ class OutputDevices: ObservableObject {
         cancelPendingDirectFormatWrite()
         currentTrackGeneration &+= 1
         pendingCandidate = nil
-        pendingFormatWriteCheck = nil
+        writeConfirmationCoordinator.invalidate()
         RateSyncLog.switching.info("[PlaybackAuthority] invalidated pending format writes: \(reason, privacy: .public)")
     }
 

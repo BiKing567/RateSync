@@ -368,7 +368,7 @@ extension OutputDevices {
                     } else if let trackID = identity.playerTrackID,
                               knownID == nil,
                               self.pendingCandidate == nil,
-                              self.pendingFormatWriteCheck == nil,
+                              !self.writeConfirmationCoordinator.isCheckPending,
                               self.confirmedPlayerFormats[player] == nil {
                         if player == PlayerProfile.appleMusic.bundleIdentifier && identity.sampleRate == nil {
                             self.resetAppleMusicFormatEvidence(minimumLogDate: .some(evaluatedAt))

@@ -39,7 +39,7 @@ extension OutputDevices {
             self.cancelPendingDirectFormatWrite()
             self.currentTrackGeneration &+= 1
             self.pendingCandidate = nil
-            self.pendingFormatWriteCheck = nil
+            self.writeConfirmationCoordinator.invalidate()
             self.arbitrationTracker.resetConflict()
             self.setMultiPlayerConflictActive(false)
             self.isArbitrationPending = false
