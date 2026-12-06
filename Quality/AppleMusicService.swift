@@ -55,15 +55,67 @@ final class AppleMusicService {
     )
     private static let allowedPresets = Set(genrePresetGroups.map(\.preset))
 
+    private static let playbackStateScriptSource = """
+    if application "Music" is not running then return "not playing"
+    tell application "Music"
+        if player state is playing then
+            set sep to character id 31
+            set idBefore to ""
+            try
+                set rawBefore to persistent ID of current track
+                if rawBefore is not missing value then set idBefore to (rawBefore as string)
+            end try
+            set rateText to "missing value"
+            try
+                set currentRate to sample rate of current track
+                if currentRate is not missing value then set rateText to (currentRate as string)
+            end try
+            set trackName to ""
+            try
+                set rawName to name of current track
+                if rawName is not missing value then set trackName to (rawName as string)
+            end try
+            set trackArtist to ""
+            try
+                set rawArtist to artist of current track
+                if rawArtist is not missing value then set trackArtist to (rawArtist as string)
+            end try
+            set trackAlbum to ""
+            try
+                set rawAlbum to album of current track
+                if rawAlbum is not missing value then set trackAlbum to (rawAlbum as string)
+            end try
+            set idAfter to ""
+            try
+                set rawAfter to persistent ID of current track
+                if rawAfter is not missing value then set idAfter to (rawAfter as string)
+            end try
+            if idBefore is not idAfter then return "changing"
+            return "playing" & sep & rateText & sep & idBefore & sep & trackName & sep & trackArtist & sep & trackAlbum
+        end if
+        return "not playing"
+    end tell
+    """
+    private static let currentGenreScriptSource = """
+    if application "Music" is not running then return ""
+    tell application "Music"
+        if player state is playing then
+            return (genre of current track)
+        end if
+        return ""
+    end tell
+    """
+
     private var lastAppliedEQPreset: String?
     private let eqLock = NSLock()
     private let scriptCacheLock = NSLock()
     private var compiledScripts: [String: NSAppleScript] = [:]
+    private var scriptExecutionLocks: [String: NSLock] = [:]
     private let playbackQueue = DispatchQueue(label: "AppleMusicService.playback", qos: .userInitiated)
     private var cachedPlaybackState: (result: PlaybackStateReadResult, date: Date)?
 
     var isRunning: Bool {
-        NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == PlayerProfile.appleMusic.bundleIdentifier }
+        NSRunningApplication.runningApplications(withBundleIdentifier: PlayerProfile.appleMusic.bundleIdentifier).isEmpty == false
     }
 
     func fetchPlaybackState(allowCached: Bool = true, completion: @escaping (PlaybackState?) -> Void) {
@@ -118,47 +170,8 @@ final class AppleMusicService {
     }
 
     private func readPlaybackState() -> PlaybackStateReadResult {
-        let script = """
-        tell application "Music"
-            if player state is playing then
-                set sep to character id 31
-                set idBefore to ""
-                try
-                    set rawBefore to persistent ID of current track
-                    if rawBefore is not missing value then set idBefore to (rawBefore as string)
-                end try
-                set rateText to "missing value"
-                try
-                    set currentRate to sample rate of current track
-                    if currentRate is not missing value then set rateText to (currentRate as string)
-                end try
-                set trackName to ""
-                try
-                    set rawName to name of current track
-                    if rawName is not missing value then set trackName to (rawName as string)
-                end try
-                set trackArtist to ""
-                try
-                    set rawArtist to artist of current track
-                    if rawArtist is not missing value then set trackArtist to (rawArtist as string)
-                end try
-                set trackAlbum to ""
-                try
-                    set rawAlbum to album of current track
-                    if rawAlbum is not missing value then set trackAlbum to (rawAlbum as string)
-                end try
-                set idAfter to ""
-                try
-                    set rawAfter to persistent ID of current track
-                    if rawAfter is not missing value then set idAfter to (rawAfter as string)
-                end try
-                if idBefore is not idAfter then return "changing"
-                return "playing" & sep & rateText & sep & idBefore & sep & trackName & sep & trackArtist & sep & trackAlbum
-            end if
-            return "not playing"
-        end tell
-        """
-        guard let output = execute(script, logPrefix: "[AM state]") else { return .unavailable }
+        guard isRunning else { return .notPlaying }
+        guard let output = execute(Self.playbackStateScriptSource, logPrefix: "[AM state]") else { return .unavailable }
         return Self.parsePlaybackStateOutput(output)
     }
 
@@ -201,15 +214,8 @@ final class AppleMusicService {
     }
 
     private func currentGenre() -> String? {
-        let script = """
-        tell application "Music"
-            if player state is playing then
-                return (genre of current track)
-            end if
-            return ""
-        end tell
-        """
-        guard let output = execute(script, logPrefix: "[AM genre]"),
+        guard isRunning else { return nil }
+        guard let output = execute(Self.currentGenreScriptSource, logPrefix: "[AM genre]"),
               !output.isEmpty, output != "missing value" else { return nil }
         return output
     }
@@ -219,9 +225,11 @@ final class AppleMusicService {
             RateSyncLog.switching.error("[EQ] rejected non-allowlisted preset \(preset, privacy: .public)")
             return
         }
+        guard isRunning else { return }
         RateSyncLog.switching.info("[EQ] accessibility trusted: \(AXIsProcessTrusted(), privacy: .public)")
         let previousFrontmost = NSWorkspace.shared.frontmostApplication
         let script = """
+        if application "Music" is not running then return
         tell application "Music" to activate
         delay 0.3
         tell application "System Events"
@@ -259,9 +267,16 @@ final class AppleMusicService {
     }
 
     private func execute(_ source: String, logPrefix: String) -> String? {
-        scriptCacheLock.withLock {
+        let executionLock = scriptCacheLock.withLock {
+            if let existing = scriptExecutionLocks[source] { return existing }
+            let lock = NSLock()
+            scriptExecutionLocks[source] = lock
+            return lock
+        }
+
+        return executionLock.withLock {
             let appleScript: NSAppleScript
-            if let cached = compiledScripts[source] {
+            if let cached = scriptCacheLock.withLock({ compiledScripts[source] }) {
                 appleScript = cached
             } else {
                 guard let compiled = NSAppleScript(source: source) else { return nil }
@@ -272,13 +287,13 @@ final class AppleMusicService {
                     }
                     return nil
                 }
-                compiledScripts[source] = compiled
+                scriptCacheLock.withLock { compiledScripts[source] = compiled }
                 appleScript = compiled
             }
             var error: NSDictionary?
             let output = appleScript.executeAndReturnError(&error).stringValue
             if let error {
-                compiledScripts.removeValue(forKey: source)
+                _ = scriptCacheLock.withLock { compiledScripts.removeValue(forKey: source) }
                 RateSyncLog.switching.info("\(logPrefix) error: \(String(describing: error), privacy: .public)")
             }
             return output

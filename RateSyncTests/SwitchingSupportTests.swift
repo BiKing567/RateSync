@@ -3635,4 +3635,79 @@ final class SwitchingSupportTests: XCTestCase {
         XCTAssertFalse(SystemAccessPolicy.shouldQueryOSLog(isOSLogAvailable: true, consecutiveStoreFailures: 3, maxConsecutiveFailures: 3))
     }
 
+    func testSystemAccessPolicyAllowsTransientOSLogRecoveryAfterCooldownWhenGrantedAtLaunch() {
+        let firstLatchTime = Date(timeIntervalSince1970: 1_000)
+
+        XCTAssertFalse(
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: false,
+                consecutiveStoreFailures: 2,
+                osLogGrantedAtLaunch: true,
+                lastFailureAt: firstLatchTime,
+                now: firstLatchTime.addingTimeInterval(44.9)
+            ),
+            "Transient failures must remain suppressed until the 45s recovery cooldown elapses."
+        )
+        XCTAssertTrue(
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: false,
+                consecutiveStoreFailures: 2,
+                osLogGrantedAtLaunch: true,
+                lastFailureAt: firstLatchTime,
+                now: firstLatchTime.addingTimeInterval(45.0)
+            ),
+            "OSLog granted at launch must allow a recovery probe once the 45s cooldown elapses."
+        )
+
+        let secondFailureTime = firstLatchTime.addingTimeInterval(45.0)
+        XCTAssertFalse(
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: false,
+                consecutiveStoreFailures: 3,
+                osLogGrantedAtLaunch: true,
+                lastFailureAt: secondFailureTime,
+                now: secondFailureTime.addingTimeInterval(1.0)
+            ),
+            "A failed recovery probe must reset the 45s cooldown window."
+        )
+        XCTAssertTrue(
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: false,
+                consecutiveStoreFailures: 3,
+                osLogGrantedAtLaunch: true,
+                lastFailureAt: secondFailureTime,
+                now: secondFailureTime.addingTimeInterval(45.0)
+            )
+        )
+    }
+
+    func testSystemAccessPolicyKeepsOSLogDisabledWhenNotGrantedAtLaunch() {
+        let failureTime = Date(timeIntervalSince1970: 1_000)
+
+        XCTAssertFalse(
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: false,
+                consecutiveStoreFailures: 0,
+                osLogGrantedAtLaunch: false
+            )
+        )
+        XCTAssertFalse(
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: false,
+                consecutiveStoreFailures: 2,
+                osLogGrantedAtLaunch: false,
+                lastFailureAt: failureTime,
+                now: failureTime.addingTimeInterval(120.0)
+            ),
+            "OSLog denied at launch must remain disabled even after the recovery cooldown."
+        )
+        XCTAssertFalse(
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: true,
+                consecutiveStoreFailures: 0,
+                osLogGrantedAtLaunch: false
+            )
+        )
+    }
+
 }

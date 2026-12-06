@@ -1545,8 +1545,26 @@ enum SystemAccessPolicy {
         }
     }
 
-    static func shouldQueryOSLog(isOSLogAvailable: Bool, consecutiveStoreFailures: Int, maxConsecutiveFailures: Int = 2) -> Bool {
-        isOSLogAvailable && consecutiveStoreFailures < maxConsecutiveFailures
+    static func shouldQueryOSLog(
+        isOSLogAvailable: Bool,
+        consecutiveStoreFailures: Int,
+        maxConsecutiveFailures: Int = 2,
+        osLogGrantedAtLaunch: Bool = true,
+        lastFailureAt: Date? = nil,
+        now: Date = Date(),
+        recoveryCooldown: TimeInterval = 45
+    ) -> Bool {
+        guard osLogGrantedAtLaunch else { return false }
+        if isOSLogAvailable && consecutiveStoreFailures < maxConsecutiveFailures {
+            return true
+        }
+        guard consecutiveStoreFailures >= maxConsecutiveFailures,
+              let lastFailureAt,
+              recoveryCooldown.isFinite,
+              recoveryCooldown >= 0 else {
+            return false
+        }
+        return now.timeIntervalSince(lastFailureAt) >= recoveryCooldown
     }
 }
 

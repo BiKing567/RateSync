@@ -93,13 +93,9 @@ final class CoreAudioProcessMonitor: AudioProcessMonitoring {
 
         // Idle audio clients have no active output devices needed by arbitration;
         // skipping device queries cuts 2-4 HAL IPC calls for most processes.
-        var devices: [AudioObjectID] = []
-        if isRunning {
-            let outputDevices = CoreAudioHAL.objectIDs(pidObj, selector: kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput) ?? []
-            devices = outputDevices.isEmpty
-                ? (CoreAudioHAL.objectIDs(pidObj, selector: kAudioProcessPropertyDevices) ?? [])
-                : outputDevices
-        }
+        let devices: [AudioObjectID] = isRunning
+            ? (CoreAudioHAL.objectIDs(pidObj, selector: kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput) ?? [])
+            : []
         return AudioProcessSnapshot(pid: metadata.pid, bundleIdentifier: metadata.bundleIdentifier, isRunningOutput: isRunning, outputDeviceIDs: devices)
     }
 
@@ -470,50 +466,55 @@ final class PlayerPlaybackStatusResolver {
         }
     }
 
+    private static let spotifyPlaybackScriptSource = """
+    if application "Spotify" is not running then return ""
+    tell application "Spotify"
+        set sep to character id 31
+        if player state is playing then
+            set idBefore to ""
+            try
+                set rawBefore to id of current track
+                if rawBefore is not missing value then set idBefore to (rawBefore as string)
+            end try
+            set trackName to ""
+            try
+                set rawName to name of current track
+                if rawName is not missing value then set trackName to (rawName as string)
+            end try
+            set trackArtist to ""
+            try
+                set rawArtist to artist of current track
+                if rawArtist is not missing value then set trackArtist to (rawArtist as string)
+            end try
+            set trackAlbum to ""
+            try
+                set rawAlbum to album of current track
+                if rawAlbum is not missing value then set trackAlbum to (rawAlbum as string)
+            end try
+            set idAfter to ""
+            try
+                set rawAfter to id of current track
+                if rawAfter is not missing value then set idAfter to (rawAfter as string)
+            end try
+            if idBefore is not idAfter then return "changing"
+            return "playing" & sep & idBefore & sep & trackName & sep & trackArtist & sep & trackAlbum
+        else if player state is stopped then
+            return "stopped"
+        else
+            return "paused"
+        end if
+    end tell
+    """
+
     private func querySpotifyPlaybackState() -> SpotifyPlaybackState? {
-        let script = """
-        tell application "Spotify"
-            set sep to character id 31
-            if player state is playing then
-                set idBefore to ""
-                try
-                    set rawBefore to id of current track
-                    if rawBefore is not missing value then set idBefore to (rawBefore as string)
-                end try
-                set trackName to ""
-                try
-                    set rawName to name of current track
-                    if rawName is not missing value then set trackName to (rawName as string)
-                end try
-                set trackArtist to ""
-                try
-                    set rawArtist to artist of current track
-                    if rawArtist is not missing value then set trackArtist to (rawArtist as string)
-                end try
-                set trackAlbum to ""
-                try
-                    set rawAlbum to album of current track
-                    if rawAlbum is not missing value then set trackAlbum to (rawAlbum as string)
-                end try
-                set idAfter to ""
-                try
-                    set rawAfter to id of current track
-                    if rawAfter is not missing value then set idAfter to (rawAfter as string)
-                end try
-                if idBefore is not idAfter then return "changing"
-                return "playing" & sep & idBefore & sep & trackName & sep & trackArtist & sep & trackAlbum
-            else if player state is stopped then
-                return "stopped"
-            else
-                return "paused"
-            end if
-        end tell
-        """
+        guard !NSRunningApplication.runningApplications(withBundleIdentifier: PlayerProfile.spotify.bundleIdentifier).isEmpty else {
+            return nil
+        }
         let appleScript: NSAppleScript
         if let cached = compiledSpotifyPlaybackScript {
             appleScript = cached
         } else {
-            guard let compiled = NSAppleScript(source: script) else { return nil }
+            guard let compiled = NSAppleScript(source: Self.spotifyPlaybackScriptSource) else { return nil }
             var compileError: NSDictionary?
             guard compiled.compileAndReturnError(&compileError) else { return nil }
             compiledSpotifyPlaybackScript = compiled

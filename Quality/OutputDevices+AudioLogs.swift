@@ -11,14 +11,25 @@ import OSLog
 extension OutputDevices {
     func canQueryOSLog() -> Bool {
         osLogAccessLock.withLock {
-            SystemAccessPolicy.shouldQueryOSLog(isOSLogAvailable: isOSLogAvailableOnProcessQueue, consecutiveStoreFailures: consecutiveOSLogFailures)
+            SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: isOSLogAvailableOnProcessQueue,
+                consecutiveStoreFailures: consecutiveOSLogFailures,
+                osLogGrantedAtLaunch: osLogGrantedAtLaunch,
+                lastFailureAt: lastOSLogFailureAt
+            )
         }
     }
 
     private func recordOSLogQueryFailure() {
         let latchedUnavailable: Int? = osLogAccessLock.withLock {
             consecutiveOSLogFailures += 1
-            let canContinue = SystemAccessPolicy.shouldQueryOSLog(isOSLogAvailable: isOSLogAvailableOnProcessQueue, consecutiveStoreFailures: consecutiveOSLogFailures)
+            lastOSLogFailureAt = Date()
+            let canContinue = SystemAccessPolicy.shouldQueryOSLog(
+                isOSLogAvailable: isOSLogAvailableOnProcessQueue,
+                consecutiveStoreFailures: consecutiveOSLogFailures,
+                osLogGrantedAtLaunch: osLogGrantedAtLaunch,
+                lastFailureAt: lastOSLogFailureAt
+            )
             guard !canContinue && isOSLogAvailableOnProcessQueue else { return nil }
             isOSLogAvailableOnProcessQueue = false
             return consecutiveOSLogFailures
@@ -38,7 +49,17 @@ extension OutputDevices {
         do {
             let entryTypes: [EntryType] = process == PlayerProfile.appleMusic.processName ? [.coreAudio, .appleMusic] : [.coreAudio]
             let logs = try Console.getRecentEntries(types: entryTypes, process: process, durationSeconds: durationSeconds)
-            osLogAccessLock.withLock { consecutiveOSLogFailures = 0 }
+            let restoredAvailability = osLogAccessLock.withLock {
+                let wasUnavailable = !isOSLogAvailableOnProcessQueue
+                consecutiveOSLogFailures = 0
+                lastOSLogFailureAt = nil
+                isOSLogAvailableOnProcessQueue = true
+                return wasUnavailable
+            }
+            if restoredAvailability {
+                RateSyncLog.switching.info("[SystemAccess] OSLog store recovered; restoring normal mode")
+                publishOnMain(\.isOSLogAvailable, true)
+            }
             let allStats = parser(logs)
             let statsSummary = allStats.map { "\($0.sampleRate)Hz/\($0.bitDepth.map { "\($0)bit" } ?? "nil")" }.joined(separator: ", ")
             RateSyncLog.switching.info("[getAllStats] count=\(allStats.count, privacy: .public) [\(statsSummary, privacy: .public)]")
@@ -114,7 +135,7 @@ extension OutputDevices {
         let bundleID = Self.resolveBundleIdentifier(track: targetTrack)
         let presetRate = Self.presetSampleRate(for: bundleID)
         let hasMRDepth = TrackFormatResolutionPolicy.validBitDepth(probeBitDepth) != nil || cachedBitDepthEvidence?.source == .mediaRemoteReport
-        let shouldQueryLogs = osLogAccessLock.withLock { isOSLogAvailableOnProcessQueue }
+        let shouldQueryLogs = canQueryOSLog()
             && formatProbeBudget.shouldProbeLogs(
                 hasPresetSampleRate: presetRate != nil, hasMediaRemoteBitDepth: hasMRDepth,
                 enableBitDepthDetection: isBitDepthDetectionEnabledOnProcessQueue, now: now
