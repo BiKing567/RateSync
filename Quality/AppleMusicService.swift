@@ -8,7 +8,6 @@ import AppKit
 import OSLog
 
 /// Encapsulates Apple Music's AppleScript and UI-automation integration.
-/// OutputDevices only decides when this service should be consulted.
 final class AppleMusicService {
     struct PlaybackState: Equatable {
         let isPlaying: Bool
@@ -19,12 +18,8 @@ final class AppleMusicService {
         let album: String?
 
         init(
-            isPlaying: Bool,
-            sampleRate: Double?,
-            trackIdentifier: String? = nil,
-            title: String? = nil,
-            artist: String? = nil,
-            album: String? = nil
+            isPlaying: Bool, sampleRate: Double?, trackIdentifier: String? = nil,
+            title: String? = nil, artist: String? = nil, album: String? = nil
         ) {
             self.isPlaying = isPlaying
             self.sampleRate = sampleRate
@@ -37,18 +32,38 @@ final class AppleMusicService {
 
     typealias PlaybackStateReadResult = AppleMusicPlaybackStateReadResult
 
+    private static let playbackCacheTTL: TimeInterval = 0.25
+    private static let genrePresetGroups: [(preset: String, genres: [String])] = [
+        ("摇滚乐", ["摇滚", "摇滚乐", "rock", "alternative", "punk", "metal", "hard rock", "j-rock", "jrock", "日语摇滚", "日本摇滚"]),
+        ("流行乐", ["流行", "流行乐", "pop", "mandopop", "c-pop", "k-pop", "cpop", "kpop", "synthpop",
+                  "j-pop", "jpop", "japanese pop", "japanese", "日语流行", "日本流行", "日语", "日本",
+                  "anime", "动漫", "动画", "j-pop/anime", "city pop"]),
+        ("古典", ["古典", "classical", "opera", "orchestra", "chamber", "symphony"]),
+        ("爵士乐", ["爵士", "爵士乐", "jazz", "swing", "blues", "bebop"]),
+        ("嘻哈音乐", ["嘻哈", "嘻哈音乐", "说唱", "rap", "hip hop", "hip-hop", "hiphop", "trap", "grime"]),
+        ("电子乐", ["电子", "电子乐", "electronic", "edm", "techno", "house", "trance", "dubstep", "ambient", "chillout"]),
+        ("舞曲", ["舞曲", "dance", "disco", "club"]),
+        ("原声", ["民谣", "原声", "acoustic", "folk", "country", "indie folk", "民乐"]),
+        ("R&B", ["r&b", "rnb", "soul", "funk", "neo soul"]),
+        ("钢琴曲", ["钢琴", "piano", "instrumental", "new age", "solo piano", "纯音乐", "轻音乐"]),
+        ("诵读音乐", ["诵读", "spoken word", "audiobook", "podcast", "有声书", "播客"]),
+        ("拉丁音乐", ["拉丁", "latin", "salsa", "reggaeton", "bossa nova"]),
+        ("平缓", ["休闲", "lounge", "easy listening", "chill", "lo-fi", "lofi", "氛围", "演歌", "enka"]),
+    ]
+    private static let genreToPreset: [String: String] = Dictionary(
+        uniqueKeysWithValues: genrePresetGroups.flatMap { group in group.genres.map { ($0, group.preset) } }
+    )
+    private static let allowedPresets = Set(genrePresetGroups.map(\.preset))
+
     private var lastAppliedEQPreset: String?
     private let eqLock = NSLock()
     private let scriptCacheLock = NSLock()
     private var compiledScripts: [String: NSAppleScript] = [:]
     private let playbackQueue = DispatchQueue(label: "AppleMusicService.playback", qos: .userInitiated)
     private var cachedPlaybackState: (result: PlaybackStateReadResult, date: Date)?
-    private static let playbackCacheTTL: TimeInterval = 0.25
 
     var isRunning: Bool {
-        NSWorkspace.shared.runningApplications.contains {
-            $0.bundleIdentifier == PlayerProfile.appleMusic.bundleIdentifier
-        }
+        NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == PlayerProfile.appleMusic.bundleIdentifier }
     }
 
     func fetchPlaybackState(allowCached: Bool = true, completion: @escaping (PlaybackState?) -> Void) {
@@ -58,9 +73,6 @@ final class AppleMusicService {
         }
     }
 
-    /// Reads Apple Music's current track sample rate along with playback metadata
-    /// and persistent track identifier, bracketing the identifier read before and
-    /// after property access so mid-query track transitions return `.unavailable`.
     func fetchCurrentTrackState(completion: @escaping (AppleMusicSampleRateQueryResult, PlaybackState?) -> Void) {
         playbackQueue.async { [weak self] in
             guard let self else { return }
@@ -69,44 +81,29 @@ final class AppleMusicService {
         }
     }
 
+    /// Queue ordering makes invalidation precede any request enqueued after a track change.
+    func invalidatePlaybackStateCache() {
+        playbackQueue.async { [weak self] in
+            self?.cachedPlaybackState = nil
+        }
+    }
+
     private static func playbackState(from result: PlaybackStateReadResult) -> PlaybackState? {
         switch result {
-        case .playing(let sampleRate, let trackIdentifier, let title, let artist, let album):
-            return PlaybackState(
-                isPlaying: true,
-                sampleRate: sampleRate,
-                trackIdentifier: trackIdentifier,
-                title: title,
-                artist: artist,
-                album: album
-            )
+        case .playing(let rate, let trackID, let title, let artist, let album):
+            PlaybackState(isPlaying: true, sampleRate: rate, trackIdentifier: trackID, title: title, artist: artist, album: album)
         case .notPlaying:
-            return PlaybackState(isPlaying: false, sampleRate: nil)
+            PlaybackState(isPlaying: false, sampleRate: nil)
         case .unavailable:
-            return nil
+            nil
         }
     }
 
     private static func sampleRateQueryResult(from result: PlaybackStateReadResult) -> AppleMusicSampleRateQueryResult {
         switch result {
-        case .playing(let sampleRate, _, _, _, _):
-            if let sampleRate {
-                return .sampleRate(sampleRate)
-            }
-            return .missingValue
-        case .notPlaying:
-            return .notPlaying
-        case .unavailable:
-            return .unavailable
-        }
-    }
-
-    /// Prevents a cached response from the previous track from being reused by
-    /// the next sample-rate request. Queue ordering makes invalidation precede
-    /// any request enqueued after a MediaRemote track-change event.
-    func invalidatePlaybackStateCache() {
-        playbackQueue.async { [weak self] in
-            self?.cachedPlaybackState = nil
+        case .playing(let sampleRate, _, _, _, _): sampleRate.map { .sampleRate($0) } ?? .missingValue
+        case .notPlaying: .notPlaying
+        case .unavailable: .unavailable
         }
     }
 
@@ -115,7 +112,6 @@ final class AppleMusicService {
            Date().timeIntervalSince(cachedPlaybackState.date) < Self.playbackCacheTTL {
             return cachedPlaybackState.result
         }
-
         let result = readPlaybackState()
         cachedPlaybackState = (result, Date())
         return result
@@ -175,81 +171,33 @@ final class AppleMusicService {
     }
 
     func applyEQIfNeeded(isEnabled: Bool, isCurrentSource: Bool) {
-        guard isEnabled else {
-            RateSyncLog.switching.info("[EQ] skipped: switch off")
-            return
-        }
-        guard isCurrentSource else {
-            RateSyncLog.switching.info("[EQ] skipped: source is not Apple Music")
-            return
-        }
-        guard isRunning else {
-            RateSyncLog.switching.info("[EQ] skipped: Music is not running")
-            return
-        }
-        guard let genre = currentGenre() else {
-            RateSyncLog.switching.info("[EQ] skipped: no genre")
-            return
-        }
+        guard isEnabled else { RateSyncLog.switching.info("[EQ] skipped: switch off"); return }
+        guard isCurrentSource else { RateSyncLog.switching.info("[EQ] skipped: source is not Apple Music"); return }
+        guard isRunning else { RateSyncLog.switching.info("[EQ] skipped: Music is not running"); return }
+        guard let genre = currentGenre() else { RateSyncLog.switching.info("[EQ] skipped: no genre"); return }
         guard let preset = Self.eqPreset(forGenre: genre) else {
             RateSyncLog.switching.info("[EQ] skipped: genre \(genre, privacy: .public) maps to no preset")
             return
         }
 
-        eqLock.lock()
-        let unchanged = preset == lastAppliedEQPreset
-        if !unchanged {
+        let unchanged = eqLock.withLock {
+            if preset == lastAppliedEQPreset { return true }
             lastAppliedEQPreset = preset
+            return false
         }
-        eqLock.unlock()
-
         guard !unchanged else {
             RateSyncLog.switching.info("[EQ] skipped: preset \(preset, privacy: .public) already applied")
             return
         }
         RateSyncLog.switching.info("[EQ] genre \(genre, privacy: .public) -> preset \(preset, privacy: .public)")
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
-            setEQ(preset)
-        }
+        DispatchQueue.global(qos: .userInitiated).async { [self] in setEQ(preset) }
     }
 
     /// Maps a genre to a hardcoded, localized Apple Music EQ preset.
-    /// Genre metadata is untrusted and is never interpolated into a script.
     static func eqPreset(forGenre genre: String?) -> String? {
-        guard let genre else { return nil }
-        let normalized = genre.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch normalized {
-        case "摇滚", "摇滚乐", "rock", "alternative", "punk", "metal", "hard rock", "j-rock", "jrock", "日语摇滚", "日本摇滚":
-            return "摇滚乐"
-        case "流行", "流行乐", "pop", "mandopop", "c-pop", "k-pop", "cpop", "kpop", "synthpop",
-             "j-pop", "jpop", "japanese pop", "japanese", "日语流行", "日本流行", "日语", "日本",
-             "anime", "动漫", "动画", "j-pop/anime", "city pop":
-            return "流行乐"
-        case "古典", "classical", "opera", "orchestra", "chamber", "symphony":
-            return "古典"
-        case "爵士", "爵士乐", "jazz", "swing", "blues", "bebop":
-            return "爵士乐"
-        case "嘻哈", "嘻哈音乐", "说唱", "rap", "hip hop", "hip-hop", "hiphop", "trap", "grime":
-            return "嘻哈音乐"
-        case "电子", "电子乐", "electronic", "edm", "techno", "house", "trance", "dubstep", "ambient", "chillout":
-            return "电子乐"
-        case "舞曲", "dance", "disco", "club":
-            return "舞曲"
-        case "民谣", "原声", "acoustic", "folk", "country", "indie folk", "民乐":
-            return "原声"
-        case "r&b", "rnb", "soul", "funk", "neo soul":
-            return "R&B"
-        case "钢琴", "piano", "instrumental", "new age", "solo piano", "纯音乐", "轻音乐":
-            return "钢琴曲"
-        case "诵读", "spoken word", "audiobook", "podcast", "有声书", "播客":
-            return "诵读音乐"
-        case "拉丁", "latin", "salsa", "reggaeton", "bossa nova":
-            return "拉丁音乐"
-        case "休闲", "lounge", "easy listening", "chill", "lo-fi", "lofi", "氛围", "演歌", "enka":
-            return "平缓"
-        default:
-            return nil
-        }
+        guard let normalized = genre?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else { return nil }
+        return genreToPreset[normalized]
     }
 
     private func currentGenre() -> String? {
@@ -261,22 +209,16 @@ final class AppleMusicService {
             return ""
         end tell
         """
-        guard let output = execute(script, logPrefix: "[AM genre]") else { return nil }
-        guard !output.isEmpty, output != "missing value" else { return nil }
+        guard let output = execute(script, logPrefix: "[AM genre]"),
+              !output.isEmpty, output != "missing value" else { return nil }
         return output
     }
 
-    /// Switches Apple Music's EQ through System Events UI automation.
     private func setEQ(_ preset: String) {
-        let allowedPresets: Set<String> = [
-            "摇滚乐", "流行乐", "古典", "爵士乐", "嘻哈音乐", "电子乐", "舞曲",
-            "原声", "R&B", "钢琴曲", "诵读音乐", "拉丁音乐", "平缓"
-        ]
-        guard allowedPresets.contains(preset) else {
+        guard Self.allowedPresets.contains(preset) else {
             RateSyncLog.switching.error("[EQ] rejected non-allowlisted preset \(preset, privacy: .public)")
             return
         }
-
         RateSyncLog.switching.info("[EQ] accessibility trusted: \(AXIsProcessTrusted(), privacy: .public)")
         let previousFrontmost = NSWorkspace.shared.frontmostApplication
         let script = """
@@ -312,38 +254,34 @@ final class AppleMusicService {
             RateSyncLog.switching.info("[EQ] failed: \(String(describing: error), privacy: .public)")
         }
         if let previousFrontmost {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                previousFrontmost.activate()
-            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { previousFrontmost.activate() }
         }
     }
 
     private func execute(_ source: String, logPrefix: String) -> String? {
-        scriptCacheLock.lock()
-        defer { scriptCacheLock.unlock() }
-
-        let appleScript: NSAppleScript
-        if let cached = compiledScripts[source] {
-            appleScript = cached
-        } else {
-            guard let compiled = NSAppleScript(source: source) else { return nil }
-            var compileError: NSDictionary?
-            guard compiled.compileAndReturnError(&compileError) else {
-                if let compileError {
-                    RateSyncLog.switching.info("\(logPrefix) compile error: \(String(describing: compileError), privacy: .public)")
+        scriptCacheLock.withLock {
+            let appleScript: NSAppleScript
+            if let cached = compiledScripts[source] {
+                appleScript = cached
+            } else {
+                guard let compiled = NSAppleScript(source: source) else { return nil }
+                var compileError: NSDictionary?
+                guard compiled.compileAndReturnError(&compileError) else {
+                    if let compileError {
+                        RateSyncLog.switching.info("\(logPrefix) compile error: \(String(describing: compileError), privacy: .public)")
+                    }
+                    return nil
                 }
-                return nil
+                compiledScripts[source] = compiled
+                appleScript = compiled
             }
-            compiledScripts[source] = compiled
-            appleScript = compiled
+            var error: NSDictionary?
+            let output = appleScript.executeAndReturnError(&error).stringValue
+            if let error {
+                compiledScripts.removeValue(forKey: source)
+                RateSyncLog.switching.info("\(logPrefix) error: \(String(describing: error), privacy: .public)")
+            }
+            return output
         }
-
-        var error: NSDictionary?
-        let output = appleScript.executeAndReturnError(&error).stringValue
-        if let error {
-            compiledScripts.removeValue(forKey: source)
-            RateSyncLog.switching.info("\(logPrefix) error: \(String(describing: error), privacy: .public)")
-        }
-        return output
     }
 }

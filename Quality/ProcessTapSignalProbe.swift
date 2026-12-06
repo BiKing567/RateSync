@@ -48,13 +48,9 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         var completions: [(SignalProbeVerdict) -> Void]
 
         init(
-            key: CacheKey,
-            processObjectIDs: [AudioObjectID],
-            token: InvalidationToken,
-            session: ProcessTapSession,
-            timer: DispatchSourceTimer,
-            startUptime: TimeInterval,
-            deadlineUptime: TimeInterval,
+            key: CacheKey, processObjectIDs: [AudioObjectID], token: InvalidationToken,
+            session: ProcessTapSession, timer: DispatchSourceTimer,
+            startUptime: TimeInterval, deadlineUptime: TimeInterval,
             completions: [(SignalProbeVerdict) -> Void]
         ) {
             self.key = key
@@ -64,18 +60,12 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
             self.timer = timer
             self.previousUptime = startUptime
             self.deadlineUptime = deadlineUptime
-            self.signal = SustainedSignal(
-                sampleRate: session.sampleRate,
-                minimumRun: ProcessTapSignalProbe.sustainedRunMinimum
-            )
+            self.signal = SustainedSignal(sampleRate: session.sampleRate, minimumRun: ProcessTapSignalProbe.sustainedRunMinimum)
             self.completions = completions
         }
     }
 
-    private let probeQueue = DispatchQueue(
-        label: "com.biking.RateSync.processTapSignalProbe",
-        qos: .userInitiated
-    )
+    private let probeQueue = DispatchQueue(label: "com.biking.RateSync.processTapSignalProbe", qos: .userInitiated)
     private let stateLock = NSLock()
     private var cache: [CacheKey: CachedVerdictEntry] = [:]
     private var tapFailureCooldownUntil: Date?
@@ -102,29 +92,19 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         activeProcessIDs: Set<pid_t>,
         now: Date
     ) -> SignalProbeVerdict? {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-
-        if let cooldownUntil = tapFailureCooldownUntil {
-            if now < cooldownUntil {
-                return .unknown
+        stateLock.withLock {
+            if let cooldownUntil = tapFailureCooldownUntil {
+                if now < cooldownUntil { return .unknown }
+                tapFailureCooldownUntil = nil
             }
-            tapFailureCooldownUntil = nil
+            let key = CacheKey(bundleIdentifier: bundleIdentifier, deviceID: deviceID, activeProcessIDs: activeProcessIDs)
+            guard let entry = cache[key] else { return nil }
+            guard now < entry.expiresAt else {
+                cache.removeValue(forKey: key)
+                return nil
+            }
+            return entry.verdict
         }
-
-        let key = CacheKey(
-            bundleIdentifier: bundleIdentifier,
-            deviceID: deviceID,
-            activeProcessIDs: activeProcessIDs
-        )
-        guard let entry = cache[key] else {
-            return nil
-        }
-        guard now < entry.expiresAt else {
-            cache.removeValue(forKey: key)
-            return nil
-        }
-        return entry.verdict
     }
 
     func probeIfNeeded(
@@ -134,165 +114,113 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         activeProcessIDs: Set<pid_t>,
         completion: @escaping (SignalProbeVerdict) -> Void
     ) {
-        let key = CacheKey(
-            bundleIdentifier: bundleIdentifier,
-            deviceID: deviceID,
-            activeProcessIDs: activeProcessIDs
-        )
-        let token = currentToken(for: deviceID)
+        let key = CacheKey(bundleIdentifier: bundleIdentifier, deviceID: deviceID, activeProcessIDs: activeProcessIDs)
+        let token = stateLock.withLock {
+            InvalidationToken(globalGeneration: globalInvalidationGeneration, deviceGeneration: deviceInvalidationGeneration[deviceID] ?? 0)
+        }
 
-        if let cached = cachedVerdict(
-            for: bundleIdentifier,
-            deviceID: deviceID,
-            activeProcessIDs: activeProcessIDs,
-            now: Date()
-        ) {
-            probeQueue.async {
-                completion(cached)
-            }
+        if let cached = cachedVerdict(for: bundleIdentifier, deviceID: deviceID, activeProcessIDs: activeProcessIDs, now: Date()) {
+            probeQueue.async { completion(cached) }
             return
         }
 
         probeQueue.async { [weak self] in
-            guard let self else {
-                completion(.unknown)
-                return
-            }
-
+            guard let self else { completion(.unknown); return }
             let now = Date()
-            if let cached = self.cachedVerdict(
-                for: bundleIdentifier,
-                deviceID: deviceID,
-                activeProcessIDs: activeProcessIDs,
-                now: now
-            ) {
+            if let cached = self.cachedVerdict(for: bundleIdentifier, deviceID: deviceID, activeProcessIDs: activeProcessIDs, now: now) {
                 completion(cached)
                 return
             }
-
-            if !self.isTokenCurrent(token, for: deviceID) {
-                completion(.unknown)
-                return
-            }
+            guard self.isTokenCurrent(token, for: deviceID) else { completion(.unknown); return }
 
             if let existing = self.activeProbe {
                 if existing.key == key {
                     existing.completions.append(completion)
                     return
                 }
-                self.cancelActiveProbe()
+                self.finishActiveProbe(verdict: .unknown, cacheTTL: nil)
+            }
+
+            let failUnknown: (Bool) -> Void = { shouldCache in
+                if shouldCache {
+                    self.storeCachedVerdict(.unknown, for: key, ttl: Self.emptyMatchCooldown, token: token, now: now)
+                }
+                completion(.unknown)
             }
 
             guard !bundleIdentifier.isEmpty,
                   deviceID != AudioObjectID(kAudioObjectUnknown),
                   !deviceUID.isEmpty,
                   !activeProcessIDs.isEmpty else {
-                if !bundleIdentifier.isEmpty, deviceID != AudioObjectID(kAudioObjectUnknown) {
-                    self.storeCachedVerdict(
-                        .unknown,
-                        for: key,
-                        ttl: Self.emptyMatchCooldown,
-                        token: token,
-                        now: now
-                    )
-                }
-                completion(.unknown)
+                failUnknown(!bundleIdentifier.isEmpty && deviceID != AudioObjectID(kAudioObjectUnknown))
                 return
             }
 
             guard Self.hasOutputStream(on: deviceID, streamIndex: Self.defaultStreamIndex) else {
                 RateSyncLog.switching.info("[ProcessTapProbe] device \(deviceID) has no output stream \(Self.defaultStreamIndex), returning unknown")
-                self.storeCachedVerdict(
-                    .unknown,
-                    for: key,
-                    ttl: Self.emptyMatchCooldown,
-                    token: token,
-                    now: now
-                )
-                completion(.unknown)
+                failUnknown(true)
                 return
             }
 
-            let processObjectIDs = Self.resolveProcessObjectIDs(
-                for: activeProcessIDs,
-                on: deviceID
-            )
+            let processObjectIDs = Self.resolveProcessObjectIDs(for: activeProcessIDs, on: deviceID)
             guard !processObjectIDs.isEmpty else {
                 RateSyncLog.switching.info("[ProcessTapProbe] no matching CoreAudio process object for \(bundleIdentifier, privacy: .public) on device \(deviceID)")
-                self.storeCachedVerdict(
-                    .unknown,
-                    for: key,
-                    ttl: Self.emptyMatchCooldown,
-                    token: token,
-                    now: now
-                )
-                completion(.unknown)
+                failUnknown(true)
                 return
             }
 
             let session: ProcessTapSession
             do {
-                session = try ProcessTapSession(
-                    processObjectIDs: processObjectIDs,
-                    deviceUID: deviceUID,
-                    streamIndex: Self.defaultStreamIndex
-                )
+                session = try ProcessTapSession(processObjectIDs: processObjectIDs, deviceUID: deviceUID, streamIndex: Self.defaultStreamIndex)
             } catch {
-                self.recordTapFailure(now: now)
+                self.stateLock.withLock {
+                    self.consecutiveTapFailures += 1
+                    let cooldown = min(Self.maxTapFailureCooldown, Self.baseTapFailureCooldown * pow(2.0, Double(max(0, self.consecutiveTapFailures - 1))))
+                    self.tapFailureCooldownUntil = now.addingTimeInterval(cooldown)
+                }
                 RateSyncLog.switching.error("[ProcessTapProbe] failed to create tap for \(bundleIdentifier, privacy: .public) on device \(deviceID): \(error.localizedDescription, privacy: .public)")
                 completion(.unknown)
                 return
             }
 
-            self.resetTapFailureCooldown()
+            self.stateLock.withLock {
+                self.consecutiveTapFailures = 0
+                self.tapFailureCooldownUntil = nil
+            }
             _ = session.takeReading()
 
             let startUptime = ProcessInfo.processInfo.systemUptime
-            let deadlineUptime = startUptime + Self.probeWindowDuration
             let timer = DispatchSource.makeTimerSource(queue: self.probeQueue)
             let probe = ActiveProbe(
-                key: key,
-                processObjectIDs: processObjectIDs,
-                token: token,
-                session: session,
-                timer: timer,
-                startUptime: startUptime,
-                deadlineUptime: deadlineUptime,
+                key: key, processObjectIDs: processObjectIDs, token: token, session: session,
+                timer: timer, startUptime: startUptime, deadlineUptime: startUptime + Self.probeWindowDuration,
                 completions: [completion]
             )
             let probeID = probe.id
             self.activeProbe = probe
-
-            timer.schedule(
-                deadline: .now() + SustainedSignal.windowLength,
-                repeating: SustainedSignal.windowLength
-            )
-            timer.setEventHandler { [weak self] in
-                self?.handleProbeTick(probeID: probeID)
-            }
+            timer.schedule(deadline: .now() + SustainedSignal.windowLength, repeating: SustainedSignal.windowLength)
+            timer.setEventHandler { [weak self] in self?.handleProbeTick(probeID: probeID) }
             timer.resume()
         }
     }
 
     func invalidate(deviceID: AudioObjectID?) {
-        stateLock.lock()
-        if let deviceID {
-            cache = cache.filter { $0.key.deviceID != deviceID }
-            deviceInvalidationGeneration[deviceID, default: 0] &+= 1
-        } else {
-            cache.removeAll()
-            tapFailureCooldownUntil = nil
-            consecutiveTapFailures = 0
-            globalInvalidationGeneration &+= 1
-            deviceInvalidationGeneration.removeAll()
-        }
-        stateLock.unlock()
-
-        probeQueue.async { [weak self] in
-            guard let self, let probe = self.activeProbe else { return }
-            if deviceID == nil || probe.key.deviceID == deviceID {
-                self.cancelActiveProbe()
+        stateLock.withLock {
+            if let deviceID {
+                cache = cache.filter { $0.key.deviceID != deviceID }
+                deviceInvalidationGeneration[deviceID, default: 0] &+= 1
+            } else {
+                cache.removeAll()
+                tapFailureCooldownUntil = nil
+                consecutiveTapFailures = 0
+                globalInvalidationGeneration &+= 1
+                deviceInvalidationGeneration.removeAll()
             }
+        }
+        probeQueue.async { [weak self] in
+            guard let self, let probe = self.activeProbe,
+                  deviceID == nil || probe.key.deviceID == deviceID else { return }
+            self.finishActiveProbe(verdict: .unknown, cacheTTL: nil)
         }
     }
 
@@ -300,7 +228,6 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
 
     private func handleProbeTick(probeID: UUID) {
         guard let probe = activeProbe, probe.id == probeID else { return }
-
         guard isTokenCurrent(probe.token, for: probe.key.deviceID) else {
             finishActiveProbe(verdict: .unknown, cacheTTL: nil)
             return
@@ -316,42 +243,21 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
             return
         }
 
-        let liveProcessObjectIDs = Self.resolveProcessObjectIDs(
-            for: probe.key.activeProcessIDs,
-            on: probe.key.deviceID
-        )
-        guard liveProcessObjectIDs == probe.processObjectIDs else {
+        guard Self.resolveProcessObjectIDs(for: probe.key.activeProcessIDs, on: probe.key.deviceID) == probe.processObjectIDs else {
             RateSyncLog.switching.info("[ProcessTapProbe] process route changed mid-probe for \(probe.key.bundleIdentifier, privacy: .public)")
             finishActiveProbe(verdict: .unknown, cacheTTL: nil)
             return
         }
 
-        _ = probe.signal.observe(SignalWindow(
-            observedFrames: reading.observedFrames,
-            audibleFrames: reading.audibleFrames,
-            elapsed: elapsed
-        ))
-
+        _ = probe.signal.observe(SignalWindow(observedFrames: reading.observedFrames, audibleFrames: reading.audibleFrames, elapsed: elapsed))
         if probe.signal.isSustained {
             RateSyncLog.switching.info("[ProcessTapProbe] sustained audible signal detected for \(probe.key.bundleIdentifier, privacy: .public) on device \(probe.key.deviceID)")
             finishActiveProbe(verdict: .sustainedAudible, cacheTTL: Self.normalVerdictTTL)
-            return
-        }
-
-        if nowUptime >= probe.deadlineUptime {
-            let verdict: SignalProbeVerdict
-            if probe.signal.validWindows >= 4 && probe.signal.longestAudibleTime == 0 {
-                verdict = .silent
-            } else {
-                verdict = .unknown
-            }
+        } else if nowUptime >= probe.deadlineUptime {
+            let verdict: SignalProbeVerdict = (probe.signal.validWindows >= 4 && probe.signal.longestAudibleTime == 0) ? .silent : .unknown
             RateSyncLog.switching.info("[ProcessTapProbe] window completed for \(probe.key.bundleIdentifier, privacy: .public) validWindows=\(probe.signal.validWindows) longest=\(probe.signal.longestAudibleTime, privacy: .public) verdict=\(String(describing: verdict), privacy: .public)")
             finishActiveProbe(verdict: verdict, cacheTTL: Self.normalVerdictTTL)
         }
-    }
-
-    private func cancelActiveProbe() {
-        finishActiveProbe(verdict: .unknown, cacheTTL: nil)
     }
 
     private func finishActiveProbe(verdict: SignalProbeVerdict, cacheTTL: TimeInterval?) {
@@ -361,192 +267,61 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         probe.session.stop()
 
         if let cacheTTL {
-            storeCachedVerdict(
-                verdict,
-                for: probe.key,
-                ttl: cacheTTL,
-                token: probe.token,
-                now: Date()
-            )
+            storeCachedVerdict(verdict, for: probe.key, ttl: cacheTTL, token: probe.token, now: Date())
         }
-
         let finalVerdict = isTokenCurrent(probe.token, for: probe.key.deviceID) ? verdict : .unknown
-        for completion in probe.completions {
-            completion(finalVerdict)
-        }
+        for completion in probe.completions { completion(finalVerdict) }
     }
 
-    // MARK: - Cache & Cooldown Helpers
+    // MARK: - Cache & Lock Helpers
 
-    private func currentToken(for deviceID: AudioObjectID) -> InvalidationToken {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return InvalidationToken(
-            globalGeneration: globalInvalidationGeneration,
-            deviceGeneration: deviceInvalidationGeneration[deviceID] ?? 0
-        )
-    }
-
-    private func isTokenCurrent(_ token: InvalidationToken, for deviceID: AudioObjectID) -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return globalInvalidationGeneration == token.globalGeneration
+    private func isTokenCurrentLocked(_ token: InvalidationToken, for deviceID: AudioObjectID) -> Bool {
+        globalInvalidationGeneration == token.globalGeneration
             && (deviceInvalidationGeneration[deviceID] ?? 0) == token.deviceGeneration
     }
 
+    private func isTokenCurrent(_ token: InvalidationToken, for deviceID: AudioObjectID) -> Bool {
+        stateLock.withLock { isTokenCurrentLocked(token, for: deviceID) }
+    }
+
     private func storeCachedVerdict(
-        _ verdict: SignalProbeVerdict,
-        for key: CacheKey,
-        ttl: TimeInterval,
-        token: InvalidationToken,
-        now: Date
+        _ verdict: SignalProbeVerdict, for key: CacheKey, ttl: TimeInterval, token: InvalidationToken, now: Date
     ) {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        guard globalInvalidationGeneration == token.globalGeneration,
-              (deviceInvalidationGeneration[key.deviceID] ?? 0) == token.deviceGeneration else {
-            return
+        stateLock.withLock {
+            guard isTokenCurrentLocked(token, for: key.deviceID) else { return }
+            cache[key] = CachedVerdictEntry(verdict: verdict, expiresAt: now.addingTimeInterval(ttl))
         }
-        cache[key] = CachedVerdictEntry(
-            verdict: verdict,
-            expiresAt: now.addingTimeInterval(ttl)
-        )
-    }
-
-    private func recordTapFailure(now: Date) {
-        stateLock.lock()
-        consecutiveTapFailures += 1
-        let multiplier = pow(2.0, Double(max(0, consecutiveTapFailures - 1)))
-        let cooldown = min(Self.maxTapFailureCooldown, Self.baseTapFailureCooldown * multiplier)
-        tapFailureCooldownUntil = now.addingTimeInterval(cooldown)
-        stateLock.unlock()
-    }
-
-    private func resetTapFailureCooldown() {
-        stateLock.lock()
-        consecutiveTapFailures = 0
-        tapFailureCooldownUntil = nil
-        stateLock.unlock()
     }
 
     // MARK: - CoreAudio Process & Route Lookup
 
     private static func hasOutputStream(on deviceID: AudioObjectID, streamIndex: UInt) -> Bool {
-        guard let streams = try? HALObjectQuery.objects(
-            deviceID,
-            selector: kAudioDevicePropertyStreams,
-            scope: kAudioObjectPropertyScopeOutput
-        ) else {
+        guard let streams = CoreAudioHAL.objectIDs(deviceID, selector: kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeOutput) else {
             return false
         }
         return streamIndex < UInt(streams.count)
     }
 
-    private static func resolveProcessObjectIDs(
-        for activeProcessIDs: Set<pid_t>,
-        on deviceID: AudioObjectID
-    ) -> [AudioObjectID] {
+    private static func resolveProcessObjectIDs(for activeProcessIDs: Set<pid_t>, on deviceID: AudioObjectID) -> [AudioObjectID] {
         guard !activeProcessIDs.isEmpty,
               deviceID != AudioObjectID(kAudioObjectUnknown),
-              let objects = try? HALObjectQuery.objects(
-                HALObjectQuery.system,
-                selector: kAudioHardwarePropertyProcessObjectList
-              ) else {
+              let objects = CoreAudioHAL.objectIDs(CoreAudioHAL.systemObject, selector: kAudioHardwarePropertyProcessObjectList) else {
             return []
         }
-
-        var matched = [AudioObjectID]()
-        for objectID in objects where objectID != AudioObjectID(kAudioObjectUnknown) {
-            guard let pid = try? HALObjectQuery.read(
-                objectID,
-                selector: kAudioProcessPropertyPID,
-                initial: pid_t(0)
-            ), activeProcessIDs.contains(pid) else {
-                continue
-            }
-
-            let outputDevices = (try? HALObjectQuery.objects(
-                objectID,
-                selector: kAudioProcessPropertyDevices,
-                scope: kAudioObjectPropertyScopeOutput
-            )) ?? []
-            let devices: [AudioObjectID]
-            if outputDevices.isEmpty {
-                devices = (try? HALObjectQuery.objects(
-                    objectID,
-                    selector: kAudioProcessPropertyDevices,
-                    scope: kAudioObjectPropertyScopeGlobal
-                )) ?? []
-            } else {
-                devices = outputDevices
-            }
-
-            if devices.contains(deviceID) {
-                matched.append(objectID)
-            }
-        }
-        return matched.sorted()
+        return objects.filter { objectID in
+            guard objectID != AudioObjectID(kAudioObjectUnknown),
+                  let pid = CoreAudioHAL.read(objectID, selector: kAudioProcessPropertyPID, initial: pid_t(0)).value,
+                  activeProcessIDs.contains(pid) else { return false }
+            let outputDevices = CoreAudioHAL.objectIDs(objectID, selector: kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput) ?? []
+            let devices = outputDevices.isEmpty
+                ? (CoreAudioHAL.objectIDs(objectID, selector: kAudioProcessPropertyDevices) ?? [])
+                : outputDevices
+            return devices.contains(deviceID)
+        }.sorted()
     }
 }
 
-// MARK: - CoreAudio HAL Query & Process Tap Session
-
-private enum HALObjectQuery {
-    static let system = AudioObjectID(kAudioObjectSystemObject)
-
-    static func address(
-        _ selector: AudioObjectPropertySelector,
-        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
-    ) -> AudioObjectPropertyAddress {
-        AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: scope,
-            mElement: kAudioObjectPropertyElementMain
-        )
-    }
-
-    static func read<T: BitwiseCopyable>(
-        _ object: AudioObjectID,
-        selector: AudioObjectPropertySelector,
-        initial: T
-    ) throws -> T {
-        var address = address(selector)
-        var value = initial
-        var size = UInt32(MemoryLayout<T>.size)
-        let status = AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value)
-        guard status == noErr, size == MemoryLayout<T>.size else {
-            throw TapError.coreAudio(operation: "read property \(selector)", status: status)
-        }
-        return value
-    }
-
-    static func objects(
-        _ object: AudioObjectID,
-        selector: AudioObjectPropertySelector,
-        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
-    ) throws -> [AudioObjectID] {
-        var address = address(selector, scope: scope)
-        var size: UInt32 = 0
-        let sizeStatus = AudioObjectGetPropertyDataSize(object, &address, 0, nil, &size)
-        guard sizeStatus == noErr else {
-            throw TapError.coreAudio(operation: "read object list size \(selector)", status: sizeStatus)
-        }
-        let stride = UInt32(MemoryLayout<AudioObjectID>.stride)
-        guard stride > 0, size % stride == 0 else {
-            throw TapError.invalidSelection
-        }
-        guard size > 0 else { return [] }
-        var values = [AudioObjectID](repeating: 0, count: Int(size / stride))
-        let status = values.withUnsafeMutableBufferPointer { buffer -> OSStatus in
-            guard let base = buffer.baseAddress else { return kAudioHardwareUnspecifiedError }
-            return AudioObjectGetPropertyData(object, &address, 0, nil, &size, base)
-        }
-        guard status == noErr, size % stride == 0, size / stride <= values.count else {
-            throw TapError.coreAudio(operation: "read object list \(selector)", status: status)
-        }
-        return Array(values.prefix(Int(size / stride)))
-    }
-}
+// MARK: - Process Tap Session
 
 private struct TapReading {
     let observedFrames: UInt64
@@ -567,17 +342,11 @@ private final class ProcessTapSession {
             throw TapError.invalidSelection
         }
 
-        let description = CATapDescription(
-            processes: processObjectIDs,
-            deviceUID: deviceUID,
-            stream: streamIndex
-        )
+        let description = CATapDescription(processes: processObjectIDs, deviceUID: deviceUID, stream: streamIndex)
         description.isExclusive = false
         description.isPrivate = true
         description.muteBehavior = .unmuted
-        if #available(macOS 26.0, *) {
-            description.isProcessRestoreEnabled = false
-        }
+        if #available(macOS 26.0, *) { description.isProcessRestoreEnabled = false }
 
         var resources = TapResources()
         do {
@@ -591,22 +360,14 @@ private final class ProcessTapSession {
                 kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: description.uuid.uuidString]],
                 kAudioAggregateDeviceTapAutoStartKey: false,
             ]
-            try TapError.check(
-                "create aggregate",
-                AudioHardwareCreateAggregateDevice(composition as CFDictionary, &resources.aggregateID)
-            )
+            try TapError.check("create aggregate", AudioHardwareCreateAggregateDevice(composition as CFDictionary, &resources.aggregateID))
             let context = UnsafeMutablePointer<TapFrameMeter>.allocate(capacity: 1)
             context.initialize(to: TapFrameMeter(format: format))
             resources.context = context
-            try TapError.check(
-                "create I/O callback",
-                AudioDeviceCreateIOProcID(resources.aggregateID, { _, _, input, _, _, _, context in
-                    if let context {
-                        context.assumingMemoryBound(to: TapFrameMeter.self).pointee.observe(input)
-                    }
-                    return noErr
-                }, context, &resources.procID)
-            )
+            try TapError.check("create I/O callback", AudioDeviceCreateIOProcID(resources.aggregateID, { _, _, input, _, _, _, context in
+                context?.assumingMemoryBound(to: TapFrameMeter.self).pointee.observe(input)
+                return noErr
+            }, context, &resources.procID))
             guard let procID = resources.procID else { throw TapError.missingIOProc }
             resources.attemptedStart = true
             try TapError.check("start aggregate", AudioDeviceStart(resources.aggregateID, procID))
@@ -621,9 +382,7 @@ private final class ProcessTapSession {
 
     // Call takeReading and stop strictly from `probeQueue`.
     func takeReading() -> TapReading? {
-        guard let context = resources.context else {
-            return nil
-        }
+        guard let context = resources.context else { return nil }
         let reading = context.pointee.drain()
         guard (try? TapPCMFormat(tapID: resources.tapID)) == format else {
             stop()
@@ -632,31 +391,20 @@ private final class ProcessTapSession {
         return reading
     }
 
-    func stop() {
-        resources.stop()
-    }
-
-    deinit {
-        stop()
-    }
+    func stop() { resources.stop() }
+    deinit { stop() }
 }
 
 private enum TapError: LocalizedError {
-    case invalidSelection
-    case unsupportedFormat
-    case missingIOProc
+    case invalidSelection, unsupportedFormat, missingIOProc
     case coreAudio(operation: String, status: OSStatus)
 
     var errorDescription: String? {
         switch self {
-        case .invalidSelection:
-            return "Invalid process or output device stream selection."
-        case .unsupportedFormat:
-            return "Process tap did not provide analyzable Float32 PCM."
-        case .missingIOProc:
-            return "Core Audio did not return a valid I/O callback."
-        case .coreAudio(let operation, let status):
-            return "\(operation): Core Audio status \(status)"
+        case .invalidSelection: "Invalid process or output device stream selection."
+        case .unsupportedFormat: "Process tap did not provide analyzable Float32 PCM."
+        case .missingIOProc: "Core Audio did not return a valid I/O callback."
+        case .coreAudio(let operation, let status): "\(operation): Core Audio status \(status)"
         }
     }
 
@@ -699,22 +447,16 @@ private struct TapPCMFormat: Equatable {
 
     @available(macOS 15.0, *)
     init(tapID: AudioObjectID) throws {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioTapPropertyFormat,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var asbd = AudioStreamBasicDescription()
-        let expectedSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        var size = expectedSize
-        try TapError.check("read tap format", AudioObjectGetPropertyData(tapID, &address, 0, nil, &size, &asbd))
+        let (status, asbd) = CoreAudioHAL.read(tapID, selector: kAudioTapPropertyFormat, initial: AudioStreamBasicDescription())
+        try TapError.check("read tap format", status)
+        guard let asbd else { throw TapError.unsupportedFormat }
 
         let requiredFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
         let optionalFlags = kAudioFormatFlagIsNonInterleaved | kAudioFormatFlagIsNonMixable
         let channels = Int(asbd.mChannelsPerFrame)
         let planar = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
         let stride = (planar ? 1 : channels) * MemoryLayout<Float>.size
-        guard size == expectedSize, asbd.mFormatID == kAudioFormatLinearPCM,
+        guard asbd.mFormatID == kAudioFormatLinearPCM,
               (asbd.mFormatFlags & requiredFlags) == requiredFlags,
               (asbd.mFormatFlags & ~(requiredFlags | optionalFlags)) == 0,
               asbd.mSampleRate.isFinite, asbd.mSampleRate > 0, channels > 0,
@@ -737,9 +479,7 @@ private struct TapFrameMeter: ~Copyable {
     // High word: observed frames. Low word: audible frames. Both drain in one atomic exchange.
     private let packedFrames = Atomic<UInt64>(0)
 
-    init(format: TapPCMFormat) {
-        self.format = format
-    }
+    init(format: TapPCMFormat) { self.format = format }
 
     func drain() -> TapReading {
         let packed = packedFrames.exchange(0, ordering: .relaxed)
@@ -750,7 +490,6 @@ private struct TapFrameMeter: ~Copyable {
         let format = self.format
         let bufferCount = Int(input.pointee.mNumberBuffers)
         guard bufferCount == format.channels / format.channelsPerBuffer else { return }
-        // Core Audio supplies a variable-length buffer array starting at mBuffers.
         let buffers = UnsafeRawPointer(input).advanced(by: format.bufferOffset).assumingMemoryBound(to: AudioBuffer.self)
 
         var frames = 0
@@ -780,12 +519,9 @@ private struct TapFrameMeter: ~Copyable {
         let increment = (count << 32) | (audible ? count : 0)
         var previous = packedFrames.load(ordering: .relaxed)
         while (previous >> 32) + count <= UInt64(UInt32.max) {
-            let result = packedFrames.compareExchange(
-                expected: previous, desired: previous &+ increment, ordering: .relaxed
-            )
+            let result = packedFrames.compareExchange(expected: previous, desired: previous &+ increment, ordering: .relaxed)
             if result.exchanged { return }
             previous = result.original
         }
-        // A full window stays intact until the next drain.
     }
 }

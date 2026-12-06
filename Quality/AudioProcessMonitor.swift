@@ -19,7 +19,6 @@ protocol AudioProcessMonitoring: AnyObject {
 }
 
 final class CoreAudioProcessMonitor: AudioProcessMonitoring {
-
     var onProcessActivityChanged: (() -> Void)?
 
     private static let monitorQueueKey = DispatchSpecificKey<Void>()
@@ -27,7 +26,7 @@ final class CoreAudioProcessMonitor: AudioProcessMonitoring {
     private let processCacheLock = NSLock()
     private var cachedProcessMetadata: [AudioObjectID: (pid: pid_t, bundleIdentifier: String?)] = [:]
     private var isMonitoring = false
-    private var processListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var processListListener: (AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)?
     private var observedProcessListeners: [AudioObjectID: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)]] = [:]
 
     init() {
@@ -61,140 +60,50 @@ final class CoreAudioProcessMonitor: AudioProcessMonitoring {
     }
 
     func currentAudioProcesses() -> [AudioProcessSnapshot] {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyProcessObjectList,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var size: UInt32 = 0
-        let systemObj = AudioObjectID(kAudioObjectSystemObject)
-        guard AudioObjectGetPropertyDataSize(systemObj, &address, 0, nil, &size) == noErr, size > 0 else {
+        guard let processIDs = CoreAudioHAL.objectIDs(CoreAudioHAL.systemObject, selector: kAudioHardwarePropertyProcessObjectList),
+              !processIDs.isEmpty else {
             return []
         }
-
-        let count = Int(size) / MemoryLayout<AudioObjectID>.size
-        var processIDs = [AudioObjectID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(systemObj, &address, 0, nil, &size, &processIDs) == noErr else {
-            return []
+        let activeSet = Set(processIDs)
+        processCacheLock.withLock {
+            cachedProcessMetadata = cachedProcessMetadata.filter { activeSet.contains($0.key) }
         }
-
-        pruneProcessMetadataCache(keeping: Set(processIDs))
-
-        var snapshots: [AudioProcessSnapshot] = []
-        snapshots.reserveCapacity(processIDs.count)
-        for pidObj in processIDs {
-            if let snapshot = readProcessSnapshot(pidObj) {
-                snapshots.append(snapshot)
-            }
-        }
-        return snapshots
-    }
-
-    private func pruneProcessMetadataCache(keeping activeObjectIDs: Set<AudioObjectID>) {
-        processCacheLock.lock()
-        cachedProcessMetadata = cachedProcessMetadata.filter { activeObjectIDs.contains($0.key) }
-        processCacheLock.unlock()
+        return processIDs.compactMap(readProcessSnapshot)
     }
 
     private func readProcessMetadata(_ pidObj: AudioObjectID) -> (pid: pid_t, bundleIdentifier: String?)? {
-        processCacheLock.lock()
-        let cached = cachedProcessMetadata[pidObj]
-        processCacheLock.unlock()
-        if let cached {
+        if let cached = processCacheLock.withLock({ cachedProcessMetadata[pidObj] }) {
             return cached
         }
-
-        var pidVal: pid_t = 0
-        var pidSize = UInt32(MemoryLayout<pid_t>.size)
-        var pidAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyPID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(pidObj, &pidAddr, 0, nil, &pidSize, &pidVal) == noErr else {
+        guard let pidVal = CoreAudioHAL.read(pidObj, selector: kAudioProcessPropertyPID, initial: pid_t(0)).value else {
             return nil
         }
-
-        var bundleRef: Unmanaged<CFString>?
-        var bundleSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        var bundleAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyBundleID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var bundleIdentifier: String?
-        if AudioObjectGetPropertyData(pidObj, &bundleAddr, 0, nil, &bundleSize, &bundleRef) == noErr,
-           let ref = bundleRef {
-            bundleIdentifier = ref.takeRetainedValue() as String
-        }
+        var bundleIdentifier = CoreAudioHAL.readCFString(pidObj, selector: kAudioProcessPropertyBundleID)
         if bundleIdentifier == nil || bundleIdentifier?.isEmpty == true {
             bundleIdentifier = NSRunningApplication(processIdentifier: pidVal)?.bundleIdentifier
         }
-
         let metadata = (pid: pidVal, bundleIdentifier: bundleIdentifier)
-        processCacheLock.lock()
-        cachedProcessMetadata[pidObj] = metadata
-        processCacheLock.unlock()
+        processCacheLock.withLock { cachedProcessMetadata[pidObj] = metadata }
         return metadata
     }
 
     private func readProcessSnapshot(_ pidObj: AudioObjectID) -> AudioProcessSnapshot? {
-        guard let metadata = readProcessMetadata(pidObj) else {
-            return nil
-        }
-
-        var isRunning: UInt32 = 0
-        var isRunningSize = UInt32(MemoryLayout<UInt32>.size)
-        var isRunningAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyIsRunningOutput,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        _ = AudioObjectGetPropertyData(pidObj, &isRunningAddr, 0, nil, &isRunningSize, &isRunning)
+        guard let metadata = readProcessMetadata(pidObj) else { return nil }
+        let isRunning = (CoreAudioHAL.read(pidObj, selector: kAudioProcessPropertyIsRunningOutput, initial: UInt32(0)).value ?? 0) > 0
 
         // Idle audio clients have no active output devices needed by arbitration;
         // skipping device queries cuts 2-4 HAL IPC calls for most processes.
         var devices: [AudioObjectID] = []
-        if isRunning > 0 {
-            var devSize: UInt32 = 0
-            var devAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioProcessPropertyDevices,
-                mScope: kAudioObjectPropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectGetPropertyDataSize(pidObj, &devAddr, 0, nil, &devSize) == noErr && devSize > 0 {
-                let devCount = Int(devSize) / MemoryLayout<AudioObjectID>.size
-                devices = [AudioObjectID](repeating: 0, count: devCount)
-                _ = AudioObjectGetPropertyData(pidObj, &devAddr, 0, nil, &devSize, &devices)
-            } else {
-                // Fall back to global scope if output scope returned no devices
-                var globalDevAddr = AudioObjectPropertyAddress(
-                    mSelector: kAudioProcessPropertyDevices,
-                    mScope: kAudioObjectPropertyScopeGlobal,
-                    mElement: kAudioObjectPropertyElementMain
-                )
-                if AudioObjectGetPropertyDataSize(pidObj, &globalDevAddr, 0, nil, &devSize) == noErr && devSize > 0 {
-                    let devCount = Int(devSize) / MemoryLayout<AudioObjectID>.size
-                    devices = [AudioObjectID](repeating: 0, count: devCount)
-                    _ = AudioObjectGetPropertyData(pidObj, &globalDevAddr, 0, nil, &devSize, &devices)
-                }
-            }
+        if isRunning {
+            let outputDevices = CoreAudioHAL.objectIDs(pidObj, selector: kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput) ?? []
+            devices = outputDevices.isEmpty
+                ? (CoreAudioHAL.objectIDs(pidObj, selector: kAudioProcessPropertyDevices) ?? [])
+                : outputDevices
         }
-
-        return AudioProcessSnapshot(
-            pid: metadata.pid,
-            bundleIdentifier: metadata.bundleIdentifier,
-            isRunningOutput: isRunning > 0,
-            outputDeviceIDs: devices
-        )
+        return AudioProcessSnapshot(pid: metadata.pid, bundleIdentifier: metadata.bundleIdentifier, isRunningOutput: isRunning, outputDeviceIDs: devices)
     }
 
     private func registerProcessListListener() {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyProcessObjectList,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             self?.monitorQueue.async {
                 guard let self, self.isMonitoring else { return }
@@ -202,73 +111,44 @@ final class CoreAudioProcessMonitor: AudioProcessMonitoring {
                 self.onProcessActivityChanged?()
             }
         }
-        let systemObj = AudioObjectID(kAudioObjectSystemObject)
-        if AudioObjectAddPropertyListenerBlock(systemObj, &address, monitorQueue, block) == noErr {
-            self.processListListenerBlock = block
+        if let addr = CoreAudioHAL.addListener(
+            CoreAudioHAL.systemObject, selector: kAudioHardwarePropertyProcessObjectList, queue: monitorQueue, block: block
+        ) {
+            processListListener = (addr, block)
         }
     }
 
     private func updateProcessListeners() {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyProcessObjectList,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var size: UInt32 = 0
-        let systemObj = AudioObjectID(kAudioObjectSystemObject)
-        guard AudioObjectGetPropertyDataSize(systemObj, &address, 0, nil, &size) == noErr, size > 0 else {
+        guard let currentPIDs = CoreAudioHAL.objectIDs(CoreAudioHAL.systemObject, selector: kAudioHardwarePropertyProcessObjectList),
+              !currentPIDs.isEmpty else {
             return
         }
-
-        let count = Int(size) / MemoryLayout<AudioObjectID>.size
-        var currentPIDs = [AudioObjectID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(systemObj, &address, 0, nil, &size, &currentPIDs) == noErr else {
-            return
-        }
-
         let currentSet = Set(currentPIDs)
-        // Remove dead listeners
         for (pidObj, listeners) in observedProcessListeners where !currentSet.contains(pidObj) {
-            for (var addr, blk) in listeners {
-                AudioObjectRemovePropertyListenerBlock(pidObj, &addr, monitorQueue, blk)
-            }
+            CoreAudioHAL.removeListeners(on: pidObj, listeners, queue: monitorQueue)
             observedProcessListeners.removeValue(forKey: pidObj)
         }
 
-        // Add listeners for registered players
+        let observedProperties: [(AudioObjectPropertySelector, AudioObjectPropertyScope)] = [
+            (kAudioProcessPropertyIsRunningOutput, kAudioObjectPropertyScopeGlobal),
+            (kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput),
+        ]
         for pidObj in currentPIDs where observedProcessListeners[pidObj] == nil {
             guard let snapshot = readProcessSnapshot(pidObj),
                   let bundleID = snapshot.bundleIdentifier,
                   MultiPlayerArbitrationPolicy.registeredBundleIdentifiers.contains(bundleID) else {
                 continue
             }
-
-            var listeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
             let notifyBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
                 self?.monitorQueue.async {
                     guard let self, self.isMonitoring else { return }
                     self.onProcessActivityChanged?()
                 }
             }
-
-            var runningAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioProcessPropertyIsRunningOutput,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectAddPropertyListenerBlock(pidObj, &runningAddr, monitorQueue, notifyBlock) == noErr {
-                listeners.append((runningAddr, notifyBlock))
+            let listeners = observedProperties.compactMap { selector, scope in
+                CoreAudioHAL.addListener(pidObj, selector: selector, scope: scope, queue: monitorQueue, block: notifyBlock)
+                    .map { ($0, notifyBlock) }
             }
-
-            var devAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioProcessPropertyDevices,
-                mScope: kAudioObjectPropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectAddPropertyListenerBlock(pidObj, &devAddr, monitorQueue, notifyBlock) == noErr {
-                listeners.append((devAddr, notifyBlock))
-            }
-
             if !listeners.isEmpty {
                 observedProcessListeners[pidObj] = listeners
             }
@@ -276,19 +156,12 @@ final class CoreAudioProcessMonitor: AudioProcessMonitoring {
     }
 
     private func unregisterAllListeners() {
-        if let block = processListListenerBlock {
-            var address = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyProcessObjectList,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, monitorQueue, block)
-            processListListenerBlock = nil
+        if let listener = processListListener {
+            CoreAudioHAL.removeListeners(on: CoreAudioHAL.systemObject, [listener], queue: monitorQueue)
+            processListListener = nil
         }
         for (pidObj, listeners) in observedProcessListeners {
-            for (var addr, blk) in listeners {
-                AudioObjectRemovePropertyListenerBlock(pidObj, &addr, monitorQueue, blk)
-            }
+            CoreAudioHAL.removeListeners(on: pidObj, listeners, queue: monitorQueue)
         }
         observedProcessListeners.removeAll()
     }
@@ -303,13 +176,7 @@ struct PlayerTrackRecord {
     let recordedAt: Date
     let trackIdentifier: String?
 
-    init(
-        trackInfo: TrackInfo,
-        bundleIdentifier: String,
-        processID: pid_t?,
-        recordedAt: Date,
-        trackIdentifier: String? = nil
-    ) {
+    init(trackInfo: TrackInfo, bundleIdentifier: String, processID: pid_t?, recordedAt: Date, trackIdentifier: String? = nil) {
         self.trackInfo = trackInfo
         self.bundleIdentifier = bundleIdentifier
         self.processID = processID
@@ -331,18 +198,44 @@ final class PlayerPlaybackStatusResolver {
         self.appleMusic = appleMusic
     }
 
-    private static func isProcessInstanceValid(
-        pid: pid_t,
-        bundleIdentifier: String,
-        launchDate: Date
-    ) -> Bool {
-        guard let currentApp = NSRunningApplication(processIdentifier: pid),
-              !currentApp.isTerminated,
-              currentApp.bundleIdentifier == bundleIdentifier,
-              currentApp.launchDate == launchDate else {
-            return false
+    private static func runningApp(pid: pid_t, bundleIdentifier: String) -> (app: NSRunningApplication, launchDate: Date)? {
+        guard pid > 0,
+              let app = NSRunningApplication(processIdentifier: pid),
+              !app.isTerminated,
+              app.bundleIdentifier == bundleIdentifier,
+              let launchDate = app.launchDate else {
+            return nil
         }
-        return true
+        return (app, launchDate)
+    }
+
+    private static func isProcessInstanceValid(pid: pid_t, bundleIdentifier: String, launchDate: Date) -> Bool {
+        runningApp(pid: pid, bundleIdentifier: bundleIdentifier)?.launchDate == launchDate
+    }
+
+    private static func makePlayingTrackInfo(
+        title: String?, artist: String?, album: String?, bundleIdentifier: String, pid: pid_t
+    ) -> TrackInfo? {
+        guard let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return TrackInfo(payload: TrackInfo.Payload(
+            title: trimmed, artist: artist, album: album,
+            isPlaying: true, bundleIdentifier: bundleIdentifier, PID: pid
+        ))
+    }
+
+    private static func trackIdentity(from state: AppleMusicService.PlaybackState) -> PlayerTrackIdentity {
+        PlayerTrackIdentity(
+            playerTrackID: state.trackIdentifier, title: state.title, artist: state.artist,
+            album: state.album, sampleRate: state.sampleRate
+        )
+    }
+
+    private static func trackIdentity(from state: SpotifyPlaybackState) -> PlayerTrackIdentity {
+        PlayerTrackIdentity(
+            playerTrackID: state.trackIdentifier, title: state.title, artist: state.artist, album: state.album
+        )
     }
 
     func fetchDirectTrackSnapshot(
@@ -351,10 +244,8 @@ final class PlayerPlaybackStatusResolver {
         completion: @escaping (TrackInfo?) -> Void
     ) {
         statusQueue.async { [weak self] in
-            guard let self, expectedPID > 0,
-                  let app = NSRunningApplication(processIdentifier: expectedPID),
-                  !app.isTerminated, app.bundleIdentifier == bundleIdentifier,
-                  let launchDate = app.launchDate else {
+            guard let self,
+                  let (_, launchDate) = Self.runningApp(pid: expectedPID, bundleIdentifier: bundleIdentifier) else {
                 completion(nil)
                 return
             }
@@ -363,39 +254,27 @@ final class PlayerPlaybackStatusResolver {
             case PlayerProfile.appleMusic.bundleIdentifier:
                 self.appleMusic.fetchPlaybackState(allowCached: false) { state in
                     guard Self.isProcessInstanceValid(pid: expectedPID, bundleIdentifier: bundleIdentifier, launchDate: launchDate),
-                          let state, state.isPlaying,
-                          let title = state.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !title.isEmpty else {
+                          let state, state.isPlaying else {
                         completion(nil)
                         return
                     }
-                    completion(TrackInfo(payload: TrackInfo.Payload(
-                        title: title,
-                        artist: state.artist,
-                        album: state.album,
-                        isPlaying: true,
-                        bundleIdentifier: bundleIdentifier,
-                        PID: expectedPID
-                    )))
+                    completion(Self.makePlayingTrackInfo(
+                        title: state.title, artist: state.artist, album: state.album,
+                        bundleIdentifier: bundleIdentifier, pid: expectedPID
+                    ))
                 }
 
             case PlayerProfile.spotify.bundleIdentifier:
                 guard let spotifyState = self.querySpotifyPlaybackState(),
                       Self.isProcessInstanceValid(pid: expectedPID, bundleIdentifier: bundleIdentifier, launchDate: launchDate),
-                      spotifyState.status == .playing,
-                      let title = spotifyState.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !title.isEmpty else {
+                      spotifyState.status == .playing else {
                     completion(nil)
                     return
                 }
-                completion(TrackInfo(payload: TrackInfo.Payload(
-                    title: title,
-                    artist: spotifyState.artist,
-                    album: spotifyState.album,
-                    isPlaying: true,
-                    bundleIdentifier: bundleIdentifier,
-                    PID: expectedPID
-                )))
+                completion(Self.makePlayingTrackInfo(
+                    title: spotifyState.title, artist: spotifyState.artist, album: spotifyState.album,
+                    bundleIdentifier: bundleIdentifier, pid: expectedPID
+                ))
 
             default:
                 completion(nil)
@@ -420,9 +299,7 @@ final class PlayerPlaybackStatusResolver {
                   record.trackInfo.payload.PID == nil || record.trackInfo.payload.PID == pid,
                   record.trackInfo.payload.bundleIdentifier == nil || record.trackInfo.payload.bundleIdentifier == bundleIdentifier,
                   activeProcessIDs.contains(pid),
-                  let app = NSRunningApplication(processIdentifier: pid),
-                  !app.isTerminated, app.bundleIdentifier == bundleIdentifier,
-                  let launchDate = app.launchDate else {
+                  let (app, launchDate) = Self.runningApp(pid: pid, bundleIdentifier: bundleIdentifier) else {
                 completion(.unknown)
                 return
             }
@@ -430,11 +307,8 @@ final class PlayerPlaybackStatusResolver {
             let cached = record.trackInfo.payload
             let expected = PlayerTrackIdentity(
                 playerTrackID: expectedTrackIdentifier ?? record.trackIdentifier,
-                title: cached.title,
-                artist: cached.artist,
-                album: cached.album,
-                durationMicros: cached.durationMicros,
-                sampleRate: expectedSampleRate
+                title: cached.title, artist: cached.artist, album: cached.album,
+                durationMicros: cached.durationMicros, sampleRate: expectedSampleRate
             )
             switch bundleIdentifier {
             case PlayerProfile.appleMusic.bundleIdentifier:
@@ -444,21 +318,9 @@ final class PlayerPlaybackStatusResolver {
                         completion(.unknown)
                         return
                     }
-                    guard state.isPlaying else {
-                        completion(.paused)
-                        return
-                    }
-                    let live = PlayerTrackIdentity(
-                        playerTrackID: state.trackIdentifier,
-                        title: state.title,
-                        artist: state.artist,
-                        album: state.album,
-                        sampleRate: state.sampleRate
-                    )
+                    guard state.isPlaying else { completion(.paused); return }
                     switch AppleMusicFormatPolicy.verifyLiveWriteCandidate(
-                        expected: expected,
-                        live: live,
-                        sampleRateMatchMode: sampleRateMatchMode
+                        expected: expected, live: Self.trackIdentity(from: state), sampleRateMatchMode: sampleRateMatchMode
                     ) {
                     case .authorized:
                         completion(.playing)
@@ -476,38 +338,19 @@ final class PlayerPlaybackStatusResolver {
                     completion(.unknown)
                     return
                 }
-                guard spotifyState.status == .playing else {
-                    completion(spotifyState.status)
-                    return
-                }
-                let live = PlayerTrackIdentity(
-                    playerTrackID: spotifyState.trackIdentifier,
-                    title: spotifyState.title,
-                    artist: spotifyState.artist,
-                    album: spotifyState.album
+                guard spotifyState.status == .playing else { completion(spotifyState.status); return }
+                let matches = PlayerTrackIdentity.matches(
+                    expected: expected, live: Self.trackIdentity(from: spotifyState), sampleRateMatchMode: .ignore
                 )
-                completion(
-                    PlayerTrackIdentity.matches(
-                        expected: expected,
-                        live: live,
-                        sampleRateMatchMode: .ignore
-                    ) ? .playing : .unknown
-                )
+                completion(matches ? .playing : .unknown)
 
             default:
                 self.resolveCachedTrackFromLivePlayback(
-                    record,
-                    runningApp: app,
-                    activeProcessIDs: activeProcessIDs,
-                    expectedTrackIdentifier: expectedTrackIdentifier,
-                    requiresLiveEvidence: true,
+                    record, runningApp: app, activeProcessIDs: activeProcessIDs,
+                    expectedTrackIdentifier: expectedTrackIdentifier, requiresLiveEvidence: true,
                     maxFreshness: Self.defaultMaxCacheAge
                 ) { status in
-                    completion(
-                        Self.isProcessInstanceValid(pid: pid, bundleIdentifier: bundleIdentifier, launchDate: launchDate)
-                            ? status
-                            : .unknown
-                    )
+                    completion(Self.isProcessInstanceValid(pid: pid, bundleIdentifier: bundleIdentifier, launchDate: launchDate) ? status : .unknown)
                 }
             }
         }
@@ -524,75 +367,46 @@ final class PlayerPlaybackStatusResolver {
         completion: @escaping (PlayerPlaybackStatus) -> Void
     ) {
         statusQueue.async { [weak self] in
-            guard let self else {
-                completion(.unknown)
-                return
-            }
-
-            // If the app is not running in NSWorkspace, it is stopped.
+            guard let self else { completion(.unknown); return }
             guard let runningApp = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first else {
                 completion(.stopped)
                 return
             }
 
-            let isValidAndFreshRecord: Bool = {
-                guard let record = latestRecord else { return false }
-                let effectivePID = record.processID ?? record.trackInfo.payload.PID
-                return PlayerPlaybackRecordValidator.isValid(
-                    recordPID: effectivePID,
+            let isValidAndFreshRecord = latestRecord.map { record in
+                PlayerPlaybackRecordValidator.isValid(
+                    recordPID: record.processID ?? record.trackInfo.payload.PID,
                     recordTimestamp: record.recordedAt,
                     activeProcessPIDs: activeProcessIDs,
                     appProcessID: runningApp.processIdentifier,
                     appLaunchDate: runningApp.launchDate,
                     maxFreshness: maxFreshness
                 )
-            }()
+            } ?? false
 
             let cachedStatus = PlayerPlaybackRecordValidator.recentStatus(
                 isFresh: isValidAndFreshRecord && !requiresLiveEvidence,
                 isPlaying: latestRecord?.trackInfo.payload.isPlaying,
                 hasOtherAudioSource: hasOtherAudioSource
             )
+
             switch bundleIdentifier {
             case PlayerProfile.appleMusic.bundleIdentifier:
                 self.appleMusic.fetchPlaybackState(allowCached: !requiresLiveEvidence) { state in
                     if let state {
-                        if state.isPlaying, let onTrackIdentityResolved {
-                            onTrackIdentityResolved(
-                                PlayerTrackIdentity(
-                                    playerTrackID: state.trackIdentifier,
-                                    title: state.title,
-                                    artist: state.artist,
-                                    album: state.album,
-                                    sampleRate: state.sampleRate
-                                )
-                            )
-                        }
+                        if state.isPlaying { onTrackIdentityResolved?(Self.trackIdentity(from: state)) }
                         completion(state.isPlaying ? .playing : .paused)
-                    } else if let cachedStatus {
-                        completion(cachedStatus)
                     } else {
-                        completion(.unknown)
+                        completion(cachedStatus ?? .unknown)
                     }
                 }
 
             case PlayerProfile.spotify.bundleIdentifier:
                 if let spotifyState = self.querySpotifyPlaybackState() {
-                    if spotifyState.status == .playing, let onTrackIdentityResolved {
-                        onTrackIdentityResolved(
-                            PlayerTrackIdentity(
-                                playerTrackID: spotifyState.trackIdentifier,
-                                title: spotifyState.title,
-                                artist: spotifyState.artist,
-                                album: spotifyState.album
-                            )
-                        )
-                    }
+                    if spotifyState.status == .playing { onTrackIdentityResolved?(Self.trackIdentity(from: spotifyState)) }
                     completion(spotifyState.status)
-                } else if let cachedStatus {
-                    completion(cachedStatus)
                 } else {
-                    completion(.unknown)
+                    completion(cachedStatus ?? .unknown)
                 }
 
             case PlayerProfile.neteaseMusic.bundleIdentifier, PlayerProfile.qqMusic.bundleIdentifier:
@@ -600,13 +414,9 @@ final class PlayerPlaybackStatusResolver {
                     completion(cachedStatus)
                 } else if let record = latestRecord, record.bundleIdentifier == bundleIdentifier {
                     self.resolveCachedTrackFromLivePlayback(
-                        record,
-                        runningApp: runningApp,
-                        activeProcessIDs: activeProcessIDs,
-                        expectedTrackIdentifier: nil,
-                        requiresLiveEvidence: requiresLiveEvidence,
-                        maxFreshness: maxFreshness,
-                        completion: completion
+                        record, runningApp: runningApp, activeProcessIDs: activeProcessIDs,
+                        expectedTrackIdentifier: nil, requiresLiveEvidence: requiresLiveEvidence,
+                        maxFreshness: maxFreshness, completion: completion
                     )
                 } else {
                     completion(.unknown)
@@ -631,12 +441,9 @@ final class PlayerPlaybackStatusResolver {
         let recordPID = record.processID ?? cached.PID
         guard let recordPID, activeProcessIDs.contains(recordPID),
               PlayerPlaybackRecordValidator.isValid(
-                recordPID: recordPID,
-                recordTimestamp: record.recordedAt,
-                activeProcessPIDs: activeProcessIDs,
-                appProcessID: runningApp.processIdentifier,
-                appLaunchDate: runningApp.launchDate,
-                maxFreshness: .infinity
+                recordPID: recordPID, recordTimestamp: record.recordedAt,
+                activeProcessPIDs: activeProcessIDs, appProcessID: runningApp.processIdentifier,
+                appLaunchDate: runningApp.launchDate, maxFreshness: .infinity
               ) else {
             completion(.unknown)
             return
@@ -644,37 +451,21 @@ final class PlayerPlaybackStatusResolver {
 
         let expected = PlayerTrackIdentity(
             playerTrackID: expectedTrackIdentifier ?? record.trackIdentifier,
-            title: cached.title,
-            artist: cached.artist,
-            album: cached.album,
-            durationMicros: cached.durationMicros
+            title: cached.title, artist: cached.artist, album: cached.album, durationMicros: cached.durationMicros
         )
         MediaRemoteSampleRateProbe.fetchNowPlayingSnapshot(includeArtwork: false) { snapshot in
             let live = snapshot?.trackInfo.payload
             let liveIdentity = PlayerTrackIdentity(
                 playerTrackID: snapshot?.trackIdentifier,
-                title: live?.title,
-                artist: live?.artist,
-                album: live?.album,
-                durationMicros: live?.durationMicros
+                title: live?.title, artist: live?.artist, album: live?.album, durationMicros: live?.durationMicros
             )
             // Single-player recovery validates title/artist/album, track identifier, and duration.
-            let isSameTrack = PlayerTrackIdentity.matches(
-                expected: expected,
-                live: liveIdentity,
-                requiresMatchingSampleRate: false
-            )
+            let isSameTrack = PlayerTrackIdentity.matches(expected: expected, live: liveIdentity, requiresMatchingSampleRate: false)
             completion(PlayerPlaybackRecordValidator.statusFromLiveSnapshot(
-                recordBundleIdentifier: record.bundleIdentifier,
-                recordPID: recordPID,
-                recordIsPlaying: cached.isPlaying,
-                recordTimestamp: record.recordedAt,
-                liveBundleIdentifier: live?.bundleIdentifier,
-                livePID: live?.PID,
-                liveIsPlaying: live?.isPlaying,
-                isSameTrack: isSameTrack,
-                requiresLiveEvidence: requiresLiveEvidence,
-                maxFreshness: maxFreshness
+                recordBundleIdentifier: record.bundleIdentifier, recordPID: recordPID,
+                recordIsPlaying: cached.isPlaying, recordTimestamp: record.recordedAt,
+                liveBundleIdentifier: live?.bundleIdentifier, livePID: live?.PID, liveIsPlaying: live?.isPlaying,
+                isSameTrack: isSameTrack, requiresLiveEvidence: requiresLiveEvidence, maxFreshness: maxFreshness
             ))
         }
     }
@@ -734,8 +525,7 @@ final class PlayerPlaybackStatusResolver {
             compiledSpotifyPlaybackScript = nil
             return nil
         }
-        guard let raw = result.stringValue else { return nil }
-        return Self.parseSpotifyPlaybackStateOutput(raw)
+        return result.stringValue.flatMap(Self.parseSpotifyPlaybackStateOutput)
     }
 
     static func parseSpotifyPlaybackStateOutput(_ output: String) -> SpotifyPlaybackState? {

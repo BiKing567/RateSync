@@ -55,15 +55,10 @@ enum DACSwitchPolicy {
     static let confirmationInterval: TimeInterval = 0.05
     static let readbackRetries = 15
     static let readbackInterval: TimeInterval = 0.1
-    // Includes a bounded player reply and asynchronous pause confirmation.
     static let commandDeadline = playerEventTimeout + Double(confirmationPolls) * confirmationInterval + 1
-
-    // Allow an in-flight command, a recovery, and a final read/set/verify of
-    // the saved volume before the application's last-resort logout deadline.
     static let terminationDeadline = 2 * commandDeadline + 3 * playerEventTimeout
 
-    // Starts *after* pause confirmation. Leave time for the write, all USB
-    // readbacks, the selected settle delay and a complete restart command.
+    // Starts *after* pause confirmation; allows write, USB readbacks, settle delay, and restart.
     static func writeThroughRestartDeadline(settleDelay: TimeInterval) -> TimeInterval {
         1 + Double(readbackRetries) * readbackInterval + settleDelay + commandDeadline
     }
@@ -98,10 +93,7 @@ struct DACSwitchHistory<Track: Hashable> {
 
     func canBegin(_ token: DACSwitchToken<Track>, formatAlreadyApplied: Bool = false) -> Bool {
         guard !formatAlreadyApplied else { return false }
-        if generation != token.generation {
-            return true
-        }
-        return !attempts.contains(token)
+        return generation != token.generation || !attempts.contains(token)
     }
 
     mutating func begin(_ token: DACSwitchToken<Track>, formatAlreadyApplied: Bool) -> Bool {
@@ -123,17 +115,18 @@ struct DACSwitchHistory<Track: Hashable> {
         resumed = (token, now)
     }
 
-    func awaitingPlaybackEcho(track: Track?, generation: UInt64, player: String?, deviceUID: String?,
-                              now: Date) -> Bool {
+    func awaitingPlaybackEcho(track: Track?, generation: UInt64, player: String?, deviceUID: String?, now: Date) -> Bool {
         guard let resumed, (0..<2).contains(now.timeIntervalSince(resumed.at)) else { return false }
         return resumed.token.track == track && resumed.token.generation == generation
             && resumed.token.player == player && resumed.token.deviceUID == deviceUID
     }
 
-    mutating func consumesPlaybackEcho(track: Track, generation: UInt64, player: String?, deviceUID: String?,
-                                       isPlaying: Bool?, now: Date) -> Bool {
-        guard awaitingPlaybackEcho(track: track, generation: generation, player: player,
-                                   deviceUID: deviceUID, now: now) else { return false }
+    mutating func consumesPlaybackEcho(
+        track: Track, generation: UInt64, player: String?, deviceUID: String?, isPlaying: Bool?, now: Date
+    ) -> Bool {
+        guard awaitingPlaybackEcho(track: track, generation: generation, player: player, deviceUID: deviceUID, now: now) else {
+            return false
+        }
         if isPlaying == false { resumed = nil }
         return isPlaying == true
     }
@@ -149,9 +142,7 @@ struct DACSwitchState {
     private(set) var playerTrackID: String?
     private var receivedPause = false
 
-    var ownsPause: Bool {
-        phase != .finished
-    }
+    var ownsPause: Bool { phase != .finished }
 
     mutating func consumesTrackEvent(isCurrent: Bool, isPlaying: Bool?) -> Bool {
         guard isCurrent, phase != .finished else { return false }
@@ -159,13 +150,11 @@ struct DACSwitchState {
             receivedPause = ownsPause
             return receivedPause
         }
-        // After our pause notification, a new play before our restart belongs
-        // to the user. Relinquish ownership even if they immediately pause again.
+        // After our pause notification, a new play before our restart belongs to the user.
         return !(receivedPause && isPlaying == true && phase != .restarting && phase != .recovering)
     }
 
-    /// Returns false for out-of-order timers and completions. A failed write
-    /// or an uncertain command restores playback at its existing position.
+    /// Returns false for out-of-order timers and completions.
     mutating func advance(_ event: Event, enabled: Bool = true) -> Bool {
         switch (phase, event) {
         case (.finished, _): return false
@@ -195,15 +184,8 @@ enum RateGateDecisionPolicy {
         var firstSeen: Date
     }
 
-    static func updateCandidate(
-        current: CandidateTracking?,
-        rate: Float64,
-        generation: UInt64,
-        now: Date
-    ) -> CandidateTracking {
-        if let current, current.rate == rate, current.generation == generation {
-            return current
-        }
+    static func updateCandidate(current: CandidateTracking?, rate: Float64, generation: UInt64, now: Date) -> CandidateTracking {
+        if let current, current.rate == rate, current.generation == generation { return current }
         return CandidateTracking(rate: rate, generation: generation, firstSeen: now)
     }
 
@@ -215,30 +197,17 @@ enum RateGateDecisionPolicy {
         sinceTrackChange >= policy.boundary
     }
 
-    static func isStabilitySatisfied(
-        candidateFirstSeen: Date?,
-        now: Date,
-        requiredPersistence: TimeInterval
-    ) -> Bool {
+    static func isStabilitySatisfied(candidateFirstSeen: Date?, now: Date, requiredPersistence: TimeInterval) -> Bool {
         guard let candidateFirstSeen else { return false }
         return now.timeIntervalSince(candidateFirstSeen) >= requiredPersistence
     }
 
     static func isConfirmed(
-        sinceTrackChange: TimeInterval,
-        candidateFirstSeen: Date?,
-        now: Date,
-        policy: RateGatePolicy,
-        isLocked: Bool
+        sinceTrackChange: TimeInterval, candidateFirstSeen: Date?, now: Date, policy: RateGatePolicy, isLocked: Bool
     ) -> Bool {
-        let boundarySatisfied = isBoundarySatisfied(sinceTrackChange: sinceTrackChange, policy: policy)
-        let persistence = requiredPersistence(isLocked: isLocked, policy: policy)
-        let stabilitySatisfied = isStabilitySatisfied(
-            candidateFirstSeen: candidateFirstSeen,
-            now: now,
-            requiredPersistence: persistence
-        )
-        return boundarySatisfied && stabilitySatisfied
+        isBoundarySatisfied(sinceTrackChange: sinceTrackChange, policy: policy)
+            && isStabilitySatisfied(candidateFirstSeen: candidateFirstSeen, now: now,
+                                    requiredPersistence: requiredPersistence(isLocked: isLocked, policy: policy))
     }
 }
 
@@ -248,20 +217,14 @@ enum RateSwitchingPolicy {
 
     static func gatePolicy(for source: RateSource) -> RateGatePolicy {
         switch source {
-        case .audioQueueLog:
-            return .audioQueue
-        case .appleMusicFormatLog:
-            return .appleMusicFormat
-        case .staleAudioQueueLog, .mediaRemoteProbe, .appleMusicCurrentTrack, .decoderLog, .preset:
-            return .standard
+        case .audioQueueLog: .audioQueue
+        case .appleMusicFormatLog: .appleMusicFormat
+        case .staleAudioQueueLog, .mediaRemoteProbe, .appleMusicCurrentTrack, .decoderLog, .preset: .standard
         }
     }
 
     static func shouldApplyBitDepthChange(
-        isEnabled: Bool,
-        reportedBitDepth: Int?,
-        currentBitDepth: Int?,
-        selectedBitDepth: Int
+        isEnabled: Bool, reportedBitDepth: Int?, currentBitDepth: Int?, selectedBitDepth: Int
     ) -> Bool {
         isEnabled && reportedBitDepth != nil && currentBitDepth != selectedBitDepth
     }
@@ -271,18 +234,13 @@ enum RateSwitchingPolicy {
     }
 }
 
-/// Validates and merges independent sample-rate and bit-depth signals for
-/// non-Apple-Music players (such as Spotify's 44.1 kHz preset paired with
-/// per-track bit-depth detection).
+/// Validates and merges independent sample-rate and bit-depth signals for non-Apple-Music players.
 enum TrackFormatResolutionPolicy {
     struct BitDepthEvidence: Equatable {
         enum Source: Int, Comparable, Equatable {
             case sourceFormatLog = 1
             case mediaRemoteReport = 2
-
-            static func < (lhs: Source, rhs: Source) -> Bool {
-                lhs.rawValue < rhs.rawValue
-            }
+            static func < (lhs: Source, rhs: Source) -> Bool { lhs.rawValue < rhs.rawValue }
         }
 
         let bitDepth: Int
@@ -294,40 +252,23 @@ enum TrackFormatResolutionPolicy {
         let stats: [CMPlayerStats]
         let source: RateSource
         let resolvedBitDepthEvidence: BitDepthEvidence?
-
-        var resolvedBitDepth: Int? {
-            resolvedBitDepthEvidence?.bitDepth
-        }
+        var resolvedBitDepth: Int? { resolvedBitDepthEvidence?.bitDepth }
     }
 
     static func validSampleRate(_ sampleRate: Double?) -> Double? {
-        guard let sampleRate,
-              sampleRate.isFinite,
-              sampleRate > 0,
-              sampleRate <= RateSwitchingPolicy.maxPlausibleSampleRate else {
-            return nil
-        }
+        guard let sampleRate, sampleRate.isFinite, sampleRate > 0,
+              sampleRate <= RateSwitchingPolicy.maxPlausibleSampleRate else { return nil }
         return sampleRate
     }
 
     static func validBitDepth(_ bitDepth: Int?) -> Int? {
-        guard let bitDepth,
-              bitDepth > 0,
-              bitDepth <= RateSwitchingPolicy.maxPlausibleBitDepth else {
-            return nil
-        }
+        guard let bitDepth, bitDepth > 0, bitDepth <= RateSwitchingPolicy.maxPlausibleBitDepth else { return nil }
         return bitDepth
     }
 
-    static func shouldPreferBitDepthEvidence(
-        _ candidate: BitDepthEvidence,
-        over existing: BitDepthEvidence?
-    ) -> Bool {
+    static func shouldPreferBitDepthEvidence(_ candidate: BitDepthEvidence, over existing: BitDepthEvidence?) -> Bool {
         guard let existing else { return true }
-        if candidate.source != existing.source {
-            return candidate.source > existing.source
-        }
-        return candidate.date >= existing.date
+        return candidate.source != existing.source ? candidate.source > existing.source : candidate.date >= existing.date
     }
 
     static func resolveNonAppleMusic(
@@ -344,89 +285,53 @@ enum TrackFormatResolutionPolicy {
     ) -> NonAppleMusicResolution {
         let probeRate = validSampleRate(mediaRemoteSampleRate) ?? validSampleRate(cachedSampleRate)
         let probeDepth = validBitDepth(mediaRemoteBitDepth)
-        let probeEvidence = probeDepth.map {
-            BitDepthEvidence(bitDepth: $0, source: .mediaRemoteReport, date: now)
-        }
+        let probeEvidence = probeDepth.map { BitDepthEvidence(bitDepth: $0, source: .mediaRemoteReport, date: now) }
         let liveLogEvidence = logStats
-            .compactMap { stat -> BitDepthEvidence? in
-                guard let bitDepth = validBitDepth(stat.bitDepth) else { return nil }
-                return BitDepthEvidence(bitDepth: bitDepth, source: .sourceFormatLog, date: stat.date)
-            }
+            .compactMap { stat in validBitDepth(stat.bitDepth).map { BitDepthEvidence(bitDepth: $0, source: .sourceFormatLog, date: stat.date) } }
             .max(by: { $0.date < $1.date })
 
         var bestBitDepth = enableBitDepthDetection
             ? cachedBitDepthEvidence.flatMap { validBitDepth($0.bitDepth) != nil ? $0 : nil }
             : nil
-        if let liveLogEvidence, shouldPreferBitDepthEvidence(liveLogEvidence, over: bestBitDepth) {
-            bestBitDepth = liveLogEvidence
-        }
-        if let probeEvidence, shouldPreferBitDepthEvidence(probeEvidence, over: bestBitDepth) {
-            bestBitDepth = probeEvidence
-        }
+        if let liveLogEvidence, shouldPreferBitDepthEvidence(liveLogEvidence, over: bestBitDepth) { bestBitDepth = liveLogEvidence }
+        if let probeEvidence, shouldPreferBitDepthEvidence(probeEvidence, over: bestBitDepth) { bestBitDepth = probeEvidence }
         let mergedBitDepth = enableBitDepthDetection ? bestBitDepth?.bitDepth : probeDepth
+        let usesMediaRemoteBitDepth = enableBitDepthDetection ? bestBitDepth?.source == .mediaRemoteReport : probeDepth != nil
 
         if let probeRate {
-            let stat = CMPlayerStats(sampleRate: probeRate, bitDepth: mergedBitDepth, date: now)
             return NonAppleMusicResolution(
-                stats: [stat],
+                stats: [CMPlayerStats(sampleRate: probeRate, bitDepth: mergedBitDepth, date: now)],
                 source: .mediaRemoteProbe,
                 resolvedBitDepthEvidence: bestBitDepth
             )
         }
-
         if let presetRate = validSampleRate(presetSampleRate) {
-            let source: RateSource
-            if enableBitDepthDetection, bestBitDepth?.source == .mediaRemoteReport {
-                source = .mediaRemoteProbe
-            } else if enableBitDepthDetection, liveLogEvidence != nil {
-                source = audioQueueSource
-            } else if !enableBitDepthDetection, probeDepth != nil {
-                source = .mediaRemoteProbe
-            } else {
-                source = .preset
-            }
-            let stat = CMPlayerStats(sampleRate: presetRate, bitDepth: mergedBitDepth, date: now)
+            let source: RateSource = usesMediaRemoteBitDepth ? .mediaRemoteProbe
+                : (enableBitDepthDetection && liveLogEvidence != nil ? audioQueueSource : .preset)
             return NonAppleMusicResolution(
-                stats: [stat],
+                stats: [CMPlayerStats(sampleRate: presetRate, bitDepth: mergedBitDepth, date: now)],
                 source: source,
                 resolvedBitDepthEvidence: bestBitDepth
             )
         }
-
-        if let first = logStats.first,
-           let logRate = validSampleRate(first.sampleRate) {
+        if let first = logStats.first, let logRate = validSampleRate(first.sampleRate) {
             var mergedStats = logStats
             mergedStats[0] = CMPlayerStats(
-                sampleRate: logRate,
-                bitDepth: mergedBitDepth,
-                date: first.date,
-                isAppleMusicFormat: first.isAppleMusicFormat,
-                isDolbyAtmos: first.isDolbyAtmos,
-                isSpatialAudio: first.isSpatialAudio,
-                trackIdentifier: first.trackIdentifier
+                sampleRate: logRate, bitDepth: mergedBitDepth, date: first.date,
+                isAppleMusicFormat: first.isAppleMusicFormat, isDolbyAtmos: first.isDolbyAtmos,
+                isSpatialAudio: first.isSpatialAudio, trackIdentifier: first.trackIdentifier
             )
-            let source: RateSource = (enableBitDepthDetection && bestBitDepth?.source == .mediaRemoteReport)
-                || (!enableBitDepthDetection && probeDepth != nil)
-                ? .mediaRemoteProbe
-                : defaultLogSource
             return NonAppleMusicResolution(
                 stats: mergedStats,
-                source: source,
+                source: usesMediaRemoteBitDepth ? .mediaRemoteProbe : defaultLogSource,
                 resolvedBitDepthEvidence: bestBitDepth
             )
         }
-
-        return NonAppleMusicResolution(
-            stats: [],
-            source: defaultLogSource,
-            resolvedBitDepthEvidence: bestBitDepth
-        )
+        return NonAppleMusicResolution(stats: [], source: defaultLogSource, resolvedBitDepthEvidence: bestBitDepth)
     }
 }
 
-/// Bounds MediaRemote and OSLog format probing per track or playback-resume
-/// window so missing fields do not permanently blacklist an app across tracks,
-/// while avoiding unbounded polling and OSLog queries when bit depth is unknown.
+/// Bounds MediaRemote and OSLog format probing per track or playback-resume window.
 struct FormatProbeBudget: Equatable {
     static let maxMediaRemoteMissesPerWindow = 2
     static let maxLogProbesWithoutBitDepthPerWindow = 3
@@ -455,11 +360,8 @@ struct FormatProbeBudget: Equatable {
     }
 
     func shouldProbeMediaRemote(now: Date, ignoreCooldown: Bool = false) -> Bool {
-        guard !isPaused else { return false }
-        guard mediaRemoteMisses < Self.maxMediaRemoteMissesPerWindow else { return false }
-        if !ignoreCooldown,
-           let lastMediaRemoteProbeAt,
-           now.timeIntervalSince(lastMediaRemoteProbeAt) < Self.probeCooldown {
+        guard !isPaused, mediaRemoteMisses < Self.maxMediaRemoteMissesPerWindow else { return false }
+        if !ignoreCooldown, let lastMediaRemoteProbeAt, now.timeIntervalSince(lastMediaRemoteProbeAt) < Self.probeCooldown {
             return false
         }
         return true
@@ -467,33 +369,18 @@ struct FormatProbeBudget: Equatable {
 
     mutating func recordMediaRemoteAttempt(hasSampleRate: Bool, hasBitDepth: Bool, now: Date) {
         lastMediaRemoteProbeAt = now
-        if hasSampleRate || hasBitDepth {
-            mediaRemoteMisses = 0
-        } else {
-            mediaRemoteMisses += 1
-        }
+        mediaRemoteMisses = (hasSampleRate || hasBitDepth) ? 0 : (mediaRemoteMisses + 1)
     }
 
     func shouldProbeLogs(
-        hasPresetSampleRate: Bool,
-        hasMediaRemoteBitDepth: Bool,
-        enableBitDepthDetection: Bool,
-        now: Date,
-        ignoreCooldown: Bool = false
+        hasPresetSampleRate: Bool, hasMediaRemoteBitDepth: Bool, enableBitDepthDetection: Bool,
+        now: Date, ignoreCooldown: Bool = false
     ) -> Bool {
         guard !isPaused else { return false }
-        guard hasPresetSampleRate else {
-            return true
-        }
-        guard enableBitDepthDetection, !hasMediaRemoteBitDepth else {
-            return false
-        }
-        guard logProbesWithoutBitDepth < Self.maxLogProbesWithoutBitDepthPerWindow else {
-            return false
-        }
-        if !ignoreCooldown,
-           let lastLogProbeAt,
-           now.timeIntervalSince(lastLogProbeAt) < Self.probeCooldown {
+        guard hasPresetSampleRate else { return true }
+        guard enableBitDepthDetection, !hasMediaRemoteBitDepth,
+              logProbesWithoutBitDepth < Self.maxLogProbesWithoutBitDepthPerWindow else { return false }
+        if !ignoreCooldown, let lastLogProbeAt, now.timeIntervalSince(lastLogProbeAt) < Self.probeCooldown {
             return false
         }
         return true
@@ -501,59 +388,41 @@ struct FormatProbeBudget: Equatable {
 
     mutating func recordLogAttempt(foundBitDepth: Bool, now: Date) {
         lastLogProbeAt = now
-        if foundBitDepth {
-            logProbesWithoutBitDepth = 0
-        } else {
-            logProbesWithoutBitDepth += 1
-        }
+        logProbesWithoutBitDepth = foundBitDepth ? 0 : (logProbesWithoutBitDepth + 1)
     }
 }
 
 enum AppleMusicSampleRateQueryResult: Equatable {
-    case sampleRate(Double)
-    case missingValue
-    case notPlaying
-    case unavailable
+    case sampleRate(Double), missingValue, notPlaying, unavailable
 
     var logLabel: String {
         switch self {
-        case .sampleRate(let sampleRate): return "sampleRate=\(sampleRate)"
-        case .missingValue: return "missing value"
-        case .notPlaying: return "not playing"
-        case .unavailable: return "unavailable"
+        case .sampleRate(let sampleRate): "sampleRate=\(sampleRate)"
+        case .missingValue: "missing value"
+        case .notPlaying: "not playing"
+        case .unavailable: "unavailable"
         }
     }
 }
 
 enum AppleMusicSampleRateResolution: Equatable {
-    case apply(Double)
-    case retry(after: TimeInterval)
-    case fallbackToLogs
-    case noPlayback
+    case apply(Double), retry(after: TimeInterval), fallbackToLogs, noPlayback
 }
 
 enum AppleMusicSampleRatePolicy {
     static let maximumWait: TimeInterval = 6.0
     static let retryInterval: TimeInterval = 0.5
 
-    static func resolution(
-        for result: AppleMusicSampleRateQueryResult,
-        elapsed: TimeInterval
-    ) -> AppleMusicSampleRateResolution {
+    static func resolution(for result: AppleMusicSampleRateQueryResult, elapsed: TimeInterval) -> AppleMusicSampleRateResolution {
         switch result {
         case .sampleRate(let rate):
-            guard rate.isFinite, rate > 0, rate <= RateSwitchingPolicy.maxPlausibleSampleRate else {
-                return .fallbackToLogs
-            }
-            return .apply(rate)
+            guard let validRate = TrackFormatResolutionPolicy.validSampleRate(rate) else { return .fallbackToLogs }
+            return .apply(validRate)
         case .missingValue:
             let remaining = maximumWait - max(0, elapsed)
-            guard remaining > 0 else { return .fallbackToLogs }
-            return .retry(after: min(retryInterval, remaining))
-        case .notPlaying:
-            return .noPlayback
-        case .unavailable:
-            return .fallbackToLogs
+            return remaining > 0 ? .retry(after: min(retryInterval, remaining)) : .fallbackToLogs
+        case .notPlaying: return .noPlayback
+        case .unavailable: return .fallbackToLogs
         }
     }
 }
@@ -571,33 +440,19 @@ enum AppleMusicFormatProbePolicy {
     static func retryDelay(after elapsed: TimeInterval, hasPriorityEvidence: Bool) -> TimeInterval? {
         guard !hasPriorityEvidence, elapsed.isFinite else { return nil }
         let remaining = AppleMusicSampleRatePolicy.maximumWait - max(0, elapsed)
-        guard remaining > 0 else { return nil }
-        return min(AppleMusicSampleRatePolicy.retryInterval, remaining)
+        return remaining > 0 ? min(AppleMusicSampleRatePolicy.retryInterval, remaining) : nil
     }
 
-    /// The initial probe is bounded by the six-second current-track window,
-    /// but a decoder line can arrive after that probe completed. Allow a
-    /// cooldown-limited follow-up scan for the same playback generation within
-    /// `maxProbeWindow`, while skipping scans when paused or inactive.
     static func shouldSchedule(
-        generation: UInt64,
-        scheduledGeneration: UInt64?,
-        completedGeneration: UInt64?,
-        lastCompletedAt: Date?,
-        now: Date,
-        trackStartedAt: Date? = nil,
+        generation: UInt64, scheduledGeneration: UInt64?, completedGeneration: UInt64?,
+        lastCompletedAt: Date?, now: Date, trackStartedAt: Date? = nil,
         sampleRateState: AppleMusicSampleRateState = .waiting
     ) -> Bool {
-        if sampleRateState == .notPlaying || sampleRateState == .inactive {
-            return false
-        }
+        if sampleRateState == .notPlaying || sampleRateState == .inactive { return false }
         guard scheduledGeneration != generation else { return false }
         guard completedGeneration == generation else { return true }
-        if let trackStartedAt, now.timeIntervalSince(trackStartedAt) > maxProbeWindow {
-            return false
-        }
-        guard let lastCompletedAt else { return true }
-        return now.timeIntervalSince(lastCompletedAt) >= refreshInterval
+        if let trackStartedAt, now.timeIntervalSince(trackStartedAt) > maxProbeWindow { return false }
+        return lastCompletedAt.map { now.timeIntervalSince($0) >= refreshInterval } ?? true
     }
 }
 
@@ -605,82 +460,46 @@ enum AppleMusicPlaybackRecoveryPolicy {
     static let retryInterval: TimeInterval = 3.0
     static let maxResumeChecks: Int = 2
 
-    /// A paused player can keep the same Now Playing track snapshot. Keep a
-    /// bounded recheck for unlocked tracks so a quick pause/resume right after
-    /// track change is caught, without polling indefinitely while paused.
-    static func retryDelay(
-        hasCurrentTrack: Bool,
-        isTrackLocked: Bool = false,
-        attempts: Int = 0
-    ) -> TimeInterval? {
-        guard hasCurrentTrack, !isTrackLocked, attempts < maxResumeChecks else {
-            return nil
-        }
+    static func retryDelay(hasCurrentTrack: Bool, isTrackLocked: Bool = false, attempts: Int = 0) -> TimeInterval? {
+        guard hasCurrentTrack, !isTrackLocked, attempts < maxResumeChecks else { return nil }
         return retryInterval
     }
 }
 
 enum AppleMusicCurrentTrackRateAction: Equatable {
-    case applyCurrentTrackRate
-    case applyPriorityFormat
-    case waitForAtmosProbe
-    case fallbackToLogs
+    case applyCurrentTrackRate, applyPriorityFormat, waitForAtmosProbe, fallbackToLogs
 }
 
 enum AppleMusicSampleRateState: Equatable {
-    case inactive
-    case waiting
-    case querying
-    case resolved(Double)
-    case fallbackToLogs
-    case notPlaying
+    case inactive, waiting, querying, resolved(Double), fallbackToLogs, notPlaying
 }
 
 enum AppleMusicCurrentTrackRatePolicy {
-    /// Music can briefly expose the previous/rendering variant's rate while a
-    /// high-resolution track is settling. Recheck the same track after this
-    /// short cooldown instead of treating the first valid value as final.
     static let revalidationInterval: TimeInterval = 2.0
     static let maxRevalidationWindow: TimeInterval = 8.0
     static let recoveryProbeInterval: TimeInterval = 2.5
     static let maxRecoveryAttempts: Int = 2
 
     static func shouldRevalidate(
-        lastQueriedAt: Date?,
-        now: Date,
-        trackStartedAt: Date? = nil,
-        isTrackLocked: Bool = false
+        lastQueriedAt: Date?, now: Date, trackStartedAt: Date? = nil, isTrackLocked: Bool = false
     ) -> Bool {
-        if isTrackLocked,
-           let trackStartedAt,
-           now.timeIntervalSince(trackStartedAt) > maxRevalidationWindow {
-            return false
-        }
-        guard let lastQueriedAt else { return true }
-        return now.timeIntervalSince(lastQueriedAt) >= revalidationInterval
+        if isTrackLocked, let trackStartedAt, now.timeIntervalSince(trackStartedAt) > maxRevalidationWindow { return false }
+        return lastQueriedAt.map { now.timeIntervalSince($0) >= revalidationInterval } ?? true
     }
 
-    static func shouldPreserveCurrentTrackRateOnFallback(
-        hasKnownCurrentTrackRate: Bool
-    ) -> Bool {
+    static func shouldPreserveCurrentTrackRateOnFallback(hasKnownCurrentTrackRate: Bool) -> Bool {
         hasKnownCurrentTrackRate
     }
 
     static func shouldScheduleRecoveryProbe(
-        state: AppleMusicSampleRateState,
-        hasKnownCurrentTrackRate: Bool,
-        attempts: Int
+        state: AppleMusicSampleRateState, hasKnownCurrentTrackRate: Bool, attempts: Int
     ) -> Bool {
-        if case .fallbackToLogs = state, !hasKnownCurrentTrackRate, attempts < maxRecoveryAttempts {
-            return true
-        }
+        if case .fallbackToLogs = state, !hasKnownCurrentTrackRate, attempts < maxRecoveryAttempts { return true }
         return false
     }
 
     static func action(
-        hasCurrentTrackRate: Bool,
-        hasPriorityEvidence: Bool,
-        atmosProbeCompleted: Bool
+        hasCurrentTrackRate: Bool, hasPriorityEvidence: Bool, atmosProbeCompleted: Bool
     ) -> AppleMusicCurrentTrackRateAction {
         if hasPriorityEvidence { return .applyPriorityFormat }
         if hasCurrentTrackRate { return .applyCurrentTrackRate }
@@ -703,12 +522,7 @@ enum SteadyStatePollingPolicy {
         let bitDepth: Int?
         let sourceSampleRate: Float64?
 
-        init(
-            deviceUID: String?,
-            sampleRate: Float64,
-            bitDepth: Int? = nil,
-            sourceSampleRate: Float64? = nil
-        ) {
+        init(deviceUID: String?, sampleRate: Float64, bitDepth: Int? = nil, sourceSampleRate: Float64? = nil) {
             self.deviceUID = deviceUID
             self.sampleRate = sampleRate
             self.bitDepth = bitDepth
@@ -716,17 +530,10 @@ enum SteadyStatePollingPolicy {
         }
     }
 
-    /// Returns whether the active output device currently matches the format
-    /// already confirmed for the current track (either via a completed switch
-    /// in `lockedSampleRate` or an equal-rate confirmation in `confirmedMatch`).
     static func isDeviceMatched(
-        lockedSampleRate: Float64?,
-        lockedBitDepth: Int? = nil,
-        lockedDeviceUID: String? = nil,
-        confirmedMatch: ConfirmedDeviceMatch? = nil,
-        currentDeviceUID: String?,
-        currentDeviceSampleRate: Float64?,
-        currentDeviceBitDepth: Int? = nil,
+        lockedSampleRate: Float64?, lockedBitDepth: Int? = nil, lockedDeviceUID: String? = nil,
+        confirmedMatch: ConfirmedDeviceMatch? = nil, currentDeviceUID: String?,
+        currentDeviceSampleRate: Float64?, currentDeviceBitDepth: Int? = nil,
         enableBitDepthDetection: Bool = false
     ) -> Bool {
         let expectedSampleRate: Float64
@@ -734,66 +541,29 @@ enum SteadyStatePollingPolicy {
         let expectedDeviceUID: String?
 
         if let confirmedMatch {
-            expectedSampleRate = confirmedMatch.sampleRate
-            expectedBitDepth = confirmedMatch.bitDepth
-            expectedDeviceUID = confirmedMatch.deviceUID
+            (expectedSampleRate, expectedBitDepth, expectedDeviceUID) = (confirmedMatch.sampleRate, confirmedMatch.bitDepth, confirmedMatch.deviceUID)
         } else if let lockedSampleRate {
-            expectedSampleRate = lockedSampleRate
-            expectedBitDepth = lockedBitDepth
-            expectedDeviceUID = lockedDeviceUID
+            (expectedSampleRate, expectedBitDepth, expectedDeviceUID) = (lockedSampleRate, lockedBitDepth, lockedDeviceUID)
         } else {
             return false
         }
 
-        if let expectedDeviceUID, let currentDeviceUID, expectedDeviceUID != currentDeviceUID {
-            return false
-        } else if expectedDeviceUID != nil && currentDeviceUID == nil {
-            return false
-        }
-
-        guard let currentDeviceSampleRate,
-              currentDeviceSampleRate == expectedSampleRate else {
+        if let expectedDeviceUID, expectedDeviceUID != currentDeviceUID { return false }
+        guard let currentDeviceSampleRate, currentDeviceSampleRate == expectedSampleRate else { return false }
+        if enableBitDepthDetection, let expectedBitDepth, let currentDeviceBitDepth, currentDeviceBitDepth != expectedBitDepth {
             return false
         }
-
-        if enableBitDepthDetection,
-           let expectedBitDepth,
-           let currentDeviceBitDepth,
-           currentDeviceBitDepth != expectedBitDepth {
-            return false
-        }
-
         return true
     }
 
-    /// Determines whether the periodic safety-net poll (`startPolling`) needs to run
-    /// the full detection pipeline for the current track.
-    ///
-    /// - When Apple Music is paused (`.notPlaying`), periodic polling is skipped so
-    ///   AppleScript and OSLogStore are not repeatedly queried while paused.
-    /// - Once the current track has a confirmed device match on the active output device,
-    ///   no pending candidate is waiting for confirmation, and the initial settling window
-    ///   has elapsed, periodic polling skips in O(1) without querying AppleScript or OSLogStore.
     static func shouldPollTrack(
-        hasCurrentTrack: Bool,
-        isTrackLocked: Bool,
-        isDeviceMatched: Bool? = nil,
-        hasPendingCandidate: Bool,
-        appleMusicState: AppleMusicSampleRateState,
-        trackStartedAt: Date?,
-        now: Date,
-        isPlaybackPaused: Bool = false
+        hasCurrentTrack: Bool, isTrackLocked: Bool, isDeviceMatched: Bool? = nil,
+        hasPendingCandidate: Bool, appleMusicState: AppleMusicSampleRateState,
+        trackStartedAt: Date?, now: Date, isPlaybackPaused: Bool = false
     ) -> Bool {
-        guard hasCurrentTrack else { return false }
-        if isPlaybackPaused || appleMusicState == .notPlaying {
-            return false
-        }
-        let settledOnDevice = isDeviceMatched ?? isTrackLocked
-        if settledOnDevice && !hasPendingCandidate {
-            if let trackStartedAt {
-                return now.timeIntervalSince(trackStartedAt) <= settlingWindow
-            }
-            return false
+        guard hasCurrentTrack, !isPlaybackPaused, appleMusicState != .notPlaying else { return false }
+        if (isDeviceMatched ?? isTrackLocked) && !hasPendingCandidate {
+            return trackStartedAt.map { now.timeIntervalSince($0) <= settlingWindow } ?? false
         }
         return true
     }
@@ -801,43 +571,28 @@ enum SteadyStatePollingPolicy {
 
 /// Coalesces rapid or backlogged track-change and clear events into a single slot
 /// while preserving causal ordering between `enqueue(_:)` and `enqueueClear()`.
-///
-/// When the serial switching queue is busy (e.g. during an `OSLogStore` scan),
-/// newly arriving `TrackInfo` events (each carrying ~1–4 MiB of artwork) overwrite
-/// `pending` under a lock and immediately release the superseded event instead of
-/// accumulating N separate closures in the GCD queue.
 final class PendingTrackEventCoalescer<Event> {
     enum Action {
-        case event(Event)
-        case clear
-        case clearThenEvent(Event)
-        case resetArbitration
-        case resetArbitrationThenEvent(Event)
+        case event(Event), clear, clearThenEvent(Event), resetArbitration, resetArbitrationThenEvent(Event)
 
         var event: Event? {
             switch self {
-            case .event(let event), .clearThenEvent(let event), .resetArbitrationThenEvent(let event):
-                return event
-            case .clear, .resetArbitration:
-                return nil
+            case .event(let event), .clearThenEvent(let event), .resetArbitrationThenEvent(let event): event
+            case .clear, .resetArbitration: nil
             }
         }
 
         var includesClear: Bool {
             switch self {
-            case .clear, .clearThenEvent:
-                return true
-            case .event, .resetArbitration, .resetArbitrationThenEvent:
-                return false
+            case .clear, .clearThenEvent: true
+            case .event, .resetArbitration, .resetArbitrationThenEvent: false
             }
         }
 
         var includesResetArbitration: Bool {
             switch self {
-            case .resetArbitration, .resetArbitrationThenEvent:
-                return true
-            case .event, .clear, .clearThenEvent:
-                return false
+            case .resetArbitration, .resetArbitrationThenEvent: true
+            case .event, .clear, .clearThenEvent: false
             }
         }
     }
@@ -846,546 +601,280 @@ final class PendingTrackEventCoalescer<Event> {
     private var pending: Action?
     private var isDrainScheduled = false
 
-    /// Stores only the latest event, immediately releasing any superseded event.
-    /// Preserves causal ordering if a clear occurred prior to this event while queued.
-    /// When `shouldOverwrite` is provided and an existing event is pending, calls it under the lock;
-    /// if it returns `false`, the new event is rejected without overwriting.
-    /// When `merge` is provided and an existing event is pending, it merges existing state into the new event.
-    /// Returns `true` if the caller should schedule a drain block on the target queue.
     func enqueue(
         _ event: Event,
         shouldOverwrite: ((Event, Event) -> Bool)? = nil,
         merge: ((Event, Event) -> Event)? = nil
     ) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-
-        if let existing = pending?.event {
-            if let shouldOverwrite, !shouldOverwrite(existing, event) {
-                return false
+        lock.withLock {
+            let next: Event
+            if let existing = pending?.event {
+                if let shouldOverwrite, !shouldOverwrite(existing, event) { return false }
+                next = merge?(existing, event) ?? event
+            } else {
+                next = event
             }
-            let merged = merge?(existing, event) ?? event
-            switch pending {
-            case .event:
-                pending = .event(merged)
-            case .clearThenEvent:
-                pending = .clearThenEvent(merged)
-            case .resetArbitrationThenEvent:
-                pending = .resetArbitrationThenEvent(merged)
-            default:
-                pending = .event(merged)
+            if pending?.includesClear == true {
+                pending = .clearThenEvent(next)
+            } else if pending?.includesResetArbitration == true {
+                pending = .resetArbitrationThenEvent(next)
+            } else {
+                pending = .event(next)
             }
-        } else {
-            switch pending {
-            case nil, .event:
-                pending = .event(event)
-            case .clear, .clearThenEvent:
-                pending = .clearThenEvent(event)
-            case .resetArbitration, .resetArbitrationThenEvent:
-                pending = .resetArbitrationThenEvent(event)
-            }
+            return markDrainIfNeededLocked()
         }
-        if isDrainScheduled {
-            return false
-        }
-        isDrainScheduled = true
-        return true
     }
 
-    /// Enqueues a clear action, immediately releasing any pending event that arrived before it.
-    /// Returns `true` if the caller should schedule a drain block on the target queue.
     @discardableResult
     func enqueueClear() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        pending = .clear
-        if isDrainScheduled {
-            return false
+        lock.withLock {
+            pending = .clear
+            return markDrainIfNeededLocked()
         }
-        isDrainScheduled = true
-        return true
     }
 
-    /// Enqueues a reset of player arbitration state without clearing the now-playing track on output devices.
-    /// If an event is pending, preserves it so it is processed under the fresh arbitration state.
-    /// Returns `true` if the caller should schedule a drain block on the target queue.
     @discardableResult
     func enqueueResetArbitration() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        switch pending {
-        case nil:
-            pending = .resetArbitration
-        case .event(let event):
-            pending = .resetArbitrationThenEvent(event)
-        case .clear, .clearThenEvent:
-            // Explicit clear already resets arbitration and clears the track
-            break
-        case .resetArbitration, .resetArbitrationThenEvent:
-            break
+        lock.withLock {
+            switch pending {
+            case nil: pending = .resetArbitration
+            case .event(let event): pending = .resetArbitrationThenEvent(event)
+            case .clear, .clearThenEvent, .resetArbitration, .resetArbitrationThenEvent: break
+            }
+            return markDrainIfNeededLocked()
         }
-        if isDrainScheduled {
-            return false
+    }
+
+    func takeNextAction() -> Action? {
+        lock.withLock {
+            guard let next = pending else {
+                isDrainScheduled = false
+                return nil
+            }
+            pending = nil
+            return next
         }
+    }
+
+    func takeNext() -> Event? { takeNextAction()?.event }
+    func clear() { _ = enqueueClear() }
+
+    private func markDrainIfNeededLocked() -> Bool {
+        if isDrainScheduled { return false }
         isDrainScheduled = true
         return true
-    }
-
-    /// Atomically pops the next coalesced action (including whether a clear preceded the latest event).
-    /// Keeps `isDrainScheduled = true` while items remain so incoming events coalesce into the active drain loop;
-    /// resets `isDrainScheduled = false` only when the queue is drained and returns `nil`.
-    func takeNextAction() -> Action? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let next = pending else {
-            isDrainScheduled = false
-            return nil
-        }
-        pending = nil
-        return next
-    }
-
-    /// Convenience for callers/tests that only inspect the latest pending event.
-    func takeNext() -> Event? {
-        takeNextAction()?.event
-    }
-
-    func clear() {
-        _ = enqueueClear()
     }
 }
 
 enum MenuSelectionState {
-    static func isSelected(
-        selectedIdentifier: String?,
-        optionIdentifier: String?
-    ) -> Bool {
+    static func isSelected(selectedIdentifier: String?, optionIdentifier: String?) -> Bool {
         selectedIdentifier == optionIdentifier
     }
 }
 
 enum AppleMusicFormatPolicy {
     static func shouldReplaceCachedFormat(
-        currentIsPriorityFormat: Bool,
-        incomingIsPriorityFormat: Bool,
-        currentIsAttributedToTrack: Bool = true,
-        incomingIsNewer: Bool = false
+        currentIsPriorityFormat: Bool, incomingIsPriorityFormat: Bool,
+        currentIsAttributedToTrack: Bool = true, incomingIsNewer: Bool = false
     ) -> Bool {
-        if incomingIsPriorityFormat {
-            return true
-        }
-        if !currentIsPriorityFormat {
-            return true
-        }
-        return !currentIsAttributedToTrack && incomingIsNewer
+        incomingIsPriorityFormat || !currentIsPriorityFormat || (!currentIsAttributedToTrack && incomingIsNewer)
     }
 
-    /// Priority format evidence (Dolby Atmos / Spatial Audio) may only bypass AppleScript or
-    /// override a confirmed current-track sample rate when it is fresh for the current track
-    /// AND explicitly attributed to the current playback track.
     static func canOverrideConfirmedTrackRate(
-        formatEvidence: CMPlayerStats?,
-        expectedTrackID: String? = nil,
-        expectedTrackTitle: String? = nil,
-        trackStartedAt: Date?,
-        isAttributedToCurrentTrack: Bool = false
+        formatEvidence: CMPlayerStats?, expectedTrackID: String? = nil, expectedTrackTitle: String? = nil,
+        trackStartedAt: Date?, isAttributedToCurrentTrack: Bool = false
     ) -> Bool {
-        guard let formatEvidence, formatEvidence.isPriorityAppleMusicFormat else {
-            return false
-        }
-        if let trackStartedAt, formatEvidence.date < trackStartedAt {
-            return false
-        }
-        return isAttributedToCurrentTrack
-            || formatEvidence.isAttributed(trackID: expectedTrackID, title: expectedTrackTitle)
+        guard let formatEvidence, formatEvidence.isPriorityAppleMusicFormat else { return false }
+        if let trackStartedAt, formatEvidence.date < trackStartedAt { return false }
+        return isAttributedToCurrentTrack || formatEvidence.isAttributed(trackID: expectedTrackID, title: expectedTrackTitle)
     }
 
     enum LiveVerificationOutcome: Equatable {
-        case authorized
-        case rejected
-        case requiresEvidenceRecollection(discoveredTrackID: String)
+        case authorized, rejected, requiresEvidenceRecollection(discoveredTrackID: String)
     }
 
-    /// Determines how strictly the final live Apple Music playback check must match
-    /// the candidate sample rate.
-    ///
-    /// - Confirmed AppleScript current-track rates require an exact live sample-rate match.
-    /// - Priority Atmos / Spatial Audio logs that are not mismatched with the current track
-    ///   use their own rendering sample rate (e.g. 48 kHz even when the track property is 96 kHz),
-    ///   so live sample-rate comparison is ignored.
-    /// - Ordinary PCM format logs and decoder logs must obey any live sample rate reported
-    ///   by Apple Music (`.rejectMismatchIfReported`).
     static func sampleRateMatchMode(
-        for source: RateSource,
-        format: CMPlayerStats,
-        expectedTrackID: String? = nil,
-        expectedTrackTitle: String? = nil
+        for source: RateSource, format: CMPlayerStats, expectedTrackID: String? = nil, expectedTrackTitle: String? = nil
     ) -> SampleRateMatchMode {
-        if source == .appleMusicCurrentTrack {
-            return .requireExact
-        }
-        if format.isPriorityAppleMusicFormat
-            && !format.isMismatched(trackID: expectedTrackID, title: expectedTrackTitle) {
+        if source == .appleMusicCurrentTrack { return .requireExact }
+        if format.isPriorityAppleMusicFormat && !format.isMismatched(trackID: expectedTrackID, title: expectedTrackTitle) {
             return .ignore
         }
         return .rejectMismatchIfReported
     }
 
-    /// Evaluates Apple Music's live playback identity against a pending write candidate.
-    ///
-    /// When the candidate had no bound track ID (`expected.playerTrackID == nil`),
-    /// live verification discovers a track ID for the first time (`live.playerTrackID != nil`),
-    /// and either live verification has no sample rate (`live.sampleRate == nil`) or
-    /// `sampleRateMatchMode == .ignore` (Atmos/spatial candidates), the old candidate cannot be
-    /// trusted to belong to the newly identified track. Keep the DAC unchanged and re-collect
-    /// evidence for that track ID.
     static func verifyLiveWriteCandidate(
-        expected: PlayerTrackIdentity,
-        live: PlayerTrackIdentity,
-        sampleRateMatchMode: SampleRateMatchMode
+        expected: PlayerTrackIdentity, live: PlayerTrackIdentity, sampleRateMatchMode: SampleRateMatchMode
     ) -> LiveVerificationOutcome {
-        guard PlayerTrackIdentity.matches(
-            expected: expected,
-            live: live,
-            sampleRateMatchMode: sampleRateMatchMode
-        ) else {
+        guard PlayerTrackIdentity.matches(expected: expected, live: live, sampleRateMatchMode: sampleRateMatchMode) else {
             return .rejected
         }
-        if expected.playerTrackID == nil,
-           let discoveredTrackID = live.playerTrackID,
+        if expected.playerTrackID == nil, let discoveredTrackID = live.playerTrackID,
            live.sampleRate == nil || sampleRateMatchMode == .ignore {
             return .requiresEvidenceRecollection(discoveredTrackID: discoveredTrackID)
         }
         return .authorized
     }
 
-    /// Filters parsed Apple Music console logs for fallback resolution.
-    ///
-    /// - Explicitly mismatched logs (carrying a non-private identifier for another track) are always rejected.
-    /// - Unattributed high-level format logs (`isAppleMusicFormat` with no identifier or `<private>`) must not
-    ///   predate `trackStartedAt`, preventing stale Atmos/format logs from a previous track's tail from entering.
-    /// - Decoder logs (`!isAppleMusicFormat`) and explicitly matched format logs may use `toleranceThreshold`
-    ///   (`lastTrackChangeDate`, slightly before the MediaRemote notification arrival time) because
-    ///   a new track often begins decoding slightly before the track-change notification arrives.
-    static func filterFallbackLogs(
-        _ rawStats: [CMPlayerStats],
-        expectedTrackID: String? = nil,
-        expectedTrackTitle: String? = nil,
-        trackStartedAt: Date?,
-        toleranceThreshold: Date?
-    ) -> [CMPlayerStats] {
-        rawStats.filter { stat in
-            switch stat.attribution(trackID: expectedTrackID, title: expectedTrackTitle) {
-            case .mismatched:
-                return false
-            case .matched:
-                if let toleranceThreshold {
-                    return stat.date >= toleranceThreshold
-                }
-                if let trackStartedAt {
-                    return stat.date >= trackStartedAt
-                }
-                return true
-            case .unattributed:
-                if stat.isAppleMusicFormat, let trackStartedAt {
-                    return stat.date >= trackStartedAt
-                }
-                if let toleranceThreshold {
-                    return stat.date >= toleranceThreshold
-                }
-                if let trackStartedAt {
-                    return stat.date >= trackStartedAt
-                }
-                return true
-            }
+    private static func isEvidenceWithinWindow(
+        _ stat: CMPlayerStats, expectedTrackID: String?, expectedTrackTitle: String?,
+        matchedBoundary: Date?, unattributedBoundary: Date?
+    ) -> Bool {
+        switch stat.attribution(trackID: expectedTrackID, title: expectedTrackTitle) {
+        case .mismatched: false
+        case .matched: matchedBoundary.map { stat.date >= $0 } ?? true
+        case .unattributed: unattributedBoundary.map { stat.date >= $0 } ?? true
         }
     }
 
-    /// Determines the effective sample rate for an Apple Music track.
-    ///
-    /// Confirmed current-track queries from AppleScript take precedence over unattributed log evidence.
-    /// Priority format logs (Dolby Atmos / Spatial Audio) may only override a confirmed `scriptRate`
-    /// when they are both fresh and attributed to the current track.
-    ///
-    /// Freshness & provenance validation:
-    /// - Attributed priority format evidence (Dolby Atmos / Spatial Audio) dictates the spatial rendering rate.
-    /// - Confirmed AppleScript current-track query rate takes precedence over unattributed Atmos or decoder logs.
-    /// - Evidence carrying a known mismatched track identifier is always excluded.
-    /// - When the current-track query is unavailable (nil or non-positive), fallback to fresh log evidence:
-    ///   - If both formatEvidence and decoderEvidence are valid for the current window, the newer one takes precedence.
-    ///   - Decoder evidence may use `decoderToleranceThreshold` (`lastTrackChangeDate`) when provided so
-    ///     pre-notification decoding of the new track is not lost.
-    static func effectiveSampleRate(
-        scriptRate: Double?,
-        decoderEvidence: CMPlayerStats?,
-        formatEvidence: CMPlayerStats?,
-        trackStartedAt: Date? = nil,
-        expectedTrackID: String? = nil,
-        expectedTrackTitle: String? = nil,
-        isFormatAttributedToCurrentTrack: Bool = false,
-        decoderToleranceThreshold: Date? = nil
+    private static func validEvidenceRate(
+        _ evidence: CMPlayerStats?, expectedTrackID: String?, expectedTrackTitle: String?
     ) -> Double? {
-        let validScriptRate: Double? = {
-            guard let rate = scriptRate,
-                  rate.isFinite,
-                  rate > 0,
-                  rate <= RateSwitchingPolicy.maxPlausibleSampleRate else {
-                return nil
-            }
-            return rate
-        }()
-        let validDecoderRate: Double? = {
-            guard let decoderEvidence,
-                  !decoderEvidence.isMismatched(trackID: expectedTrackID, title: expectedTrackTitle),
-                  let rate = Optional(decoderEvidence.sampleRate),
-                  rate.isFinite,
-                  rate > 0,
-                  rate <= RateSwitchingPolicy.maxPlausibleSampleRate else {
-                return nil
-            }
-            return rate
-        }()
-        let validFormatRate: Double? = {
-            guard let formatEvidence,
-                  !formatEvidence.isMismatched(trackID: expectedTrackID, title: expectedTrackTitle),
-                  let rate = Optional(formatEvidence.sampleRate),
-                  rate.isFinite,
-                  rate > 0,
-                  rate <= RateSwitchingPolicy.maxPlausibleSampleRate else {
-                return nil
-            }
-            return rate
-        }()
+        guard let evidence, !evidence.isMismatched(trackID: expectedTrackID, title: expectedTrackTitle) else { return nil }
+        return TrackFormatResolutionPolicy.validSampleRate(evidence.sampleRate)
+    }
+
+    static func filterFallbackLogs(
+        _ rawStats: [CMPlayerStats], expectedTrackID: String? = nil, expectedTrackTitle: String? = nil,
+        trackStartedAt: Date?, toleranceThreshold: Date?
+    ) -> [CMPlayerStats] {
+        let matchedBoundary = toleranceThreshold ?? trackStartedAt
+        return rawStats.filter { stat in
+            let unattributedBoundary = (stat.isAppleMusicFormat ? trackStartedAt : nil) ?? toleranceThreshold ?? trackStartedAt
+            return isEvidenceWithinWindow(
+                stat, expectedTrackID: expectedTrackID, expectedTrackTitle: expectedTrackTitle,
+                matchedBoundary: matchedBoundary, unattributedBoundary: unattributedBoundary
+            )
+        }
+    }
+
+    static func effectiveSampleRate(
+        scriptRate: Double?, decoderEvidence: CMPlayerStats?, formatEvidence: CMPlayerStats?,
+        trackStartedAt: Date? = nil, expectedTrackID: String? = nil, expectedTrackTitle: String? = nil,
+        isFormatAttributedToCurrentTrack: Bool = false, decoderToleranceThreshold: Date? = nil
+    ) -> Double? {
+        let validScriptRate = TrackFormatResolutionPolicy.validSampleRate(scriptRate)
+        let validDecoderRate = validEvidenceRate(decoderEvidence, expectedTrackID: expectedTrackID, expectedTrackTitle: expectedTrackTitle)
+        let validFormatRate = validEvidenceRate(formatEvidence, expectedTrackID: expectedTrackID, expectedTrackTitle: expectedTrackTitle)
 
         let isAttributedFormat = isFormatAttributedToCurrentTrack
             || (formatEvidence?.isAttributed(trackID: expectedTrackID, title: expectedTrackTitle) == true)
+        let isStalePreTrackFormat = !isAttributedFormat && trackStartedAt.flatMap { start in
+            formatEvidence.map { $0.date < start }
+        } ?? false
 
-        let isStalePreTrackFormat: Bool = {
-            if isAttributedFormat { return false }
-            guard let trackStartedAt = trackStartedAt, let formatEvidence = formatEvidence else { return false }
-            return formatEvidence.date < trackStartedAt
-        }()
-
-        // 1. Fresh priority formats (Dolby Atmos / Spatial Audio) attributed to the current track take precedence.
         if canOverrideConfirmedTrackRate(
-            formatEvidence: formatEvidence,
-            expectedTrackID: expectedTrackID,
-            expectedTrackTitle: expectedTrackTitle,
-            trackStartedAt: trackStartedAt,
-            isAttributedToCurrentTrack: isFormatAttributedToCurrentTrack
-        ), let formatRate = validFormatRate {
-            return formatRate
+            formatEvidence: formatEvidence, expectedTrackID: expectedTrackID, expectedTrackTitle: expectedTrackTitle,
+            trackStartedAt: trackStartedAt, isAttributedToCurrentTrack: isFormatAttributedToCurrentTrack
+        ), let validFormatRate {
+            return validFormatRate
         }
+        if let validScriptRate { return validScriptRate }
 
-        // 2. Confirmed current-track query takes precedence over unattributed logs or stale pre-track logs.
-        if let scriptRate = validScriptRate {
-            return scriptRate
-        }
-
-        // 3. Fallback when current-track query is unavailable.
         let decoderBoundary = decoderToleranceThreshold ?? trackStartedAt
-        let isStalePreTrackDecoder: Bool = {
-            guard let decoderBoundary, let decoderEvidence else { return false }
-            return decoderEvidence.date < decoderBoundary
-        }()
+        let isStalePreTrackDecoder = decoderBoundary.flatMap { boundary in
+            decoderEvidence.map { $0.date < boundary }
+        } ?? false
 
-        if let formatRate = validFormatRate,
-           let formatEvidence = formatEvidence,
-           !isStalePreTrackFormat {
-            if let decoderRate = validDecoderRate,
-               let decoderEvidence = decoderEvidence,
-               !isStalePreTrackDecoder {
-                return formatEvidence.date >= decoderEvidence.date ? formatRate : decoderRate
+        if let validFormatRate, let formatEvidence, !isStalePreTrackFormat {
+            if let validDecoderRate, let decoderEvidence, !isStalePreTrackDecoder {
+                return formatEvidence.date >= decoderEvidence.date ? validFormatRate : validDecoderRate
             }
-            return formatRate
+            return validFormatRate
         }
-
-        if let decoderRate = validDecoderRate,
-           !isStalePreTrackDecoder {
-            return decoderRate
-        }
-
+        if let validDecoderRate, !isStalePreTrackDecoder { return validDecoderRate }
         return nil
     }
 
-    /// Selects the preferred log evidence and its `RateSource` during Apple Music log fallback.
-    ///
-    /// - Explicitly mismatched logs (`.mismatched`) are always rejected.
-    /// - Unattributed format logs predating `trackStartedAt` are rejected.
-    /// - Explicitly matched evidence takes precedence over unattributed evidence; otherwise the newer log wins.
     static func preferredFallbackEvidence(
-        formatEvidence: CMPlayerStats?,
-        decoderEvidence: CMPlayerStats?,
-        expectedTrackID: String? = nil,
-        expectedTrackTitle: String? = nil,
-        trackStartedAt: Date? = nil,
-        decoderToleranceThreshold: Date? = nil
+        formatEvidence: CMPlayerStats?, decoderEvidence: CMPlayerStats?,
+        expectedTrackID: String? = nil, expectedTrackTitle: String? = nil,
+        trackStartedAt: Date? = nil, decoderToleranceThreshold: Date? = nil
     ) -> (stat: CMPlayerStats, source: RateSource)? {
-        let validFormat: CMPlayerStats? = {
-            guard let formatEvidence else { return nil }
-            switch formatEvidence.attribution(trackID: expectedTrackID, title: expectedTrackTitle) {
-            case .mismatched:
-                return nil
-            case .matched:
-                if let boundary = decoderToleranceThreshold ?? trackStartedAt, formatEvidence.date < boundary {
-                    return nil
-                }
-                return formatEvidence
-            case .unattributed:
-                if let trackStartedAt, formatEvidence.date < trackStartedAt {
-                    return nil
-                }
-                return formatEvidence
-            }
-        }()
-
-        let validDecoder: CMPlayerStats? = {
-            guard let decoderEvidence else { return nil }
-            guard !decoderEvidence.isMismatched(trackID: expectedTrackID, title: expectedTrackTitle) else {
-                return nil
-            }
-            if let boundary = decoderToleranceThreshold ?? trackStartedAt, decoderEvidence.date < boundary {
-                return nil
-            }
-            return decoderEvidence
-        }()
+        let boundary = decoderToleranceThreshold ?? trackStartedAt
+        let validFormat = formatEvidence.flatMap {
+            isEvidenceWithinWindow($0, expectedTrackID: expectedTrackID, expectedTrackTitle: expectedTrackTitle,
+                                   matchedBoundary: boundary, unattributedBoundary: trackStartedAt) ? $0 : nil
+        }
+        let validDecoder = decoderEvidence.flatMap {
+            isEvidenceWithinWindow($0, expectedTrackID: expectedTrackID, expectedTrackTitle: expectedTrackTitle,
+                                   matchedBoundary: boundary, unattributedBoundary: boundary) ? $0 : nil
+        }
 
         if let validFormat, let validDecoder {
             let formatMatched = validFormat.isAttributed(trackID: expectedTrackID, title: expectedTrackTitle)
             let decoderMatched = validDecoder.isAttributed(trackID: expectedTrackID, title: expectedTrackTitle)
-            if formatMatched && !decoderMatched {
-                return (validFormat, .appleMusicFormatLog)
+            if formatMatched != decoderMatched {
+                return formatMatched ? (validFormat, .appleMusicFormatLog) : (validDecoder, .decoderLog)
             }
-            if decoderMatched && !formatMatched {
-                return (validDecoder, .decoderLog)
-            }
-            if validDecoder.date > validFormat.date {
-                return (validDecoder, .decoderLog)
-            }
-            return (validFormat, .appleMusicFormatLog)
+            return validDecoder.date > validFormat.date ? (validDecoder, .decoderLog) : (validFormat, .appleMusicFormatLog)
         }
-
-        if let validFormat {
-            return (validFormat, .appleMusicFormatLog)
-        }
-        if let validDecoder {
-            return (validDecoder, .decoderLog)
-        }
+        if let validFormat { return (validFormat, .appleMusicFormatLog) }
+        if let validDecoder { return (validDecoder, .decoderLog) }
         return nil
     }
 
     static func bitDepthEvidence(
-        formatEvidence: CMPlayerStats?,
-        fallbackEvidence: CMPlayerStats? = nil,
-        decoderEvidence: CMPlayerStats? = nil,
-        targetSampleRate: Double? = nil,
-        expectedTrackID: String? = nil,
-        expectedTrackTitle: String? = nil
+        formatEvidence: CMPlayerStats?, fallbackEvidence: CMPlayerStats? = nil, decoderEvidence: CMPlayerStats? = nil,
+        targetSampleRate: Double? = nil, expectedTrackID: String? = nil, expectedTrackTitle: String? = nil
     ) -> Int? {
         let candidates = [formatEvidence, decoderEvidence, fallbackEvidence].compactMap { stat -> CMPlayerStats? in
-            guard let stat, stat.bitDepth != nil else { return nil }
-            guard !stat.isMismatched(trackID: expectedTrackID, title: expectedTrackTitle) else { return nil }
-            if let targetSampleRate, abs(stat.sampleRate - targetSampleRate) >= 1.0 {
-                return nil
-            }
+            guard let stat, stat.bitDepth != nil,
+                  !stat.isMismatched(trackID: expectedTrackID, title: expectedTrackTitle) else { return nil }
+            if let targetSampleRate, abs(stat.sampleRate - targetSampleRate) >= 1.0 { return nil }
             return stat
         }
-
-        guard !candidates.isEmpty else { return nil }
-
-        let bestCandidate = candidates.max { lhs, rhs in
-            let lhsAttributed = lhs.isAttributed(trackID: expectedTrackID, title: expectedTrackTitle)
-            let rhsAttributed = rhs.isAttributed(trackID: expectedTrackID, title: expectedTrackTitle)
-            if lhsAttributed != rhsAttributed {
-                return !lhsAttributed && rhsAttributed
-            }
-            return lhs.date < rhs.date
-        }
-
-        return bestCandidate?.bitDepth
+        return candidates.max { lhs, rhs in
+            let lhsAttr = lhs.isAttributed(trackID: expectedTrackID, title: expectedTrackTitle)
+            let rhsAttr = rhs.isAttributed(trackID: expectedTrackID, title: expectedTrackTitle)
+            return lhsAttr != rhsAttr ? (!lhsAttr && rhsAttr) : (lhs.date < rhs.date)
+        }?.bitDepth
     }
 }
 
 /// Selects the device format closest to the format reported by the player.
-/// This is deliberately stateless so the matching policy can be tested apart
-/// from CoreAudio and the event-driven switching pipeline.
 enum AudioFormatSelector {
-    /// Selects the best bit depth from available depths for a target depth.
-    /// Prefers the smallest bit depth that can accommodate the target depth (lossless containment).
-    /// If all available depths are smaller than the target depth, picks the highest available depth.
-    static func selectBestBitDepth(
-        from availableDepths: [UInt32],
-        targetDepth: Int32
-    ) -> UInt32? {
+    static func selectBestBitDepth(from availableDepths: [UInt32], targetDepth: Int32) -> UInt32? {
         let accommodating = availableDepths.filter { Int32($0) >= targetDepth }
-        if !accommodating.isEmpty {
-            return accommodating.min()
-        }
-        return availableDepths.max()
+        return accommodating.min() ?? availableDepths.max()
     }
 
     static func nearestFormat(
-        sampleRate: Float64,
-        bitDepth: Int32,
-        supportedSampleRates: [Float64],
-        formats: [AudioStreamBasicDescription],
-        preferSampleRateMultiples: Bool,
-        preferredChannels: UInt32? = nil
+        sampleRate: Float64, bitDepth: Int32, supportedSampleRates: [Float64],
+        formats: [AudioStreamBasicDescription], preferSampleRateMultiples: Bool, preferredChannels: UInt32? = nil
     ) -> AudioStreamBasicDescription? {
-        guard let closestRate = supportedSampleRates.min(by: {
-            abs($0 - sampleRate) < abs($1 - sampleRate)
-        }) else {
+        guard let closestRate = supportedSampleRates.min(by: { abs($0 - sampleRate) < abs($1 - sampleRate) }) else {
             return nil
         }
-
         var targetRate = closestRate
-        if preferSampleRateMultiples,
-           closestRate != sampleRate,
-           supportedSampleRates.contains(sampleRate / 2) {
+        if preferSampleRateMultiples, closestRate != sampleRate, supportedSampleRates.contains(sampleRate / 2) {
             targetRate = sampleRate / 2
         }
 
-        let eligibleFormats = formats.contains(where: { $0.mFormatID != 0 })
-            ? formats.filter { $0.mFormatID == kAudioFormatLinearPCM }
-            : formats
+        let eligibleFormats = formats.contains { $0.mFormatID != 0 }
+            ? formats.filter { $0.mFormatID == kAudioFormatLinearPCM } : formats
         let formatsAtTargetRate = eligibleFormats.filter { $0.mSampleRate == targetRate }
         let channelMatchedFormats: [AudioStreamBasicDescription] = {
             if let preferredChannels, preferredChannels > 0 {
                 let exact = formatsAtTargetRate.filter { $0.mChannelsPerFrame == preferredChannels }
-                if !exact.isEmpty {
-                    return exact
-                }
+                if !exact.isEmpty { return exact }
             }
             let stereo = formatsAtTargetRate.filter { $0.mChannelsPerFrame == 2 }
             return stereo.isEmpty ? formatsAtTargetRate : stereo
         }()
 
-        guard let bestBitDepth = selectBestBitDepth(
-            from: channelMatchedFormats.map(\.mBitsPerChannel),
-            targetDepth: bitDepth
-        ) else {
+        guard let bestBitDepth = selectBestBitDepth(from: channelMatchedFormats.map(\.mBitsPerChannel), targetDepth: bitDepth) else {
             return nil
         }
-
-        return channelMatchedFormats.first {
-            $0.mSampleRate == targetRate && $0.mBitsPerChannel == bestBitDepth
-        }
+        return channelMatchedFormats.first { $0.mSampleRate == targetRate && $0.mBitsPerChannel == bestBitDepth }
     }
 
-    /// Expands CoreAudio ranged physical formats into concrete formats across supported sample rates.
-    ///
-    /// CoreAudio drivers may use `kAudioStreamAnyRate` (0.0) with an `AudioValueRange` to specify
-    /// continuous ranges (e.g. 44.1 kHz - 96 kHz). For each rate supported by the device within
-    /// the range, a concrete format with that rate is produced so standard exact rate matching succeeds.
     static func expandRangedFormats(
-        _ rangedFormats: [AudioStreamRangedDescription],
-        supportedSampleRates: [Float64]
+        _ rangedFormats: [AudioStreamRangedDescription], supportedSampleRates: [Float64]
     ) -> [AudioStreamBasicDescription] {
         var results = [AudioStreamBasicDescription]()
         for ranged in rangedFormats {
-            guard ranged.mFormat.mFormatID == 0 || ranged.mFormat.mFormatID == kAudioFormatLinearPCM else {
-                continue
-            }
+            guard ranged.mFormat.mFormatID == 0 || ranged.mFormat.mFormatID == kAudioFormatLinearPCM else { continue }
             var coveredRates = Set<Double>()
             if ranged.mFormat.mSampleRate > 0 {
                 results.append(ranged.mFormat)
@@ -1394,15 +883,12 @@ enum AudioFormatSelector {
             let minRate = ranged.mSampleRateRange.mMinimum
             let maxRate = ranged.mSampleRateRange.mMaximum
             if minRate > 0 && maxRate >= minRate {
-                for supportedRate in supportedSampleRates {
-                    if supportedRate >= minRate && supportedRate <= maxRate {
-                        if !coveredRates.contains(supportedRate) {
-                            var concrete = ranged.mFormat
-                            concrete.mSampleRate = supportedRate
-                            results.append(concrete)
-                            coveredRates.insert(supportedRate)
-                        }
-                    }
+                for supportedRate in supportedSampleRates
+                where supportedRate >= minRate && supportedRate <= maxRate && !coveredRates.contains(supportedRate) {
+                    var concrete = ranged.mFormat
+                    concrete.mSampleRate = supportedRate
+                    results.append(concrete)
+                    coveredRates.insert(supportedRate)
                 }
             }
         }
@@ -1415,133 +901,64 @@ enum LogStatsCachePolicy {
     static let defaultTTL: TimeInterval = 0.8
     static let maxEntries: Int = 16
 
-    /// Generates the cache key for AudioQueue log statistics.
-    /// Incorporates the current track generation and the filtering `since` boundary
-    /// so different tracks or different filter thresholds never collide or share entries.
-    static func audioQueueCacheKey(
-        process: String,
-        generation: UInt64,
-        since: Date?
-    ) -> String {
+    static func audioQueueCacheKey(process: String, generation: UInt64, since: Date?) -> String {
         let sinceKey = since.map { String(Int64(($0.timeIntervalSince1970 * 1000).rounded())) } ?? "all"
         return "aq:\(process):\(generation):\(sinceKey)"
     }
 
-    /// Generates the cache key for Apple Music log statistics.
-    static func appleMusicCacheKey(process: String) -> String {
-        return "am:\(process)"
-    }
+    static func appleMusicCacheKey(process: String) -> String { "am:\(process)" }
 
-    /// Prunes expired entries, drops entries belonging to old playback generations,
-    /// and ensures the cache does not exceed its maximum capacity.
     static func prune(
         _ cache: inout [String: (stats: [CMPlayerStats], at: Date)],
-        currentGeneration: UInt64,
-        now: Date = Date(),
-        ttl: TimeInterval = defaultTTL,
-        maxEntries: Int = maxEntries
+        currentGeneration: UInt64, now: Date = Date(), ttl: TimeInterval = defaultTTL, maxEntries: Int = maxEntries
     ) {
         let currentGenPrefix = ":\(currentGeneration):"
         cache = cache.filter { key, value in
             guard now.timeIntervalSince(value.at) < ttl else { return false }
-            if key.hasPrefix("aq:") {
-                return key.contains(currentGenPrefix)
-            }
-            return true
+            return !key.hasPrefix("aq:") || key.contains(currentGenPrefix)
         }
-        if cache.count > maxEntries {
-            cache.removeAll()
-        }
+        if cache.count > maxEntries { cache.removeAll() }
     }
 }
 
 enum DeviceFormatVerification {
-    /// Evaluates whether a requested sample rate was successfully applied.
-    ///
-    /// Driver nominal sample rate must be reported, must indicate success,
-    /// and must match the target within nominal tolerance (< 1.0 Hz).
-    /// Measured clock rate (`actualSampleRate`) is intentionally not used because
-    /// crystal oscillator jitter (e.g. 47999.8 Hz) would falsely register as failure.
-    static func isSampleRateApplied(
-        targetRate: Float64,
-        nominalRate: Float64?,
-        rateSetOk: Bool
-    ) -> Bool {
-        guard rateSetOk, let nominalRate = nominalRate else { return false }
+    static func isSampleRateApplied(targetRate: Float64, nominalRate: Float64?, rateSetOk: Bool) -> Bool {
+        guard rateSetOk, let nominalRate else { return false }
         return abs(nominalRate - targetRate) < 1.0
     }
 
-    /// Evaluates whether a requested physical stream format (sample rate + bit depth)
-    /// was successfully applied to the device stream.
-    ///
-    /// Requires readback of the stream's physical format. Both sample rate and
-    /// bit depth must match the target format. If driver nominal rate is also available,
-    /// it must also match within tolerance.
     static func isPhysicalFormatApplied(
-        targetRate: Float64,
-        targetBitDepth: UInt32,
-        streamPhysicalFormat: AudioStreamBasicDescription?,
-        nominalRate: Float64?
+        targetRate: Float64, targetBitDepth: UInt32,
+        streamPhysicalFormat: AudioStreamBasicDescription?, nominalRate: Float64?
     ) -> Bool {
-        guard let streamPhysicalFormat = streamPhysicalFormat else {
-            return false
-        }
-        let streamRateMatches = abs(streamPhysicalFormat.mSampleRate - targetRate) < 1.0
-        let bitDepthMatches = streamPhysicalFormat.mBitsPerChannel == targetBitDepth
-        guard streamRateMatches && bitDepthMatches else {
-            return false
-        }
-        if let nominalRate = nominalRate, abs(nominalRate - targetRate) >= 1.0 {
-            return false
-        }
+        guard let streamPhysicalFormat,
+              abs(streamPhysicalFormat.mSampleRate - targetRate) < 1.0,
+              streamPhysicalFormat.mBitsPerChannel == targetBitDepth else { return false }
+        if let nominalRate, abs(nominalRate - targetRate) >= 1.0 { return false }
         return true
     }
 
     struct FallbackFormatState: Equatable {
         let sampleRate: Float64?
         let bitDepth: Int?
-
-        var hasConfirmedSampleRate: Bool {
-            sampleRate != nil
-        }
+        var hasConfirmedSampleRate: Bool { sampleRate != nil }
     }
 
-    /// Resolves the fallback state to record when applying a format to an audio device fails.
-    ///
-    /// Never falls back to the rejected target rate: if the device's current format cannot be
-    /// read back and there is no previously confirmed sample rate, `sampleRate` remains `nil`
-    /// (unconfirmed) so subsequent polling will retry applying the target format.
     static func fallbackStateOnFailure(
-        nominalRate: Float64?,
-        streamPhysicalFormat: AudioStreamBasicDescription?,
-        currentOutputBitDepth: Int?,
-        previousSampleRate: Float64?,
-        previousBitDepth: Int?
+        nominalRate: Float64?, streamPhysicalFormat: AudioStreamBasicDescription?,
+        currentOutputBitDepth: Int?, previousSampleRate: Float64?, previousBitDepth: Int?
     ) -> FallbackFormatState {
-        let validNominal = nominalRate.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-        let validStreamRate = streamPhysicalFormat.map(\.mSampleRate).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-        let validPreviousRate = previousSampleRate.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-        let fallbackRate = validNominal ?? validStreamRate ?? validPreviousRate
-
+        let positiveRate: (Float64?) -> Float64? = { $0.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } }
+        let fallbackRate = positiveRate(nominalRate)
+            ?? positiveRate(streamPhysicalFormat?.mSampleRate)
+            ?? positiveRate(previousSampleRate)
         let validStreamDepth = streamPhysicalFormat.map { Int($0.mBitsPerChannel) }.flatMap { $0 > 0 ? $0 : nil }
-        let fallbackBitDepth = validStreamDepth ?? currentOutputBitDepth ?? previousBitDepth
-        return FallbackFormatState(sampleRate: fallbackRate, bitDepth: fallbackBitDepth)
+        return FallbackFormatState(sampleRate: fallbackRate, bitDepth: validStreamDepth ?? currentOutputBitDepth ?? previousBitDepth)
     }
 
-    /// Determines the effective applied bit depth to report to status, widgets, and user scripts.
-    ///
-    /// When bit depth switching is enabled and a target depth was set, prefers the stream's
-    /// read-back physical bit depth.
-    /// When bit depth switching is disabled (or the source did not report one), the device
-    /// was not configured with a new bit depth, so the verified read-back bit depth of the device
-    /// (or existing confirmed device depth) must be preserved instead of reporting an unapplied target depth.
     static func resolveAppliedBitDepth(
-        isBitDepthDetectionEnabled: Bool,
-        sourceReportedBitDepth: Int?,
-        targetBitDepth: UInt32,
-        readBackBitDepth: Int?,
-        currentOutputBitDepth: Int?,
-        previousBitDepth: Int?
+        isBitDepthDetectionEnabled: Bool, sourceReportedBitDepth: Int?, targetBitDepth: UInt32,
+        readBackBitDepth: Int?, currentOutputBitDepth: Int?, previousBitDepth: Int?
     ) -> Int? {
         if isBitDepthDetectionEnabled && sourceReportedBitDepth != nil {
             return readBackBitDepth ?? Int(targetBitDepth)
@@ -1553,10 +970,7 @@ enum DeviceFormatVerification {
 // MARK: - Multi-Player Arbitration
 
 enum PlayerPlaybackStatus: Equatable {
-    case playing
-    case paused
-    case stopped
-    case unknown
+    case playing, paused, stopped, unknown
 }
 
 enum PlaybackWriteAuthorityPolicy {
@@ -1564,9 +978,7 @@ enum PlaybackWriteAuthorityPolicy {
     static let maxLiveAnswerAge: TimeInterval = 0.35
 
     static func activeOutputPIDs(in processes: [AudioProcessSnapshot], on deviceID: AudioObjectID) -> Set<pid_t> {
-        Set(processes.lazy.filter {
-            $0.isRunningOutput && $0.outputDeviceIDs.contains(deviceID)
-        }.map(\.pid))
+        Set(processes.lazy.filter { $0.isRunningOutput && $0.outputDeviceIDs.contains(deviceID) }.map(\.pid))
     }
 
     static func isEvaluationCurrent(
@@ -1578,21 +990,12 @@ enum PlaybackWriteAuthorityPolicy {
     }
 
     static func canWrite(
-        targetBundleIdentifier: String?,
-        activePlayers: Set<String>,
-        evaluatedPlayers: Set<String>,
-        confirmedSinglePlayer: String?,
-        isArbitrationPending: Bool,
-        playbackStatus: PlayerPlaybackStatus
+        targetBundleIdentifier: String?, activePlayers: Set<String>, evaluatedPlayers: Set<String>,
+        confirmedSinglePlayer: String?, isArbitrationPending: Bool, playbackStatus: PlayerPlaybackStatus
     ) -> Bool {
-        guard let targetBundleIdentifier,
-              activePlayers == evaluatedPlayers,
-              activePlayers.contains(targetBundleIdentifier),
-              confirmedSinglePlayer == targetBundleIdentifier,
-              !isArbitrationPending,
-              playbackStatus == .playing else {
-            return false
-        }
+        guard let targetBundleIdentifier, activePlayers == evaluatedPlayers,
+              activePlayers.contains(targetBundleIdentifier), confirmedSinglePlayer == targetBundleIdentifier,
+              !isArbitrationPending, playbackStatus == .playing else { return false }
         return true
     }
 
@@ -1618,8 +1021,7 @@ enum MediaRemoteFormatSnapshotPolicy {
             readInfo { info in
                 guard let info else { completion(nil); return }
                 readPID { after in
-                    guard before == after else { completion(nil); return }
-                    completion((pid_t(before), info))
+                    completion(before == after ? (pid_t(before), info) : nil)
                 }
             }
         }
@@ -1631,25 +1033,13 @@ enum MediaRemoteFormatSnapshotPolicy {
     }
 
     static func accepts(
-        expectedPID: pid_t?,
-        expectedBundleIdentifier: String?,
-        activePIDBefore: pid_t?,
-        activePIDAfter: pid_t?,
-        activeBundleIdentifier: String?
+        expectedPID: pid_t?, expectedBundleIdentifier: String?,
+        activePIDBefore: pid_t?, activePIDAfter: pid_t?, activeBundleIdentifier: String?
     ) -> Bool {
-        guard let activePIDBefore,
-              let activePIDAfter,
-              activePIDBefore > 0,
-              activePIDAfter > 0,
-              activePIDBefore == activePIDAfter else {
-            return false
-        }
-        if let expectedPID, activePIDBefore != expectedPID {
-            return false
-        }
-        if let expectedBundleIdentifier, activeBundleIdentifier != expectedBundleIdentifier {
-            return false
-        }
+        guard let activePIDBefore, let activePIDAfter,
+              activePIDBefore > 0, activePIDAfter > 0, activePIDBefore == activePIDAfter else { return false }
+        if let expectedPID, activePIDBefore != expectedPID { return false }
+        if let expectedBundleIdentifier, activeBundleIdentifier != expectedBundleIdentifier { return false }
         return true
     }
 }
@@ -1659,41 +1049,15 @@ enum MediaRemoteFormatSnapshotPolicy {
 enum PlayerPlaybackRecordValidator {
     static let defaultMaxFreshness: TimeInterval = 15.0
 
-    /// Validates whether a cached playback record is valid, fresh, and belongs to the active process.
-    ///
-    /// - Parameter recordPID: The process ID captured when the record was created.
-    /// - Parameter recordTimestamp: The timestamp when the record was captured.
-    /// - Parameter activeProcessPIDs: PIDs currently outputting audio according to Core Audio.
-    /// - Parameter appProcessID: The PID of the running application instance.
-    /// - Parameter appLaunchDate: The launch date of the application instance (if available).
-    /// - Parameter now: The current time.
-    /// - Parameter maxFreshness: The maximum acceptable age of the record (default: 15s).
     static func isValid(
-        recordPID: pid_t?,
-        recordTimestamp: Date,
-        activeProcessPIDs: Set<pid_t>,
-        appProcessID: pid_t,
-        appLaunchDate: Date?,
-        now: Date = Date(),
-        maxFreshness: TimeInterval = defaultMaxFreshness
+        recordPID: pid_t?, recordTimestamp: Date, activeProcessPIDs: Set<pid_t>,
+        appProcessID: pid_t, appLaunchDate: Date?, now: Date = Date(), maxFreshness: TimeInterval = defaultMaxFreshness
     ) -> Bool {
-        // 1. Process identity validation: PID must match active audio process or running application PID.
-        guard let effectivePID = recordPID else { return false }
-        let pidMatches = activeProcessPIDs.contains(effectivePID) || effectivePID == appProcessID
-        guard pidMatches else { return false }
-
-        // 2. Launch date validation: record must not predate current app instance launch.
-        if let launchDate = appLaunchDate, recordTimestamp < launchDate {
-            return false
-        }
-
-        // 3. Freshness validation: record must not be older than maxFreshness or in the far future.
+        guard let effectivePID = recordPID,
+              activeProcessPIDs.contains(effectivePID) || effectivePID == appProcessID else { return false }
+        if let launchDate = appLaunchDate, recordTimestamp < launchDate { return false }
         let age = now.timeIntervalSince(recordTimestamp)
-        guard age >= -1.0 && age <= maxFreshness else {
-            return false
-        }
-
-        return true
+        return age >= -1.0 && age <= maxFreshness
     }
 
     static func recentStatus(isFresh: Bool, isPlaying: Bool?, hasOtherAudioSource: Bool) -> PlayerPlaybackStatus? {
@@ -1703,28 +1067,20 @@ enum PlayerPlaybackRecordValidator {
     }
 
     static func statusFromLiveSnapshot(
-        recordBundleIdentifier: String,
-        recordPID: pid_t,
-        recordIsPlaying: Bool?,
-        recordTimestamp: Date,
-        liveBundleIdentifier: String?,
-        livePID: pid_t?,
-        liveIsPlaying: Bool?,
-        isSameTrack: Bool,
-        requiresLiveEvidence: Bool = false,
-        now: Date = Date(),
-        maxFreshness: TimeInterval = defaultMaxFreshness
+        recordBundleIdentifier: String, recordPID: pid_t, recordIsPlaying: Bool?, recordTimestamp: Date,
+        liveBundleIdentifier: String?, livePID: pid_t?, liveIsPlaying: Bool?,
+        isSameTrack: Bool, requiresLiveEvidence: Bool = false,
+        now: Date = Date(), maxFreshness: TimeInterval = defaultMaxFreshness
     ) -> PlayerPlaybackStatus {
         // A verified playing peer does not undo this process's explicit pause.
         let age = now.timeIntervalSince(recordTimestamp)
-        if !requiresLiveEvidence, recordIsPlaying == false, age >= -1.0, age <= maxFreshness, let peer = liveBundleIdentifier,
-           peer != recordBundleIdentifier, MultiPlayerArbitrationPolicy.registeredBundleIdentifiers.contains(peer),
+        if !requiresLiveEvidence, recordIsPlaying == false, age >= -1.0, age <= maxFreshness,
+           let peer = liveBundleIdentifier, peer != recordBundleIdentifier,
+           MultiPlayerArbitrationPolicy.registeredBundleIdentifiers.contains(peer),
            let livePID, livePID > 0, livePID != recordPID, liveIsPlaying == true {
             return .paused
         }
-        guard liveBundleIdentifier == recordBundleIdentifier,
-              livePID == recordPID,
-              let liveIsPlaying else {
+        guard liveBundleIdentifier == recordBundleIdentifier, livePID == recordPID, let liveIsPlaying else {
             return .unknown
         }
         if !liveIsPlaying { return .paused }
@@ -1733,9 +1089,7 @@ enum PlayerPlaybackRecordValidator {
 }
 
 enum SampleRateMatchMode: Equatable {
-    case ignore
-    case requireExact
-    case rejectMismatchIfReported
+    case ignore, requireExact, rejectMismatchIfReported
 }
 
 struct PlayerTrackIdentity: Equatable {
@@ -1747,12 +1101,8 @@ struct PlayerTrackIdentity: Equatable {
     let sampleRate: Double?
 
     init(
-        playerTrackID: String? = nil,
-        title: String? = nil,
-        artist: String? = nil,
-        album: String? = nil,
-        durationMicros: Double? = nil,
-        sampleRate: Double? = nil
+        playerTrackID: String? = nil, title: String? = nil, artist: String? = nil,
+        album: String? = nil, durationMicros: Double? = nil, sampleRate: Double? = nil
     ) {
         self.playerTrackID = Self.normalized(playerTrackID)
         self.title = Self.normalized(title)
@@ -1763,45 +1113,22 @@ struct PlayerTrackIdentity: Equatable {
     }
 
     private static func normalized(_ value: String?) -> String? {
-        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else {
-            return nil
-        }
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
         return trimmed
     }
 
-    static func matches(
-        expected: PlayerTrackIdentity,
-        live: PlayerTrackIdentity,
-        requiresMatchingSampleRate: Bool
-    ) -> Bool {
-        matches(
-            expected: expected,
-            live: live,
-            sampleRateMatchMode: requiresMatchingSampleRate ? .requireExact : .ignore
-        )
+    static func matches(expected: PlayerTrackIdentity, live: PlayerTrackIdentity, requiresMatchingSampleRate: Bool) -> Bool {
+        matches(expected: expected, live: live, sampleRateMatchMode: requiresMatchingSampleRate ? .requireExact : .ignore)
     }
 
     static func matches(
-        expected: PlayerTrackIdentity,
-        live: PlayerTrackIdentity,
-        sampleRateMatchMode: SampleRateMatchMode = .ignore
+        expected: PlayerTrackIdentity, live: PlayerTrackIdentity, sampleRateMatchMode: SampleRateMatchMode = .ignore
     ) -> Bool {
-        if let expectedID = expected.playerTrackID {
-            guard live.playerTrackID == expectedID else {
-                return false
-            }
-        }
-        guard expected.title != nil else {
-            return false
-        }
+        if let expectedID = expected.playerTrackID, live.playerTrackID != expectedID { return false }
+        guard expected.title != nil else { return false }
         let hasLiveMetadata = live.title != nil || live.artist != nil || live.album != nil
         if hasLiveMetadata {
-            guard live.title == expected.title,
-                  live.artist == expected.artist,
-                  live.album == expected.album else {
-                return false
-            }
+            guard live.title == expected.title, live.artist == expected.artist, live.album == expected.album else { return false }
         } else if expected.playerTrackID == nil {
             return false
         }
@@ -1813,18 +1140,9 @@ struct PlayerTrackIdentity: Equatable {
         }
         if let expectedRate = expected.sampleRate {
             switch sampleRateMatchMode {
-            case .ignore:
-                break
-            case .requireExact:
-                guard live.sampleRate == expectedRate else {
-                    return false
-                }
-            case .rejectMismatchIfReported:
-                if let liveRate = live.sampleRate {
-                    guard liveRate == expectedRate else {
-                        return false
-                    }
-                }
+            case .ignore: break
+            case .requireExact: if live.sampleRate != expectedRate { return false }
+            case .rejectMismatchIfReported: if let liveRate = live.sampleRate, liveRate != expectedRate { return false }
             }
         }
         return true
@@ -1832,13 +1150,7 @@ struct PlayerTrackIdentity: Equatable {
 }
 
 enum AppleMusicPlaybackStateReadResult: Equatable {
-    case playing(
-        sampleRate: Double?,
-        trackIdentifier: String? = nil,
-        title: String? = nil,
-        artist: String? = nil,
-        album: String? = nil
-    )
+    case playing(sampleRate: Double?, trackIdentifier: String? = nil, title: String? = nil, artist: String? = nil, album: String? = nil)
     case notPlaying
     case unavailable
 }
@@ -1852,77 +1164,57 @@ struct SpotifyPlaybackStateSnapshot: Equatable {
 }
 
 enum PlayerAppleScriptOutputParser {
+    private static func normalizedField(_ fields: [String], at index: Int) -> String? {
+        guard index < fields.count else { return nil }
+        let text = fields[index].trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
     static func parseAppleMusicPlaybackState(_ output: String) -> AppleMusicPlaybackStateReadResult {
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == "not playing" { return .notPlaying }
 
-        let fields = output
-            .trimmingCharacters(in: .newlines)
-            .components(separatedBy: "\u{1F}")
+        let fields = output.trimmingCharacters(in: .newlines).components(separatedBy: "\u{1F}")
         if fields.first == "playing" {
             let rateField = fields.count > 1 ? fields[1].trimmingCharacters(in: .whitespacesAndNewlines) : "missing value"
             let sampleRate: Double?
             if rateField.isEmpty || rateField == "missing value" {
                 sampleRate = nil
-            } else if let parsed = Double(rateField),
-                      parsed.isFinite,
-                      parsed > 0,
-                      parsed <= RateSwitchingPolicy.maxPlausibleSampleRate {
-                sampleRate = parsed
+            } else if let valid = TrackFormatResolutionPolicy.validSampleRate(Double(rateField)) {
+                sampleRate = valid
             } else {
                 return .unavailable
             }
-            let normalizedField: (Int) -> String? = { idx in
-                guard idx < fields.count else { return nil }
-                let text = fields[idx].trimmingCharacters(in: .whitespacesAndNewlines)
-                return text.isEmpty ? nil : text
-            }
             return .playing(
                 sampleRate: sampleRate,
-                trackIdentifier: normalizedField(2),
-                title: normalizedField(3),
-                artist: normalizedField(4),
-                album: normalizedField(5)
+                trackIdentifier: normalizedField(fields, at: 2),
+                title: normalizedField(fields, at: 3),
+                artist: normalizedField(fields, at: 4),
+                album: normalizedField(fields, at: 5)
             )
         }
 
         if trimmed == "missing value" { return .playing(sampleRate: nil) }
-        guard let sampleRate = Double(trimmed),
-              sampleRate.isFinite,
-              sampleRate > 0,
-              sampleRate <= RateSwitchingPolicy.maxPlausibleSampleRate else {
-            return .unavailable
-        }
+        guard let sampleRate = TrackFormatResolutionPolicy.validSampleRate(Double(trimmed)) else { return .unavailable }
         return .playing(sampleRate: sampleRate)
     }
 
     static func parseSpotifyPlaybackState(_ output: String) -> SpotifyPlaybackStateSnapshot? {
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
-        let fields = output
-            .trimmingCharacters(in: .newlines)
-            .components(separatedBy: "\u{1F}")
-        let stateToken = fields.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        switch stateToken {
+        let fields = output.trimmingCharacters(in: .newlines).components(separatedBy: "\u{1F}")
+        switch fields.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "" {
         case "playing":
-            let normalizedField: (Int) -> String? = { idx in
-                guard idx < fields.count else { return nil }
-                let text = fields[idx].trimmingCharacters(in: .whitespacesAndNewlines)
-                return text.isEmpty ? nil : text
-            }
             return SpotifyPlaybackStateSnapshot(
                 status: .playing,
-                trackIdentifier: normalizedField(1),
-                title: normalizedField(2),
-                artist: normalizedField(3),
-                album: normalizedField(4)
+                trackIdentifier: normalizedField(fields, at: 1),
+                title: normalizedField(fields, at: 2),
+                artist: normalizedField(fields, at: 3),
+                album: normalizedField(fields, at: 4)
             )
-        case "paused":
-            return SpotifyPlaybackStateSnapshot(status: .paused, trackIdentifier: nil, title: nil, artist: nil, album: nil)
-        case "stopped":
-            return SpotifyPlaybackStateSnapshot(status: .stopped, trackIdentifier: nil, title: nil, artist: nil, album: nil)
-        default:
-            return nil
+        case "paused": return SpotifyPlaybackStateSnapshot(status: .paused, trackIdentifier: nil, title: nil, artist: nil, album: nil)
+        case "stopped": return SpotifyPlaybackStateSnapshot(status: .stopped, trackIdentifier: nil, title: nil, artist: nil, album: nil)
+        default: return nil
         }
     }
 }
@@ -1933,12 +1225,7 @@ struct PlayerPlaybackRecordSnapshot: Equatable {
     let processID: pid_t?
     let recordedAt: Date
 
-    init(
-        bundleIdentifier: String,
-        isPlaying: Bool?,
-        processID: pid_t? = nil,
-        recordedAt: Date = Date()
-    ) {
+    init(bundleIdentifier: String, isPlaying: Bool?, processID: pid_t? = nil, recordedAt: Date = Date()) {
         self.bundleIdentifier = bundleIdentifier
         self.isPlaying = isPlaying
         self.processID = processID
@@ -1948,67 +1235,28 @@ struct PlayerPlaybackRecordSnapshot: Equatable {
 
 /// Manages arbitration query generations, conflict stabilization state versioning,
 /// confirmed playing player sets, and conflict execution guards.
-///
-/// Ensures:
-/// 1. Query generation is bumped at start of query, discarding late/stale query returns (P2-3).
-/// 2. Duplicate confirmations of conflict do not invalidate or reschedule running stabilization timer (P1).
-/// 3. Inactive/empty processes immediately invalidate pending queries and cancel stabilization (P2-3).
-/// 4. Player pause/stop events immediately cancel stabilization and advance stateVersion (P2-new).
-/// 5. Stabilization timer verification checks stateVersion, active streams, and confirms no active player has paused (P2-new).
-/// 6. Binds confirmed playing members: member set changes invalidate timer and bump stateVersion (P2-P17-2).
-/// 7. Premature conflict active flag is eliminated: only set active after hardware verification confirms success (P2-P17-1).
 final class MultiPlayerArbitrationTracker {
-    /// Incremented on every async query dispatch; used to discard stale query completions.
     private(set) var queryGeneration: UInt64 = 0
-
-    /// State version tracking conflict status and player state changes.
-    /// Incremented whenever:
-    /// - A new stabilization window is scheduled;
-    /// - Any player pauses, stops, or changes playback state;
-    /// - Active player members change;
-    /// - Conflict is cancelled or active processes become empty.
     private(set) var stateVersion: UInt64 = 0
-
-    /// Whether a stabilization timer is currently waiting.
     private(set) var isStabilizationScheduled: Bool = false
-
-    /// The state version for which the current stabilization timer was scheduled.
     private(set) var scheduledStateVersion: UInt64?
-
-    /// The target rate scheduled for stabilization.
     private(set) var scheduledTargetRate: Double?
-
-    /// The confirmed player members for which stabilization was scheduled.
     private(set) var scheduledPlayers: Set<String> = []
-
-    /// The timestamp when stabilization was scheduled.
     private(set) var scheduledAt: Date?
-
-    /// Last observed active output players on the controlled device.
     private(set) var lastKnownActivePlayers: Set<String> = []
-
-    /// Whether multi-player conflict is currently active on the device.
     var isConflictActive: Bool = false
 
-    /// Starts a new arbitration query, bumping generation upfront.
     @discardableResult
     func beginQuery() -> UInt64 {
         queryGeneration &+= 1
         return queryGeneration
     }
 
-    /// Verifies if an async query result matches the current generation.
-    func isQueryResultValid(queryGen: UInt64) -> Bool {
-        return queryGen == queryGeneration
-    }
+    func isQueryResultValid(queryGen: UInt64) -> Bool { queryGen == queryGeneration }
 
-    /// Updates active output player members on the controlled device.
-    /// If members change while stabilization is pending, cancels timer and advances stateVersion.
     @discardableResult
     func updateActiveOutputPlayers(_ players: Set<String>) -> Bool {
-        if players == lastKnownActivePlayers {
-            return false
-        }
+        guard players != lastKnownActivePlayers else { return false }
         lastKnownActivePlayers = players
         if isStabilizationScheduled {
             cancelStabilization(reason: "active players changed from \(scheduledPlayers) to \(players)")
@@ -2016,20 +1264,12 @@ final class MultiPlayerArbitrationTracker {
         return true
     }
 
-    /// Schedules a stabilization window for a detected conflict with confirmed playing players.
-    /// Returns true if a NEW timer should be scheduled, along with the captured timer version.
-    /// If stabilization is already scheduled for the SAME players, returns false without invalidating it (P1).
-    /// If players changed, old timer is cancelled and a new timer is scheduled.
     func scheduleStabilization(targetRate: Double, players: Set<String> = [], now: Date = Date()) -> (shouldSchedule: Bool, version: UInt64) {
-        if isConflictActive {
-            return (false, stateVersion)
-        }
+        if isConflictActive { return (false, stateVersion) }
         if isStabilizationScheduled {
             if players.isEmpty || players == scheduledPlayers {
-                // Already scheduled for identical players: keep running timer!
                 return (false, scheduledStateVersion ?? stateVersion)
             }
-            // Players changed: cancel old and start fresh stabilization window
             cancelStabilization(reason: "player members changed during stabilization")
         }
         stateVersion &+= 1
@@ -2041,83 +1281,44 @@ final class MultiPlayerArbitrationTracker {
         return (true, stateVersion)
     }
 
-    /// Cancels stabilization when a player pauses, stops, or switches to single player.
-    /// Bumps stateVersion so any in-flight stabilization timers are rejected as stale.
     func cancelStabilization(reason: String = "") {
-        if isStabilizationScheduled {
-            stateVersion &+= 1
-        }
-        isStabilizationScheduled = false
-        scheduledStateVersion = nil
-        scheduledTargetRate = nil
-        scheduledPlayers = []
-        scheduledAt = nil
+        if isStabilizationScheduled { stateVersion &+= 1 }
+        clearScheduledState()
     }
 
-    /// Cancels all pending work when active processes become empty.
     func handleEmptyProcesses() {
         queryGeneration &+= 1
         stateVersion &+= 1
-        isStabilizationScheduled = false
-        scheduledStateVersion = nil
-        scheduledTargetRate = nil
-        scheduledPlayers = []
-        scheduledAt = nil
+        clearScheduledState()
         lastKnownActivePlayers = []
         isConflictActive = false
     }
 
-    /// Verifies if a stabilization timer is eligible to commit 48 kHz upon expiration.
-    /// Checks:
-    /// 1. Timer state version must match scheduledStateVersion and current stateVersion.
-    /// 2. Active output players count >= 2.
-    /// 3. Active output players must match the confirmed scheduled players set.
-    /// 4. Confirmed playing players: no member of scheduledPlayers has reported pause/stop after scheduling.
     func canCommitStabilization(
-        timerVersion: UInt64,
-        activeOutputPlayers: Set<String>,
-        records: [String: PlayerPlaybackRecordSnapshot]? = nil
+        timerVersion: UInt64, activeOutputPlayers: Set<String>, records: [String: PlayerPlaybackRecordSnapshot]? = nil
     ) -> Bool {
-        guard isStabilizationScheduled else { return false }
-        guard scheduledStateVersion == timerVersion else { return false }
-        guard stateVersion == timerVersion else { return false }
-        guard activeOutputPlayers.count >= 2 else { return false }
-        if !scheduledPlayers.isEmpty {
-            guard activeOutputPlayers == scheduledPlayers else { return false }
-        }
+        guard isStabilizationScheduled, scheduledStateVersion == timerVersion,
+              stateVersion == timerVersion, activeOutputPlayers.count >= 2 else { return false }
+        if !scheduledPlayers.isEmpty, activeOutputPlayers != scheduledPlayers { return false }
 
-        // Check latest player records: only a pause reported AFTER stabilization confirmation vetoes commit!
-        if let records = records {
+        if let records {
             let playersToCheck = scheduledPlayers.isEmpty ? activeOutputPlayers : scheduledPlayers
             for player in playersToCheck {
                 if let record = records[player], record.isPlaying == false {
-                    if let scheduledAt = self.scheduledAt {
-                        if record.recordedAt > scheduledAt {
-                            return false
-                        }
-                    } else {
-                        return false
-                    }
+                    guard let scheduledAt, record.recordedAt <= scheduledAt else { return false }
                 }
             }
         }
-
         return true
     }
 
-    /// Called when the stabilization timer fires and validation passes.
-    /// Finishes the stabilization timer without prematurely marking conflict active.
     @discardableResult
     func endStabilizationTimer(timerVersion: UInt64) -> Bool {
         guard isStabilizationScheduled, stateVersion == timerVersion else { return false }
-        isStabilizationScheduled = false
-        scheduledStateVersion = nil
-        scheduledPlayers = []
-        scheduledAt = nil
+        clearScheduledState(clearTargetRate: false)
         return true
     }
 
-    /// Called when the stabilization timer completes and hardware write is immediately confirmed.
     @discardableResult
     func commitStabilization(timerVersion: UInt64) -> Bool {
         guard endStabilizationTimer(timerVersion: timerVersion) else { return false }
@@ -2125,17 +1326,17 @@ final class MultiPlayerArbitrationTracker {
         return true
     }
 
-    /// Marks multi-player conflict as active AFTER hardware confirms target rate applied.
-    func markConflictActive() {
-        isConflictActive = true
-    }
+    func markConflictActive() { isConflictActive = true }
 
-    /// Resets conflict state (e.g. when returning to single player, idle, or write failed).
     func resetConflict() {
         isConflictActive = false
+        clearScheduledState()
+    }
+
+    private func clearScheduledState(clearTargetRate: Bool = true) {
         isStabilizationScheduled = false
         scheduledStateVersion = nil
-        scheduledTargetRate = nil
+        if clearTargetRate { scheduledTargetRate = nil }
         scheduledPlayers = []
         scheduledAt = nil
     }
@@ -2149,98 +1350,54 @@ struct AudioProcessSnapshot: Equatable {
 }
 
 enum MultiPlayerArbitrationAction: Equatable {
-    /// 0 registered players playing -> keep current sample rate, do not switch on pause.
     case keepCurrent(reason: String)
-    /// 1 registered player playing -> single player playback.
     case singlePlayer(bundleIdentifier: String, isTransitionFromMultiPlayer: Bool)
-    /// >= 2 registered players playing simultaneously -> switch output to 48 kHz (if supported).
     case multiPlayerConflict(targetRate: Double, isSupportedByDevice: Bool)
 }
 
 enum MultiPlayerArbitrationPolicy {
-    /// Four registered players monitored by RateSync.
     static let registeredBundleIdentifiers: Set<String> = [
-        "com.apple.Music",
-        "com.spotify.client",
-        "com.netease.163music",
-        "com.tencent.QQMusicMac"
+        "com.apple.Music", "com.spotify.client", "com.netease.163music", "com.tencent.QQMusicMac"
     ]
 
-    /// Deduplicates audio processes by registered player and filters only those outputting
-    /// to the currently controlled audio device.
-    ///
-    /// - Non-registered processes (browsers, Finder, system sounds) are ignored.
-    /// - Multiple audio processes belonging to the same player are counted as 1 player.
-    /// - Processes outputting to other devices are ignored.
     static func registeredPlayersWithActiveOutput(
-        processes: [AudioProcessSnapshot],
-        controlledDeviceID: AudioObjectID?
+        processes: [AudioProcessSnapshot], controlledDeviceID: AudioObjectID?
     ) -> Set<String> {
         guard let controlledDeviceID else { return [] }
-        var result = Set<String>()
-        for proc in processes {
-            guard proc.isRunningOutput else { continue }
-            guard let bundleID = proc.bundleIdentifier,
-                  registeredBundleIdentifiers.contains(bundleID) else { continue }
-            guard proc.outputDeviceIDs.contains(controlledDeviceID) else { continue }
-            result.insert(bundleID)
-        }
-        return result
+        return Set(processes.compactMap { proc in
+            guard proc.isRunningOutput,
+                  let bundleID = proc.bundleIdentifier,
+                  registeredBundleIdentifiers.contains(bundleID),
+                  proc.outputDeviceIDs.contains(controlledDeviceID) else { return nil }
+            return bundleID
+        })
     }
 
-    /// Determines whether a track change event from a player should be accepted for the controlled device.
-    ///
-    /// Track events from players outputting to other devices (e.g. built-in speakers or AirPods)
-    /// must be ignored so they do not hijack the controlled DAC (P2).
     static func shouldAcceptTrackEvent(
-        forControlledDeviceID controlledDeviceID: AudioObjectID?,
-        playerBundleIdentifier: String,
-        processes: [AudioProcessSnapshot]
+        forControlledDeviceID controlledDeviceID: AudioObjectID?, playerBundleIdentifier: String, processes: [AudioProcessSnapshot]
     ) -> Bool {
-        guard let controlledDeviceID else { return false }
-        let activePlayers = registeredPlayersWithActiveOutput(
-            processes: processes,
-            controlledDeviceID: controlledDeviceID
-        )
-        return activePlayers.contains(playerBundleIdentifier)
+        registeredPlayersWithActiveOutput(processes: processes, controlledDeviceID: controlledDeviceID)
+            .contains(playerBundleIdentifier)
     }
 
-    /// Evaluates arbitration action based on confirmed player playback statuses.
-    ///
-    /// - If any outputting player's state is unknown, preserves current format.
-    /// - 0 playing -> keep current.
-    /// - 1 playing -> singlePlayer.
-    /// - >= 2 playing -> multiPlayerConflict (48 kHz).
     static func evaluate(
-        activeOutputPlayers: Set<String>,
-        playbackStatuses: [String: PlayerPlaybackStatus],
-        supportedSampleRates: [Double],
-        previousWasMultiPlayer: Bool
+        activeOutputPlayers: Set<String>, playbackStatuses: [String: PlayerPlaybackStatus],
+        supportedSampleRates: [Double], previousWasMultiPlayer: Bool
     ) -> MultiPlayerArbitrationAction {
         var playingPlayers = Set<String>()
         for player in activeOutputPlayers {
-            let status = playbackStatuses[player] ?? .unknown
-            switch status {
-            case .playing:
-                playingPlayers.insert(player)
-            case .paused, .stopped:
-                break
-            case .unknown:
-                // State cannot be read; preserve current format and wait for next confirmation.
-                return .keepCurrent(reason: "Playback state for \(player) cannot be determined")
+            switch playbackStatuses[player] ?? .unknown {
+            case .playing: playingPlayers.insert(player)
+            case .paused, .stopped: break
+            case .unknown: return .keepCurrent(reason: "Playback state for \(player) cannot be determined")
             }
         }
-
         if playingPlayers.isEmpty {
             return .keepCurrent(reason: "No registered player is currently playing")
         } else if playingPlayers.count == 1, let single = playingPlayers.first {
-            return .singlePlayer(
-                bundleIdentifier: single,
-                isTransitionFromMultiPlayer: previousWasMultiPlayer
-            )
+            return .singlePlayer(bundleIdentifier: single, isTransitionFromMultiPlayer: previousWasMultiPlayer)
         } else {
-            let supports48k = supportedSampleRates.contains(48_000)
-            return .multiPlayerConflict(targetRate: 48_000, isSupportedByDevice: supports48k)
+            return .multiPlayerConflict(targetRate: 48_000, isSupportedByDevice: supportedSampleRates.contains(48_000))
         }
     }
 }
@@ -2256,45 +1413,25 @@ enum OutputDeviceSelectionPolicy {
         let didChange: Bool
     }
 
-    /// Reconciles the currently selected output device against the live device list
-    /// and the user's persisted `savedDeviceUID` (without clearing `savedDeviceUID`
-    /// on unplug so replugging automatically rebinds to the new `AudioObjectID`).
     static func reconcile(
-        savedDeviceUID: String?,
-        currentSelectedID: AudioObjectID?,
-        availableDevices: [CandidateDevice]
+        savedDeviceUID: String?, currentSelectedID: AudioObjectID?, availableDevices: [CandidateDevice]
     ) -> ReconciliationResult {
-        guard let savedDeviceUID, !savedDeviceUID.isEmpty else {
+        guard let savedDeviceUID, !savedDeviceUID.isEmpty,
+              let matched = availableDevices.first(where: { $0.uid == savedDeviceUID }) else {
             return ReconciliationResult(selectedDeviceID: nil, didChange: currentSelectedID != nil)
         }
-        if let matched = availableDevices.first(where: { $0.uid == savedDeviceUID }) {
-            return ReconciliationResult(
-                selectedDeviceID: matched.id,
-                didChange: currentSelectedID != matched.id
-            )
-        }
-        return ReconciliationResult(selectedDeviceID: nil, didChange: currentSelectedID != nil)
+        return ReconciliationResult(selectedDeviceID: matched.id, didChange: currentSelectedID != matched.id)
     }
 }
 
-/// Selectable Sparkle update channels exposed in the About menu.
 enum UpdateChannel: String, CaseIterable {
-    case stable
-    case beta
+    case stable, beta
 
     var allowedSparkleChannels: Set<String> {
-        switch self {
-        case .stable:
-            return []
-        case .beta:
-            return [UpdateChannelPolicy.betaChannelIdentifier]
-        }
+        self == .beta ? [UpdateChannelPolicy.betaChannelIdentifier] : []
     }
 }
 
-/// Determines which Sparkle update channels a build is allowed to receive.
-/// A persisted user selection in UserDefaults takes precedence over the build's
-/// default channel (stable builds default to `stable`; beta builds default to `beta`).
 enum UpdateChannelPolicy {
     static let betaChannelIdentifier = "beta"
     static let infoPlistChannelKey = "RateSyncUpdateChannel"
@@ -2309,12 +1446,8 @@ enum UpdateChannelPolicy {
     }
 
     static func parseChannel(_ rawValue: String?) -> UpdateChannel? {
-        guard let normalized = rawValue?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-              !normalized.isEmpty else {
-            return nil
-        }
+        guard let normalized = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else { return nil }
         return UpdateChannel(rawValue: normalized)
     }
 
@@ -2322,13 +1455,7 @@ enum UpdateChannelPolicy {
         compiledAsBeta: Bool = (compiledDefaultChannel == betaChannelIdentifier),
         infoDictionary: [String: Any]? = Bundle.main.infoDictionary
     ) -> UpdateChannel {
-        if compiledAsBeta {
-            return .beta
-        }
-        if parseChannel(infoDictionary?[infoPlistChannelKey] as? String) == .beta {
-            return .beta
-        }
-        return .stable
+        (compiledAsBeta || parseChannel(infoDictionary?[infoPlistChannelKey] as? String) == .beta) ? .beta : .stable
     }
 
     static func resolvedChannel(
@@ -2336,10 +1463,7 @@ enum UpdateChannelPolicy {
         compiledAsBeta: Bool = (compiledDefaultChannel == betaChannelIdentifier),
         infoDictionary: [String: Any]? = Bundle.main.infoDictionary
     ) -> UpdateChannel {
-        if let persisted = parseChannel(persistedRawValue) {
-            return persisted
-        }
-        return defaultChannel(compiledAsBeta: compiledAsBeta, infoDictionary: infoDictionary)
+        parseChannel(persistedRawValue) ?? defaultChannel(compiledAsBeta: compiledAsBeta, infoDictionary: infoDictionary)
     }
 
     static func allowedChannels(
@@ -2347,11 +1471,8 @@ enum UpdateChannelPolicy {
         compiledAsBeta: Bool = (compiledDefaultChannel == betaChannelIdentifier),
         infoDictionary: [String: Any]? = Bundle.main.infoDictionary
     ) -> Set<String> {
-        resolvedChannel(
-            persistedRawValue: persistedRawValue,
-            compiledAsBeta: compiledAsBeta,
-            infoDictionary: infoDictionary
-        ).allowedSparkleChannels
+        resolvedChannel(persistedRawValue: persistedRawValue, compiledAsBeta: compiledAsBeta, infoDictionary: infoDictionary)
+            .allowedSparkleChannels
     }
 }
 
@@ -2370,19 +1491,17 @@ enum UserScriptValidator {
             return false
         }
         let url = URL(fileURLWithPath: path)
-        if let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]), values.isSymbolicLink == true {
+        if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
             RateSyncLog.switching.error("[Script] rejected: symlink \(path, privacy: .public)")
             return false
         }
         let resolved = url.resolvingSymlinksInPath().path
-        let standardized = url.standardized.path
-        guard resolved == standardized else {
+        guard resolved == url.standardized.path else {
             RateSyncLog.switching.error("[Script] rejected: intermediate symlink \(path, privacy: .public) -> \(resolved, privacy: .public)")
             return false
         }
         guard let attributes = try? fileManager.attributesOfItem(atPath: path),
-              let fileType = attributes[.type] as? FileAttributeType,
-              fileType == .typeRegular,
+              (attributes[.type] as? FileAttributeType) == .typeRegular,
               let owner = attributes[.ownerAccountName] as? String else {
             RateSyncLog.switching.error("[Script] rejected: not a regular owned file \(path, privacy: .public)")
             return false
@@ -2409,52 +1528,30 @@ enum SystemAccessStatus: Equatable {
 
     var isOSLogAvailable: Bool {
         switch self {
-        case .full:
-            return true
-        case .standardUser(let canRead), .unknown(let canRead):
-            return canRead
+        case .full: true
+        case .standardUser(let canRead), .unknown(let canRead): canRead
         }
     }
 
-    var isDegraded: Bool {
-        !isOSLogAvailable
-    }
+    var isDegraded: Bool { !isOSLogAvailable }
 }
 
 enum SystemAccessPolicy {
-    static func resolve(
-        isAdminResult: Result<Bool, Error>,
-        canOpenLocalLogStore: Bool
-    ) -> SystemAccessStatus {
+    static func resolve(isAdminResult: Result<Bool, Error>, canOpenLocalLogStore: Bool) -> SystemAccessStatus {
         switch isAdminResult {
-        case .success(true):
-            return canOpenLocalLogStore ? .full : .unknown(canReadOSLog: false)
-        case .success(false):
-            return .standardUser(canReadOSLog: canOpenLocalLogStore)
-        case .failure:
-            return .unknown(canReadOSLog: canOpenLocalLogStore)
+        case .success(true): canOpenLocalLogStore ? .full : .unknown(canReadOSLog: false)
+        case .success(false): .standardUser(canReadOSLog: canOpenLocalLogStore)
+        case .failure: .unknown(canReadOSLog: canOpenLocalLogStore)
         }
     }
 
-    static func shouldQueryOSLog(
-        isOSLogAvailable: Bool,
-        consecutiveStoreFailures: Int,
-        maxConsecutiveFailures: Int = 2
-    ) -> Bool {
+    static func shouldQueryOSLog(isOSLogAvailable: Bool, consecutiveStoreFailures: Int, maxConsecutiveFailures: Int = 2) -> Bool {
         isOSLogAvailable && consecutiveStoreFailures < maxConsecutiveFailures
     }
 }
 
 enum SignalProbeArbitrationPolicy {
-    static func effectiveStatus(
-        baseStatus: PlayerPlaybackStatus,
-        signalVerdict: SignalProbeVerdict?
-    ) -> PlayerPlaybackStatus {
-        guard baseStatus == .unknown, signalVerdict == .sustainedAudible else {
-            return baseStatus
-        }
-        return .playing
+    static func effectiveStatus(baseStatus: PlayerPlaybackStatus, signalVerdict: SignalProbeVerdict?) -> PlayerPlaybackStatus {
+        (baseStatus == .unknown && signalVerdict == .sustainedAudible) ? .playing : baseStatus
     }
 }
-
-
