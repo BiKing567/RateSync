@@ -31,6 +31,9 @@ extension OutputDevices {
 
         let trackChanged = (currentTrack != newMediaTrack)
         let bundleID = trackInfo.payload.bundleIdentifier ?? currentTrack.flatMap { Self.resolveBundleIdentifier(track: $0) }
+        if let bundleID {
+            signalProbe.invalidate(bundleIdentifier: bundleID, deviceID: controlledOutputDevice?.id)
+        }
         if bundleID == PlayerProfile.appleMusic.bundleIdentifier {
             appleMusic.invalidatePlaybackStateCache()
             appleMusicState.sampleRateState = .notPlaying
@@ -68,6 +71,10 @@ extension OutputDevices {
             let previousRecordTrack = self.latestPlayerRecords[bundleID].map { MediaTrack(trackInfo: $0.trackInfo) }
             self.latestPlayerRecords[bundleID] = record
             let isSameSong = (previousRecordTrack == newMediaTrack) && (self.lastTrackChangeDatesByPlayer[bundleID] != nil)
+            if PlayerProfile.profile(for: bundleID)?.formatDetection == .audioQueueLogs,
+               !isSameSong || trackInfo.payload.isPlaying == false {
+                self.signalProbe.invalidate(bundleIdentifier: bundleID, deviceID: self.controlledOutputDevice?.id)
+            }
 
             if !isSameSong {
                 self.confirmedPlayerFormats.removeValue(forKey: bundleID)
@@ -145,6 +152,7 @@ extension OutputDevices {
         let outputPIDs = PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: processes, on: controlledDeviceID)
         let outputChanged = arbitrationEvaluatedDeviceID == controlledDeviceID && arbitrationEvaluatedOutputPIDs != outputPIDs
         let queryGen = arbitrationTracker.beginQuery()
+        let previousActivePlayers = arbitrationTracker.lastKnownActivePlayers
         let playersChanged = arbitrationTracker.updateActiveOutputPlayers(activeOutputPlayers)
         if playersChanged {
             multiPlayerStabilizationWorkItem?.cancel()
@@ -160,6 +168,7 @@ extension OutputDevices {
         }
 
         guard !activeOutputPlayers.isEmpty else {
+            signalProbe.invalidate(deviceID: controlledDeviceID)
             arbitrationTracker.handleEmptyProcesses()
             multiPlayerStabilizationWorkItem?.cancel()
             multiPlayerStabilizationWorkItem = nil
@@ -169,6 +178,10 @@ extension OutputDevices {
             resolvedPlaybackStatuses.removeAll()
             if isMultiPlayerConflictActiveOnProcessQueue { setMultiPlayerConflictActive(false) }
             return
+        }
+
+        for departedPlayer in previousActivePlayers.subtracting(activeOutputPlayers) {
+            signalProbe.invalidate(bundleIdentifier: departedPlayer, deviceID: controlledDeviceID)
         }
 
         isArbitrationPending = true
@@ -259,7 +272,8 @@ extension OutputDevices {
                 if let refined = cachedSignalRefinedStatus(for: player, deviceID: controlledDeviceID, activeProcessIDs: playerPIDs, now: probeNow) {
                     statuses[player] = refined
                 } else {
-                    signalProbe.probeIfNeeded(for: player, deviceID: controlledDeviceID, deviceUID: deviceUID, activeProcessIDs: playerPIDs) { [weak self] _ in
+                    signalProbe.probeIfNeeded(for: player, deviceID: controlledDeviceID, deviceUID: deviceUID, activeProcessIDs: playerPIDs) { [weak self] verdict in
+                        guard verdict == .sustainedAudible else { return }
                         self?.evaluateMultiPlayerActivity()
                     }
                 }
@@ -501,9 +515,21 @@ extension OutputDevices {
 
                 if self.isProcessTapConflictProbeEnabledOnProcessQueue {
                     let probeNow = Date()
-                    for (bundleID, answeredAt) in unknownCandidates
-                    where self.cachedSignalRefinedStatus(for: bundleID, deviceID: deviceID, activeProcessIDs: players[bundleID] ?? [], now: probeNow) == .playing {
-                        playingAnswers[bundleID] = answeredAt
+                    for (bundleID, answeredAt) in unknownCandidates {
+                        let reading = self.signalProbe.cachedReading(
+                            for: bundleID,
+                            deviceID: deviceID,
+                            activeProcessIDs: players[bundleID] ?? [],
+                            now: probeNow
+                        )
+                        if let confirmedTimestamp = SignalProbeReadingPolicy.confirmedPlayingTimestamp(
+                            for: bundleID,
+                            reading: reading,
+                            answeredAt: answeredAt,
+                            now: probeNow
+                        ) {
+                            playingAnswers[bundleID] = confirmedTimestamp
+                        }
                     }
                 }
 

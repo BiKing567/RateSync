@@ -45,7 +45,6 @@ class MediaRemoteController {
                 self.lastDeliveredIdentity = nil
                 self.lastDeliveredAt = nil
                 self.outputDevices?.clearNowPlayingTrack()
-                self.outputDevices?.evaluateMultiPlayerActivity()
             }
             return
         }

@@ -29,7 +29,9 @@ class OutputDevices: ObservableObject {
     /// switching and arbitration never race with SwiftUI main-thread reads/writes.
     var isMultiPlayerConflictActiveOnProcessQueue: Bool = false
     var isOSLogAvailableOnProcessQueue: Bool = true
+    var osLogGrantedAtLaunch: Bool = true
     var consecutiveOSLogFailures: Int = 0
+    var lastOSLogFailureAt: Date?
     let osLogAccessLock = NSLock()
     var activeSelectedOutputDevice: AudioDevice?
     var activeDefaultOutputDevice: AudioDevice?
@@ -62,8 +64,14 @@ class OutputDevices: ObservableObject {
         publishOnMain(\.isOSLogAvailable, available)
         let update: () -> Void = { [weak self] in
             self?.osLogAccessLock.withLock {
+                self?.osLogGrantedAtLaunch = available
                 self?.isOSLogAvailableOnProcessQueue = available
-                if available { self?.consecutiveOSLogFailures = 0 }
+                if available {
+                    self?.consecutiveOSLogFailures = 0
+                    self?.lastOSLogFailureAt = nil
+                } else {
+                    self?.lastOSLogFailureAt = Date()
+                }
             }
         }
         update()
@@ -116,11 +124,6 @@ class OutputDevices: ObservableObject {
     /// callbacks belonging to the previous playback generation.
     var currentTrackGeneration: UInt64 = 0
     var appleMusicState = AppleMusicSessionState()
-    struct QueuedTrackEvent {
-        let track: TrackInfo
-        let eventDate: Date?
-        var hasResumedFromPause: Bool = false
-    }
     struct ConfirmedPlayerSourceFormat {
         let track: MediaTrack
         let sampleRate: Float64
@@ -132,7 +135,6 @@ class OutputDevices: ObservableObject {
         let trackStartedAt: Date?
         let confirmedAt: Date
     }
-    private let pendingTrackChangeCoalescer = PendingTrackEventCoalescer<QueuedTrackEvent>()
     // Stability confirmation for post-window rate changes (see applyStats).
     var pendingCandidate: RateGateDecisionPolicy.CandidateTracking?
 
@@ -304,8 +306,7 @@ class OutputDevices: ObservableObject {
     private func restoreSelectedDevice() {
         guard let uid = Defaults.shared.selectedDeviceUID else { return }
         guard let device = outputDevices.first(where: { $0.uid == uid }) else {
-            RateSyncLog.switching.info("[Restore] saved device \(uid, privacy: .public) no longer present, using default")
-            Defaults.shared.selectedDeviceUID = nil
+            RateSyncLog.switching.info("[Restore] saved device \(uid, privacy: .public) currently absent, using default until reconnected")
             return
         }
         selectedOutputDevice = device
@@ -646,36 +647,6 @@ class OutputDevices: ObservableObject {
         }
     }
 
-    func trackDidChange(_ newTrack: TrackInfo, eventDate: Date? = nil) {
-        let queued = QueuedTrackEvent(track: newTrack, eventDate: eventDate)
-        guard pendingTrackChangeCoalescer.enqueue(queued, merge: { existing, new in
-            let same = MediaTrack(trackInfo: existing.track) == MediaTrack(trackInfo: new.track)
-            let resumed = same && (existing.hasResumedFromPause || (existing.track.payload.isPlaying == false && new.track.payload.isPlaying != false))
-            return QueuedTrackEvent(track: new.track, eventDate: new.eventDate, hasResumedFromPause: resumed)
-        }) else { return }
-        processQueue.async { [weak self] in self?.drainPendingTrackChanges() }
-    }
-
-    private func drainPendingTrackChanges() {
-        while let action = pendingTrackChangeCoalescer.takeNextAction() {
-            autoreleasepool {
-                switch action {
-                case .event(let next):
-                    handleTrackDidChange(next.track, eventDate: next.eventDate, hasResumedFromPause: next.hasResumedFromPause)
-                case .clear:
-                    handleClearNowPlayingTrack()
-                case .clearThenEvent(let next):
-                    handleClearNowPlayingTrack()
-                    handleTrackDidChange(next.track, eventDate: next.eventDate, hasResumedFromPause: next.hasResumedFromPause)
-                case .resetArbitration:
-                    break
-                case .resetArbitrationThenEvent(let next):
-                    handleTrackDidChange(next.track, eventDate: next.eventDate, hasResumedFromPause: next.hasResumedFromPause)
-                }
-            }
-        }
-    }
-
     func resetTrackWindow(
         trackStartedAt: Date?,
         resetAppleMusic: Bool = true,
@@ -768,13 +739,11 @@ class OutputDevices: ObservableObject {
 
         if trackChanged && !isAppleMusicSource && newTrack.payload.isPlaying == false {
             formatProbeBudget.setPaused(true)
-            evaluateMultiPlayerActivity()
             return
         }
         if !isMultiPlayerConflictActiveOnProcessQueue {
             switchLatestSampleRate(for: incomingTrack, generation: currentTrackGeneration)
         }
-        evaluateMultiPlayerActivity()
     }
 
     func resumeFormatProbing(at resumedAt: Date) {
@@ -784,8 +753,7 @@ class OutputDevices: ObservableObject {
     }
 
     func clearNowPlayingTrack() {
-        guard pendingTrackChangeCoalescer.enqueueClear() else { return }
-        processQueue.async { [weak self] in self?.drainPendingTrackChanges() }
+        processQueue.async { [weak self] in self?.handleClearNowPlayingTrack() }
     }
 
     func handleClearNowPlayingTrack() {

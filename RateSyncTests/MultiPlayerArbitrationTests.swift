@@ -1354,4 +1354,264 @@ final class MultiPlayerArbitrationTests: XCTestCase {
             }
         }
     }
+
+    func testSignalProbePendingQueuePreservesActiveProbeCoalescesDuplicatesAndRespectsInvalidation() {
+        var store = SignalProbeCacheStore()
+        var queue = SignalProbePendingQueue()
+
+        let neteaseKey = SignalProbeKey(bundleIdentifier: "com.netease.163music", deviceID: controlledDeviceID, activeProcessIDs: [101])
+        let qqKey = SignalProbeKey(bundleIdentifier: "com.tencent.QQMusicMac", deviceID: controlledDeviceID, activeProcessIDs: [201])
+        let qqRestartedKey = SignalProbeKey(bundleIdentifier: "com.tencent.QQMusicMac", deviceID: controlledDeviceID, activeProcessIDs: [202])
+
+        let neteaseToken = store.captureToken(for: neteaseKey)
+        let qqToken = store.captureToken(for: qqKey)
+        let qqRestartedToken = store.captureToken(for: qqRestartedKey)
+
+        var received: [(String, SignalProbeVerdict)] = []
+        queue.enqueueOrCoalesce(key: qqKey, deviceUID: "DAC-UID", token: qqToken) { received.append(("qq-1", $0)) }
+        queue.enqueueOrCoalesce(key: qqKey, deviceUID: "DAC-UID", token: qqToken) { received.append(("qq-2", $0)) }
+        queue.enqueueOrCoalesce(key: qqRestartedKey, deviceUID: "DAC-UID", token: qqRestartedToken) { received.append(("qq-restarted", $0)) }
+
+        XCTAssertEqual(queue.entries.count, 2, "Duplicate queued key must coalesce instead of adding another entry or cancelling")
+        XCTAssertEqual(queue.entries.first?.completions.count, 2)
+        XCTAssertTrue(store.isTokenCurrent(neteaseToken, for: neteaseKey), "Enqueuing QQ must not invalidate active NetEase token")
+
+        // Invalidate only the restarted QQ PID entry before pop; original QQ entry remains intact.
+        let cancelledOtherDevice = queue.removeMatching(bundleIdentifier: "com.tencent.QQMusicMac", deviceID: otherDeviceID)
+        XCTAssertTrue(cancelledOtherDevice.isEmpty)
+        XCTAssertEqual(queue.entries.count, 2)
+
+        let firstPop = queue.popFirst()
+        XCTAssertEqual(firstPop?.key, qqKey)
+        for completion in firstPop?.completions ?? [] { completion(.sustainedAudible) }
+        XCTAssertEqual(received.map(\.0), ["qq-1", "qq-2"])
+        XCTAssertEqual(received.map(\.1), [.sustainedAudible, .sustainedAudible])
+
+        // Device-wide invalidation drains remaining queued probes as unknown.
+        let remainingCancelled = queue.removeMatching(deviceID: controlledDeviceID)
+        XCTAssertEqual(remainingCancelled.count, 1)
+        for completion in remainingCancelled { completion(.unknown) }
+        XCTAssertTrue(queue.isEmpty)
+        XCTAssertEqual(received.last?.0, "qq-restarted")
+        XCTAssertEqual(received.last?.1, .unknown)
+    }
+
+    func testSignalProbeReadingPolicyRejectsStaleVerdictsAndUsesRealObservedTimestamp() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let answeredAt: TimeInterval = 500.0
+        let netease = PlayerProfile.neteaseMusic.bundleIdentifier
+        let qq = PlayerProfile.qqMusic.bundleIdentifier
+
+        // Fresh reading (0.20s <= 0.35s) is accepted and backdated to answeredAt - 0.20s.
+        let fresh = SignalProbeReading(verdict: .sustainedAudible, observedAt: now.addingTimeInterval(-0.20))
+        let freshTimestamp = SignalProbeReadingPolicy.confirmedPlayingTimestamp(
+            for: netease, reading: fresh, answeredAt: answeredAt, now: now
+        )
+        XCTAssertNotNil(freshTimestamp)
+        XCTAssertEqual(freshTimestamp ?? -1, answeredAt - 0.20, accuracy: 0.0001)
+
+        // Near-boundary reading (0.34s <= 0.35s) is accepted with real age subtracted.
+        let boundary = SignalProbeReading(verdict: .sustainedAudible, observedAt: now.addingTimeInterval(-0.34))
+        let boundaryTimestamp = SignalProbeReadingPolicy.confirmedPlayingTimestamp(
+            for: qq, reading: boundary, answeredAt: answeredAt, now: now
+        )
+        XCTAssertNotNil(boundaryTimestamp)
+        XCTAssertEqual(boundaryTimestamp ?? -1, answeredAt - 0.34, accuracy: 0.0001)
+
+        // Stale reading (> 0.35s, e.g. from before stabilization delay) must be rejected.
+        let stale = SignalProbeReading(verdict: .sustainedAudible, observedAt: now.addingTimeInterval(-0.36))
+        XCTAssertNil(SignalProbeReadingPolicy.confirmedPlayingTimestamp(
+            for: netease, reading: stale, answeredAt: answeredAt, now: now
+        ))
+        let preStabilization = SignalProbeReading(verdict: .sustainedAudible, observedAt: now.addingTimeInterval(-1.2))
+        XCTAssertNil(SignalProbeReadingPolicy.confirmedPlayingTimestamp(
+            for: qq, reading: preStabilization, answeredAt: answeredAt, now: now
+        ))
+
+        // Non-audible verdicts and non-audioQueueLogs players are never promoted.
+        for verdict: SignalProbeVerdict in [.silent, .unknown] {
+            XCTAssertNil(SignalProbeReadingPolicy.confirmedPlayingTimestamp(
+                for: netease,
+                reading: SignalProbeReading(verdict: verdict, observedAt: now),
+                answeredAt: answeredAt,
+                now: now
+            ))
+        }
+        XCTAssertNil(SignalProbeReadingPolicy.confirmedPlayingTimestamp(
+            for: PlayerProfile.appleMusic.bundleIdentifier,
+            reading: fresh,
+            answeredAt: answeredAt,
+            now: now
+        ))
+    }
+
+    func testSignalProbeCacheStoreSilentBackoffAndInvalidation() {
+        var store = SignalProbeCacheStore()
+        let t0 = Date(timeIntervalSince1970: 2_000)
+        let key = SignalProbeKey(bundleIdentifier: "com.netease.163music", deviceID: controlledDeviceID, activeProcessIDs: [301])
+        let otherPIDKey = SignalProbeKey(bundleIdentifier: "com.netease.163music", deviceID: controlledDeviceID, activeProcessIDs: [302])
+        let otherDeviceKey = SignalProbeKey(bundleIdentifier: "com.netease.163music", deviceID: otherDeviceID, activeProcessIDs: [301])
+
+        // 1st consecutive silent verdict -> 15s TTL.
+        let token1 = store.captureToken(for: key)
+        XCTAssertEqual(store.recordVerdict(.silent, for: key, token: token1, now: t0), 15.0)
+        XCTAssertEqual(store.cachedReading(for: key, now: t0.addingTimeInterval(14.9))?.verdict, .silent)
+        XCTAssertNil(store.cachedReading(for: key, now: t0.addingTimeInterval(15.0)))
+
+        // 2nd consecutive silent verdict -> backs off to 30s TTL.
+        let t1 = t0.addingTimeInterval(15.0)
+        XCTAssertEqual(store.recordVerdict(.silent, for: key, token: token1, now: t1), 30.0)
+        XCTAssertEqual(store.cachedReading(for: key, now: t1.addingTimeInterval(29.9))?.verdict, .silent)
+        XCTAssertNil(store.cachedReading(for: key, now: t1.addingTimeInterval(30.0)))
+
+        // 3rd consecutive silent verdict -> capped at 30s TTL.
+        let t2 = t1.addingTimeInterval(30.0)
+        XCTAssertEqual(store.recordVerdict(.silent, for: key, token: token1, now: t2), 30.0)
+
+        // PID change does not inherit old PID's silent cache or backoff streak.
+        let otherPIDToken = store.captureToken(for: otherPIDKey)
+        XCTAssertNil(store.cachedReading(for: otherPIDKey, now: t2.addingTimeInterval(1.0)))
+        XCTAssertEqual(store.recordVerdict(.silent, for: otherPIDKey, token: otherPIDToken, now: t2.addingTimeInterval(1.0)), 15.0)
+
+        // Another device remains unaffected by bundle+device invalidation on controlledDeviceID.
+        let otherDeviceToken = store.captureToken(for: otherDeviceKey)
+        XCTAssertEqual(store.recordVerdict(.silent, for: otherDeviceKey, token: otherDeviceToken, now: t2), 15.0)
+
+        // Pause / track-change invalidation clears cache AND resets silent backoff back to 15s,
+        // and invalidates any in-flight token captured before invalidation.
+        store.invalidate(bundleIdentifier: "com.netease.163music", deviceID: controlledDeviceID)
+        XCTAssertNil(store.cachedReading(for: key, now: t2.addingTimeInterval(1.0)))
+        XCTAssertFalse(store.isTokenCurrent(token1, for: key))
+        XCTAssertNil(store.recordVerdict(.sustainedAudible, for: key, token: token1, now: t2.addingTimeInterval(1.0)))
+        XCTAssertEqual(store.cachedReading(for: otherDeviceKey, now: t2.addingTimeInterval(1.0))?.verdict, .silent)
+
+        let freshToken = store.captureToken(for: key)
+        XCTAssertEqual(store.recordVerdict(.silent, for: key, token: freshToken, now: t2.addingTimeInterval(2.0)), 15.0)
+
+        // Device-wide invalidation when activeOutputPlayers becomes empty clears all entries on controlledDeviceID.
+        store.invalidate(deviceID: controlledDeviceID)
+        XCTAssertNil(store.cachedReading(for: key, now: t2.addingTimeInterval(2.5)))
+        XCTAssertNil(store.cachedReading(for: otherPIDKey, now: t2.addingTimeInterval(2.5)))
+        XCTAssertEqual(store.cachedReading(for: otherDeviceKey, now: t2.addingTimeInterval(2.5))?.verdict, .silent)
+    }
+
+    func testMockSignalProbeDualUnknownNonCancellingIntegrationAndFreshnessConfirmation() {
+        final class MockQueuedSignalProbe: SignalActivityProbing {
+            var now = Date(timeIntervalSince1970: 5_000)
+            var store = SignalProbeCacheStore()
+            var queue = SignalProbePendingQueue()
+            var active: (key: SignalProbeKey, token: SignalProbeInvalidationToken, completions: [(SignalProbeVerdict) -> Void])?
+            var startedKeys: [SignalProbeKey] = []
+            var cancelledKeys: [SignalProbeKey] = []
+
+            func cachedReading(for bundleIdentifier: String, deviceID: AudioObjectID, activeProcessIDs: Set<pid_t>, now: Date) -> SignalProbeReading? {
+                store.cachedReading(for: SignalProbeKey(bundleIdentifier: bundleIdentifier, deviceID: deviceID, activeProcessIDs: activeProcessIDs), now: now)
+            }
+
+            func probeIfNeeded(
+                for bundleIdentifier: String, deviceID: AudioObjectID, deviceUID: String,
+                activeProcessIDs: Set<pid_t>, completion: @escaping (SignalProbeVerdict) -> Void
+            ) {
+                let key = SignalProbeKey(bundleIdentifier: bundleIdentifier, deviceID: deviceID, activeProcessIDs: activeProcessIDs)
+                if let cached = store.cachedReading(for: key, now: now) {
+                    completion(cached.verdict)
+                    return
+                }
+                let token = store.captureToken(for: key)
+                if let current = active {
+                    if current.key == key {
+                        active?.completions.append(completion)
+                    } else {
+                        queue.enqueueOrCoalesce(key: key, deviceUID: deviceUID, token: token, completion: completion)
+                    }
+                    return
+                }
+                startedKeys.append(key)
+                active = (key, token, [completion])
+            }
+
+            func completeActive(with verdict: SignalProbeVerdict) {
+                guard let current = active else { return }
+                active = nil
+                store.recordVerdict(verdict, for: current.key, token: current.token, now: now)
+                let final = store.isTokenCurrent(current.token, for: current.key) ? verdict : .unknown
+                for completion in current.completions { completion(final) }
+                if let next = queue.popFirst() {
+                    startedKeys.append(next.key)
+                    active = (next.key, next.token, next.completions)
+                }
+            }
+
+            func invalidate(deviceID: AudioObjectID?) {
+                store.invalidate(deviceID: deviceID)
+                for completion in queue.removeMatching(deviceID: deviceID) { completion(.unknown) }
+                if let current = active, deviceID == nil || current.key.deviceID == deviceID {
+                    cancelledKeys.append(current.key)
+                    active = nil
+                    for completion in current.completions { completion(.unknown) }
+                }
+            }
+
+            func invalidate(bundleIdentifier: String, deviceID: AudioObjectID?) {
+                store.invalidate(bundleIdentifier: bundleIdentifier, deviceID: deviceID)
+                for completion in queue.removeMatching(bundleIdentifier: bundleIdentifier, deviceID: deviceID) { completion(.unknown) }
+                if let current = active, current.key.bundleIdentifier == bundleIdentifier, deviceID == nil || current.key.deviceID == deviceID {
+                    cancelledKeys.append(current.key)
+                    active = nil
+                    for completion in current.completions { completion(.unknown) }
+                    if let next = queue.popFirst() {
+                        startedKeys.append(next.key)
+                        active = (next.key, next.token, next.completions)
+                    }
+                }
+            }
+        }
+
+        let probe = MockQueuedSignalProbe()
+        let netease = PlayerProfile.neteaseMusic.bundleIdentifier
+        let qq = PlayerProfile.qqMusic.bundleIdentifier
+        var reevaluationCount = 0
+
+        func simulateArbitrationEvaluation() {
+            let players: [(String, Set<pid_t>)] = [(netease, [401]), (qq, [402])]
+            for (player, pids) in players {
+                if probe.cachedVerdict(for: player, deviceID: controlledDeviceID, activeProcessIDs: pids, now: probe.now) == nil {
+                    probe.probeIfNeeded(for: player, deviceID: controlledDeviceID, deviceUID: "DAC", activeProcessIDs: pids) { verdict in
+                        if verdict == .sustainedAudible {
+                            reevaluationCount += 1
+                            simulateArbitrationEvaluation()
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dual-unknown evaluation starts NetEase and queues QQ without mutual cancellation.
+        simulateArbitrationEvaluation()
+        XCTAssertEqual(probe.startedKeys.map(\.bundleIdentifier), [netease])
+        XCTAssertTrue(probe.cancelledKeys.isEmpty)
+        XCTAssertEqual(probe.queue.entries.map(\.key.bundleIdentifier), [qq])
+
+        // NetEase resolves .silent -> does NOT re-trigger arbitration loop, and advances queue to QQ!
+        probe.completeActive(with: .silent)
+        XCTAssertEqual(reevaluationCount, 0)
+        XCTAssertEqual(probe.startedKeys.map(\.bundleIdentifier), [netease, qq])
+
+        // QQ resolves .sustainedAudible -> triggers exactly 1 re-evaluation; NetEase hits .silent cache without re-probing.
+        probe.completeActive(with: .sustainedAudible)
+        XCTAssertEqual(reevaluationCount, 1)
+        XCTAssertEqual(probe.startedKeys.count, 2)
+
+        // Fresh QQ reading (0.15s old) confirms playing timestamp; after 0.50s it is rejected by conflict confirmation.
+        probe.now = probe.now.addingTimeInterval(0.15)
+        let freshQQ = probe.cachedReading(for: qq, deviceID: controlledDeviceID, activeProcessIDs: [402], now: probe.now)
+        XCTAssertNotNil(SignalProbeReadingPolicy.confirmedPlayingTimestamp(
+            for: qq, reading: freshQQ, answeredAt: 100.0, now: probe.now
+        ))
+        probe.now = probe.now.addingTimeInterval(0.35)
+        let staleQQ = probe.cachedReading(for: qq, deviceID: controlledDeviceID, activeProcessIDs: [402], now: probe.now)
+        XCTAssertNil(SignalProbeReadingPolicy.confirmedPlayingTimestamp(
+            for: qq, reading: staleQQ, answeredAt: 100.0, now: probe.now
+        ))
+    }
 }
