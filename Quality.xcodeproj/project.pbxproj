@@ -48,6 +48,9 @@
 		BFB000022E10000100320001 /* AudioProcessMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFB000012E10000100320001 /* AudioProcessMonitor.swift */; };
 		BFC000022E10000100320001 /* MultiPlayerArbitrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFC000012E10000100320001 /* MultiPlayerArbitrationTests.swift */; };
 		BFC000042E10000100320001 /* DACSwitchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFC000032E10000100320001 /* DACSwitchTests.swift */; };
+		BFE000022E10000100320001 /* PlaybackWriteConfirmationCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFE000012E10000100320001 /* PlaybackWriteConfirmationCoordinator.swift */; };
+		BFE000032E10000100320001 /* PlaybackWriteConfirmationCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFE000012E10000100320001 /* PlaybackWriteConfirmationCoordinator.swift */; };
+		BFE000052E10000100320001 /* PlaybackWriteConfirmationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFE000042E10000100320001 /* PlaybackWriteConfirmationTests.swift */; };
 		BFA000132E10000100320001 /* UserScriptRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFA000032E10000100320001 /* UserScriptRunner.swift */; };
 		BFA000142E10000100320001 /* AudioFormatSelectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFA000042E10000100320001 /* AudioFormatSelectorTests.swift */; };
 		BFA000152E10000100320001 /* RateSwitchingPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFA000012E10000100320001 /* RateSwitchingPolicy.swift */; };
@@ -153,6 +156,8 @@
 		BFB000012E10000100320001 /* AudioProcessMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioProcessMonitor.swift; sourceTree = "<group>"; };
 		BFC000012E10000100320001 /* MultiPlayerArbitrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultiPlayerArbitrationTests.swift; sourceTree = "<group>"; };
 		BFC000032E10000100320001 /* DACSwitchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DACSwitchTests.swift; sourceTree = "<group>"; };
+		BFE000012E10000100320001 /* PlaybackWriteConfirmationCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackWriteConfirmationCoordinator.swift; sourceTree = "<group>"; };
+		BFE000042E10000100320001 /* PlaybackWriteConfirmationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackWriteConfirmationTests.swift; sourceTree = "<group>"; };
 		BFA000032E10000100320001 /* UserScriptRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserScriptRunner.swift; sourceTree = "<group>"; };
 		BFA000042E10000100320001 /* AudioFormatSelectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioFormatSelectorTests.swift; sourceTree = "<group>"; };
 		BFA000052E10000100320001 /* RateSyncTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = RateSyncTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -256,6 +261,7 @@
 				BFD000032E10000100320001 /* OutputDevices+Arbitration.swift */,
 				BFD000042E10000100320001 /* OutputDevices+CoreAudio.swift */,
 				BFD000052E10000100320001 /* OutputDevices+DACSwitch.swift */,
+				BFE000012E10000100320001 /* PlaybackWriteConfirmationCoordinator.swift */,
 				BFA000012E10000100320001 /* RateSwitchingPolicy.swift */,
 				E70000012E10000100320001 /* DACNativePlayer.swift */,
 				E71000012E10000100320001 /* DACPlaybackControl.swift */,
@@ -306,6 +312,7 @@
 				BFC000012E10000100320001 /* MultiPlayerArbitrationTests.swift */,
 				BFC000032E10000100320001 /* DACSwitchTests.swift */,
 				BFA000172E10000100320001 /* SwitchingSupportTests.swift */,
+				BFE000042E10000100320001 /* PlaybackWriteConfirmationTests.swift */,
 			);
 			path = RateSyncTests;
 			sourceTree = "<group>";
@@ -496,6 +503,7 @@
 				BFA000202E10000100320001 /* SharedAudioFormat.swift in Sources */,
 				BFA0003A2E10000100320001 /* TrackEventIdentity.swift in Sources */,
 				BFA0003F2E10000100320001 /* AppleMusicFormatParser.swift in Sources */,
+				BFE000022E10000100320001 /* PlaybackWriteConfirmationCoordinator.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -520,6 +528,8 @@
 				BFC000022E10000100320001 /* MultiPlayerArbitrationTests.swift in Sources */,
 				BFC000042E10000100320001 /* DACSwitchTests.swift in Sources */,
 				ED4BD2FD8D97481D96BD2EA3 /* CMPlayerStuff.swift in RateSyncTests Sources */,
+				BFE000032E10000100320001 /* PlaybackWriteConfirmationCoordinator.swift in Sources */,
+				BFE000052E10000100320001 /* PlaybackWriteConfirmationTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
