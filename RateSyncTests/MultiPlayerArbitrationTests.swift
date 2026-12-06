@@ -1769,4 +1769,255 @@ final class MultiPlayerArbitrationTests: XCTestCase {
         XCTAssertEqual(silentQQ?.observedUptime, 5_002.40)
         XCTAssertNil(SignalProbeReadingPolicy.confirmedPlayingTimestamp(for: qq, reading: silentQQ, nowUptime: probe.nowUptime))
     }
+
+    // MARK: - ProcessTapSignalProbe Integration Tests
+
+    private final class FakeTapSession: ProcessTapSessionControlling {
+        let sampleRate: Double
+        private let lock = NSLock()
+        private let isAudible: Bool
+        private var lastUptime: TimeInterval?
+        private(set) var stopCount = 0
+
+        init(sampleRate: Double = 48_000, isAudible: Bool) {
+            self.sampleRate = sampleRate
+            self.isAudible = isAudible
+        }
+
+        func takeReading(at nowUptime: TimeInterval) -> TapReading? {
+            lock.withLock {
+                defer { lastUptime = nowUptime }
+                guard let previous = lastUptime else {
+                    return TapReading(observedFrames: 0, audibleFrames: 0)
+                }
+                let elapsed = max(0, nowUptime - previous)
+                let frames = UInt64((elapsed * sampleRate).rounded())
+                return TapReading(observedFrames: frames, audibleFrames: isAudible ? frames : 0)
+            }
+        }
+
+        func stop() {
+            lock.withLock { stopCount += 1 }
+        }
+    }
+
+    func testProcessTapSignalProbeDeinitInvokesActiveAndQueuedCallbacksWithUnknown() {
+        let lock = NSLock()
+        var sessionsByObjectID: [AudioObjectID: FakeTapSession] = [:]
+        var verdicts: [SignalProbeVerdict] = []
+        let twoActiveStarted = XCTestExpectation(description: "Two active probe sessions created")
+        var didFulfillStarted = false
+
+        let env = ProcessTapSignalProbe.Environment(
+            outputStreamCount: { _ in 1 },
+            resolveProcessObjectIDs: { pids, _ in pids.sorted().map { AudioObjectID(10_000 + $0) } },
+            sessionFactory: { objectIDs, _, _ in
+                let session = FakeTapSession(isAudible: false)
+                lock.withLock {
+                    if let first = objectIDs.first {
+                        sessionsByObjectID[first] = session
+                    }
+                    if sessionsByObjectID.count == 2 && !didFulfillStarted {
+                        didFulfillStarted = true
+                        twoActiveStarted.fulfill()
+                    }
+                }
+                return session
+            }
+        )
+
+        let group = DispatchGroup()
+        var probe: ProcessTapSignalProbe? = ProcessTapSignalProbe(environment: env)
+        let netease = PlayerProfile.neteaseMusic.bundleIdentifier
+        let qq = PlayerProfile.qqMusic.bundleIdentifier
+
+        for (bundleID, pid) in [(netease, pid_t(501)), (qq, pid_t(502)), (qq, pid_t(503))] {
+            group.enter()
+            probe?.probeIfNeeded(for: bundleID, deviceID: controlledDeviceID, deviceUID: "DAC", activeProcessIDs: [pid], mode: .sustained) { verdict in
+                lock.withLock { verdicts.append(verdict) }
+                group.leave()
+            }
+        }
+
+        wait(for: [twoActiveStarted], timeout: 2.0)
+        // Allow the 3rd request on the serial probeQueue to enqueue into pendingQueue.
+        Thread.sleep(forTimeInterval: 0.05)
+
+        probe = nil
+
+        XCTAssertEqual(group.wait(timeout: .now() + 2.0), .success)
+        lock.withLock {
+            XCTAssertEqual(verdicts, [.unknown, .unknown, .unknown])
+            XCTAssertEqual(sessionsByObjectID.count, 2)
+            XCTAssertEqual(sessionsByObjectID[10_501]?.stopCount, 1)
+            XCTAssertEqual(sessionsByObjectID[10_502]?.stopCount, 1)
+        }
+    }
+
+    func testProcessTapSignalProbeDualConcurrentProbesAndThirdKeyFIFOQueue() {
+        let lock = NSLock()
+        var startedObjectIDs: [AudioObjectID] = []
+        var sessionsByObjectID: [AudioObjectID: FakeTapSession] = [:]
+        var completionOrder: [String] = []
+        var verdictByLabel: [String: SignalProbeVerdict] = [:]
+        var thirdStartedBeforeSecondFinished = false
+
+        let env = ProcessTapSignalProbe.Environment(
+            outputStreamCount: { _ in 1 },
+            resolveProcessObjectIDs: { pids, _ in pids.sorted().map { AudioObjectID(10_000 + $0) } },
+            sessionFactory: { objectIDs, _, _ in
+                let objectID = objectIDs[0]
+                let isAudible = (objectID == 10_511 || objectID == 10_513)
+                let session = FakeTapSession(isAudible: isAudible)
+                lock.withLock {
+                    startedObjectIDs.append(objectID)
+                    sessionsByObjectID[objectID] = session
+                    if objectID == 10_513 && verdictByLabel["key2"] == nil {
+                        thirdStartedBeforeSecondFinished = true
+                    }
+                }
+                return session
+            }
+        )
+
+        let probe = ProcessTapSignalProbe(environment: env)
+        let netease = PlayerProfile.neteaseMusic.bundleIdentifier
+        let qq = PlayerProfile.qqMusic.bundleIdentifier
+
+        let exp1 = expectation(description: "Key 1 completes")
+        let exp2 = expectation(description: "Key 2 completes")
+        let exp3 = expectation(description: "Key 3 completes")
+
+        probe.probeIfNeeded(for: netease, deviceID: controlledDeviceID, deviceUID: "DAC", activeProcessIDs: [511], mode: .sustained) { verdict in
+            lock.withLock {
+                completionOrder.append("key1")
+                verdictByLabel["key1"] = verdict
+            }
+            exp1.fulfill()
+        }
+        probe.probeIfNeeded(for: qq, deviceID: controlledDeviceID, deviceUID: "DAC", activeProcessIDs: [512], mode: .sustained) { verdict in
+            lock.withLock {
+                completionOrder.append("key2")
+                verdictByLabel["key2"] = verdict
+            }
+            exp2.fulfill()
+        }
+        probe.probeIfNeeded(for: qq, deviceID: controlledDeviceID, deviceUID: "DAC", activeProcessIDs: [513], mode: .quickConfirmation) { verdict in
+            lock.withLock {
+                completionOrder.append("key3")
+                verdictByLabel["key3"] = verdict
+            }
+            exp3.fulfill()
+        }
+
+        wait(for: [exp1, exp2, exp3], timeout: 6.0)
+
+        lock.withLock {
+            XCTAssertEqual(startedObjectIDs, [10_511, 10_512, 10_513])
+            XCTAssertEqual(verdictByLabel["key1"], .sustainedAudible)
+            XCTAssertEqual(verdictByLabel["key2"], .silent)
+            XCTAssertEqual(verdictByLabel["key3"], .sustainedAudible)
+            XCTAssertTrue(thirdStartedBeforeSecondFinished)
+            XCTAssertEqual(completionOrder, ["key1", "key3", "key2"])
+            XCTAssertEqual(sessionsByObjectID[10_511]?.stopCount, 1)
+            XCTAssertEqual(sessionsByObjectID[10_512]?.stopCount, 1)
+            XCTAssertEqual(sessionsByObjectID[10_513]?.stopCount, 1)
+        }
+    }
+
+    func testProcessTapSignalProbeQuickConfirmationBypassAndMidFlightInvalidation() {
+        let lock = NSLock()
+        var sessionCount = 0
+        var lastSession: FakeTapSession?
+        var midFlightSessionStarted: XCTestExpectation?
+
+        let env = ProcessTapSignalProbe.Environment(
+            outputStreamCount: { _ in 1 },
+            resolveProcessObjectIDs: { pids, _ in pids.sorted().map { AudioObjectID(10_000 + $0) } },
+            sessionFactory: { _, _, _ in
+                let session = FakeTapSession(isAudible: true)
+                lock.withLock {
+                    sessionCount += 1
+                    lastSession = session
+                }
+                midFlightSessionStarted?.fulfill()
+                return session
+            }
+        )
+
+        let probe = ProcessTapSignalProbe(environment: env)
+        let netease = PlayerProfile.neteaseMusic.bundleIdentifier
+        let qq = PlayerProfile.qqMusic.bundleIdentifier
+
+        // 1. Sustained probe populates normal 4s cache.
+        let sustainedExp = expectation(description: "Sustained probe completes")
+        var sustainedVerdict: SignalProbeVerdict?
+        probe.probeIfNeeded(for: netease, deviceID: controlledDeviceID, deviceUID: "DAC", activeProcessIDs: [601], mode: .sustained) { verdict in
+            sustainedVerdict = verdict
+            sustainedExp.fulfill()
+        }
+        wait(for: [sustainedExp], timeout: 4.0)
+        XCTAssertEqual(sustainedVerdict, .sustainedAudible)
+
+        let firstReading = probe.cachedReading(
+            for: netease,
+            deviceID: controlledDeviceID,
+            activeProcessIDs: [601],
+            nowUptime: ProcessInfo.processInfo.systemUptime
+        )
+        XCTAssertEqual(firstReading?.verdict, .sustainedAudible)
+
+        // 2. Quick confirmation bypasses the fresh sustained cache and updates observedUptime.
+        let quickExp = expectation(description: "Quick confirmation probe completes")
+        var quickVerdict: SignalProbeVerdict?
+        probe.probeIfNeeded(for: netease, deviceID: controlledDeviceID, deviceUID: "DAC", activeProcessIDs: [601], mode: .quickConfirmation) { verdict in
+            quickVerdict = verdict
+            quickExp.fulfill()
+        }
+        wait(for: [quickExp], timeout: 2.0)
+        XCTAssertEqual(quickVerdict, .sustainedAudible)
+
+        let secondReading = probe.cachedReading(
+            for: netease,
+            deviceID: controlledDeviceID,
+            activeProcessIDs: [601],
+            nowUptime: ProcessInfo.processInfo.systemUptime
+        )
+        XCTAssertEqual(secondReading?.verdict, .sustainedAudible)
+        XCTAssertGreaterThan(secondReading?.observedUptime ?? 0, firstReading?.observedUptime ?? 0)
+        XCTAssertEqual(lock.withLock { sessionCount }, 2)
+
+        // 3. Mid-flight invalidation returns .unknown, stops session, and leaves cache nil.
+        let midFlightCreated = expectation(description: "Mid-flight session created")
+        midFlightSessionStarted = midFlightCreated
+        let invalidatedExp = expectation(description: "Invalidated probe completes with .unknown")
+        var invalidatedVerdict: SignalProbeVerdict?
+
+        probe.probeIfNeeded(for: qq, deviceID: controlledDeviceID, deviceUID: "DAC", activeProcessIDs: [602], mode: .sustained) { verdict in
+            invalidatedVerdict = verdict
+            invalidatedExp.fulfill()
+        }
+        wait(for: [midFlightCreated], timeout: 2.0)
+        midFlightSessionStarted = nil
+        probe.invalidate(bundleIdentifier: qq, deviceID: controlledDeviceID)
+
+        wait(for: [invalidatedExp], timeout: 2.0)
+        XCTAssertEqual(invalidatedVerdict, .unknown)
+        XCTAssertNil(probe.cachedReading(
+            for: qq,
+            deviceID: controlledDeviceID,
+            activeProcessIDs: [602],
+            nowUptime: ProcessInfo.processInfo.systemUptime
+        ))
+
+        // Confirm no stale verdict is recorded after invalidation.
+        Thread.sleep(forTimeInterval: 0.35)
+        XCTAssertNil(probe.cachedReading(
+            for: qq,
+            deviceID: controlledDeviceID,
+            activeProcessIDs: [602],
+            nowUptime: ProcessInfo.processInfo.systemUptime
+        ))
+        XCTAssertGreaterThanOrEqual(lock.withLock { lastSession?.stopCount ?? 0 }, 1)
+    }
 }

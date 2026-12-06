@@ -7,10 +7,44 @@ import CoreAudio
 import Foundation
 import Synchronization
 
+struct TapReading {
+    let observedFrames: UInt64
+    let audibleFrames: UInt64
+}
+
+protocol ProcessTapSessionControlling: AnyObject {
+    var sampleRate: Double { get }
+    func takeReading(at nowUptime: TimeInterval) -> TapReading?
+    func stop()
+}
+
 /// On-demand CoreAudio Process Tap probe that verifies whether an active
 /// player process is actually emitting sustained audible PCM on the controlled
 /// output device when higher-level playback status is `.unknown`.
 final class ProcessTapSignalProbe: SignalActivityProbing {
+    struct Environment {
+        var outputStreamCount: (AudioObjectID) -> Int
+        var resolveProcessObjectIDs: (Set<pid_t>, AudioObjectID) -> [AudioObjectID]
+        var sessionFactory: ([AudioObjectID], String, UInt) throws -> ProcessTapSessionControlling
+        var nowUptime: () -> TimeInterval
+
+        init(
+            outputStreamCount: @escaping (AudioObjectID) -> Int = { ProcessTapSignalProbe.outputStreamCount(for: $0) },
+            resolveProcessObjectIDs: @escaping (Set<pid_t>, AudioObjectID) -> [AudioObjectID] = {
+                ProcessTapSignalProbe.resolveProcessObjectIDs(for: $0, on: $1)
+            },
+            sessionFactory: @escaping ([AudioObjectID], String, UInt) throws -> ProcessTapSessionControlling = {
+                try ProcessTapSession(processObjectIDs: $0, deviceUID: $1, streamIndex: $2)
+            },
+            nowUptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        ) {
+            self.outputStreamCount = outputStreamCount
+            self.resolveProcessObjectIDs = resolveProcessObjectIDs
+            self.sessionFactory = sessionFactory
+            self.nowUptime = nowUptime
+        }
+    }
+
     static let maxConcurrentProbes = 2
     static let normalVerdictTTL: TimeInterval = SignalProbeCacheStore.normalVerdictTTL
     static let emptyMatchCooldown: TimeInterval = SignalProbeCacheStore.emptyMatchCooldown
@@ -28,7 +62,7 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         let mode: SignalProbeMode
         let processObjectIDs: [AudioObjectID]
         let token: SignalProbeInvalidationToken
-        let session: ProcessTapSession
+        let session: ProcessTapSessionControlling
         let timer: DispatchSourceTimer
         let deadlineUptime: TimeInterval
         var previousUptime: TimeInterval
@@ -38,7 +72,7 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         init(
             key: SignalProbeKey, mode: SignalProbeMode,
             processObjectIDs: [AudioObjectID], token: SignalProbeInvalidationToken,
-            session: ProcessTapSession, timer: DispatchSourceTimer,
+            session: ProcessTapSessionControlling, timer: DispatchSourceTimer,
             startUptime: TimeInterval, deadlineUptime: TimeInterval,
             minimumRun: TimeInterval,
             completions: [(SignalProbeVerdict) -> Void]
@@ -56,6 +90,7 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         }
     }
 
+    private let environment: Environment
     private let probeQueue = DispatchQueue(label: "com.biking.RateSync.processTapSignalProbe", qos: .userInitiated)
     private let stateLock = NSLock()
     private var cacheStore = SignalProbeCacheStore()
@@ -64,15 +99,26 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
     private var activeProbes: [SignalProbeKey: ActiveProbe] = [:]
     private var pendingQueue = SignalProbePendingQueue()
 
-    init() {}
+    convenience init() {
+        self.init(environment: Environment())
+    }
+
+    init(environment: Environment) {
+        self.environment = environment
+    }
 
     deinit {
+        var orphanCompletions: [(SignalProbeVerdict) -> Void] = []
         for probe in activeProbes.values {
             probe.timer.cancel()
             probe.session.stop()
+            orphanCompletions.append(contentsOf: probe.completions)
         }
         activeProbes.removeAll()
-        pendingQueue.removeAll()
+        orphanCompletions.append(contentsOf: pendingQueue.drainAll())
+        for completion in orphanCompletions {
+            completion(.unknown)
+        }
     }
 
     func cachedReading(
@@ -94,7 +140,7 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         completion: @escaping (SignalProbeVerdict) -> Void
     ) {
         let key = SignalProbeKey(bundleIdentifier: bundleIdentifier, deviceID: deviceID, activeProcessIDs: activeProcessIDs)
-        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let nowUptime = environment.nowUptime()
         let (token, precheckCached) = stateLock.withLock {
             (
                 cacheStore.captureToken(for: key),
@@ -115,7 +161,7 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
 
         probeQueue.async { [weak self] in
             guard let self else { completion(.unknown); return }
-            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let nowUptime = self.environment.nowUptime()
             if let cached = self.stateLock.withLock({
                 self.cacheStore.cachedReading(for: key, nowUptime: nowUptime, mode: mode)
             }) {
@@ -225,23 +271,23 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
             return
         }
 
-        let streamCount = Self.outputStreamCount(for: key.deviceID)
+        let streamCount = environment.outputStreamCount(key.deviceID)
         guard streamCount == 1 else {
             RateSyncLog.switching.info("[ProcessTapProbe] device \(key.deviceID) has \(streamCount) output streams (expected 1), returning unknown")
             failUnknown(true)
             return
         }
 
-        let processObjectIDs = Self.resolveProcessObjectIDs(for: key.activeProcessIDs, on: key.deviceID)
+        let processObjectIDs = environment.resolveProcessObjectIDs(key.activeProcessIDs, key.deviceID)
         guard !processObjectIDs.isEmpty else {
             RateSyncLog.switching.info("[ProcessTapProbe] no matching CoreAudio process object for \(key.bundleIdentifier, privacy: .public) on device \(key.deviceID)")
             failUnknown(true)
             return
         }
 
-        let session: ProcessTapSession
+        let session: ProcessTapSessionControlling
         do {
-            session = try ProcessTapSession(processObjectIDs: processObjectIDs, deviceUID: deviceUID, streamIndex: Self.defaultStreamIndex)
+            session = try environment.sessionFactory(processObjectIDs, deviceUID, Self.defaultStreamIndex)
         } catch {
             stateLock.withLock { cacheStore.recordTapFailure(nowUptime: nowUptime) }
             RateSyncLog.switching.error("[ProcessTapProbe] failed to create tap for \(key.bundleIdentifier, privacy: .public) on device \(key.deviceID): \(error.localizedDescription, privacy: .public)")
@@ -250,7 +296,8 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         }
 
         stateLock.withLock { cacheStore.clearTapFailure() }
-        _ = session.takeReading()
+        let startUptime = environment.nowUptime()
+        _ = session.takeReading(at: startUptime)
 
         let windowDuration: TimeInterval
         let minimumRun: TimeInterval
@@ -263,7 +310,6 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
             minimumRun = Self.quickConfirmationRunMinimum
         }
 
-        let startUptime = ProcessInfo.processInfo.systemUptime
         let timer = DispatchSource.makeTimerSource(queue: probeQueue)
         let probe = ActiveProbe(
             key: key, mode: mode, processObjectIDs: processObjectIDs, token: token, session: session,
@@ -279,7 +325,7 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
 
     private func startNextQueuedProbe() {
         while activeProbes.count < Self.maxConcurrentProbes, let next = pendingQueue.popFirst() {
-            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let nowUptime = environment.nowUptime()
             if let existing = activeProbes[next.key] {
                 if isTokenCurrent(next.token, for: next.key), isTokenCurrent(existing.token, for: existing.key) {
                     existing.completions.append(contentsOf: next.completions)
@@ -317,17 +363,17 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
             return
         }
 
-        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let nowUptime = environment.nowUptime()
         let elapsed = nowUptime - probe.previousUptime
         probe.previousUptime = nowUptime
 
-        guard let reading = probe.session.takeReading() else {
+        guard let reading = probe.session.takeReading(at: nowUptime) else {
             RateSyncLog.switching.info("[ProcessTapProbe] tap format changed or stopped for \(probe.key.bundleIdentifier, privacy: .public), invalidating probe")
             finishActiveProbe(forKey: key, verdict: .unknown, cacheResult: false)
             return
         }
 
-        guard Self.resolveProcessObjectIDs(for: probe.key.activeProcessIDs, on: probe.key.deviceID) == probe.processObjectIDs else {
+        guard environment.resolveProcessObjectIDs(probe.key.activeProcessIDs, probe.key.deviceID) == probe.processObjectIDs else {
             RateSyncLog.switching.info("[ProcessTapProbe] process route changed mid-probe for \(probe.key.bundleIdentifier, privacy: .public)")
             finishActiveProbe(forKey: key, verdict: .unknown, cacheResult: false)
             return
@@ -355,7 +401,7 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         probe.timer.cancel()
         probe.session.stop()
 
-        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let nowUptime = environment.nowUptime()
         if cacheResult {
             _ = stateLock.withLock {
                 cacheStore.recordVerdict(verdict, for: probe.key, token: probe.token, nowUptime: nowUptime)
@@ -401,13 +447,8 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
 
 // MARK: - Process Tap Session
 
-private struct TapReading {
-    let observedFrames: UInt64
-    let audibleFrames: UInt64
-}
-
 @available(macOS 15.0, *)
-private final class ProcessTapSession {
+private final class ProcessTapSession: ProcessTapSessionControlling {
     let sampleRate: Double
     private let format: TapPCMFormat
     private var resources: TapResources
@@ -459,7 +500,8 @@ private final class ProcessTapSession {
     }
 
     // Call takeReading and stop strictly from `probeQueue`.
-    func takeReading() -> TapReading? {
+    func takeReading(at nowUptime: TimeInterval) -> TapReading? {
+        _ = nowUptime
         guard let context = resources.context else { return nil }
         let reading = context.pointee.drain()
         guard (try? TapPCMFormat(tapID: resources.tapID)) == format else {

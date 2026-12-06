@@ -280,6 +280,10 @@ struct SignalProbePendingQueue {
         }
     }
 
+    mutating func drainAll() -> [(SignalProbeVerdict) -> Void] {
+        drain { _ in true }
+    }
+
     mutating func removeAll() {
         entries.removeAll()
     }
