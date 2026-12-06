@@ -91,79 +91,113 @@ extension OutputDevices {
         generation: UInt64,
         recursion: Bool
     ) {
-        guard dacSwitch == nil, pendingDirectFormatWrite == nil else { return }
+        guard dacSwitch == nil, !coreAudioController.isDirectWritePending else { return }
         guard isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
         let targetTrack = expectedTrack ?? currentTrack
-        let now = Date()
 
-        if !isAppleMusicSource {
-            let bundleID = Self.resolveBundleIdentifier(track: targetTrack)
-            let presetRate = Self.presetSampleRate(for: bundleID)
-            let validProbeDepth = TrackFormatResolutionPolicy.validBitDepth(probeBitDepth)
-            let hasVerifiedMediaRemoteBitDepth = validProbeDepth != nil
-                || cachedBitDepthEvidence?.source == .mediaRemoteReport
-            let shouldQueryLogs = formatProbeBudget.shouldProbeLogs(
-                hasPresetSampleRate: presetRate != nil,
-                hasMediaRemoteBitDepth: hasVerifiedMediaRemoteBitDepth,
-                enableBitDepthDetection: isBitDepthDetectionEnabledOnProcessQueue,
-                now: now
-            )
-            let rawLogStats: [CMPlayerStats]
-            if shouldQueryLogs {
-                rawLogStats = self.statsFromLogs(for: targetTrack, recursion: recursion)
-                if presetRate != nil {
-                    let foundBitDepth = rawLogStats.contains { TrackFormatResolutionPolicy.validBitDepth($0.bitDepth) != nil }
-                    formatProbeBudget.recordLogAttempt(foundBitDepth: foundBitDepth, now: now)
-                }
-            } else {
-                rawLogStats = []
-            }
-
-            let aqSource = self.audioQueueSource(for: rawLogStats)
-            let resolution = TrackFormatResolutionPolicy.resolveNonAppleMusic(
-                mediaRemoteSampleRate: probeSampleRate,
-                mediaRemoteBitDepth: probeBitDepth,
-                logStats: rawLogStats,
-                cachedSampleRate: cachedMediaRemoteSampleRate,
-                cachedBitDepthEvidence: cachedBitDepthEvidence,
-                presetSampleRate: presetRate,
-                audioQueueSource: aqSource,
-                defaultLogSource: aqSource,
-                enableBitDepthDetection: isBitDepthDetectionEnabledOnProcessQueue,
-                now: now
-            )
-            if let resolvedEvidence = resolution.resolvedBitDepthEvidence,
-               TrackFormatResolutionPolicy.shouldPreferBitDepthEvidence(resolvedEvidence, over: cachedBitDepthEvidence) {
-                cachedBitDepthEvidence = resolvedEvidence
-            }
-            if let first = resolution.stats.first, let bundleID, presetRate != nil {
-                RateSyncLog.switching.info("[PresetMerge] \(bundleID, privacy: .public) -> \(first.sampleRate, privacy: .public) Hz, \(first.bitDepth ?? -1, privacy: .public) bit")
-            }
-            var statsToApply = resolution.stats
-            if statsToApply.isEmpty,
-               let bID = bundleID,
-               let confirmed = self.confirmedPlayerFormats[bID],
-               confirmed.track == targetTrack {
-                let fallbackStat = CMPlayerStats(
-                    sampleRate: confirmed.sourceSampleRate ?? confirmed.sampleRate,
-                    bitDepth: confirmed.sourceBitDepth,
-                    date: confirmed.lastTrackChangeDate ?? self.lastTrackChangeDate ?? now
-                )
-                statsToApply = [fallbackStat]
-                RateSyncLog.switching.info("[RetryFallback] using confirmed format \(confirmed.sampleRate, privacy: .public) Hz for \(bID, privacy: .public)")
-            }
-            self.applyStats(
-                statsToApply,
-                source: resolution.stats.isEmpty && !statsToApply.isEmpty ? .decoderLog : resolution.source,
+        if isAppleMusicSource {
+            runAppleMusicLogChain(
+                targetTrack: targetTrack,
                 expectedTrack: expectedTrack,
                 generation: generation,
                 recursion: recursion
             )
-            return
+        } else {
+            runNonAppleMusicLogChain(
+                probeSampleRate: probeSampleRate,
+                probeBitDepth: probeBitDepth,
+                targetTrack: targetTrack,
+                expectedTrack: expectedTrack,
+                generation: generation,
+                recursion: recursion
+            )
+        }
+    }
+
+    private func runNonAppleMusicLogChain(
+        probeSampleRate: Double?,
+        probeBitDepth: Int?,
+        targetTrack: MediaTrack?,
+        expectedTrack: MediaTrack?,
+        generation: UInt64,
+        recursion: Bool
+    ) {
+        let now = Date()
+        let bundleID = Self.resolveBundleIdentifier(track: targetTrack)
+        let presetRate = Self.presetSampleRate(for: bundleID)
+        let validProbeDepth = TrackFormatResolutionPolicy.validBitDepth(probeBitDepth)
+        let hasVerifiedMediaRemoteBitDepth = validProbeDepth != nil
+            || cachedBitDepthEvidence?.source == .mediaRemoteReport
+        let shouldQueryLogs = formatProbeBudget.shouldProbeLogs(
+            hasPresetSampleRate: presetRate != nil,
+            hasMediaRemoteBitDepth: hasVerifiedMediaRemoteBitDepth,
+            enableBitDepthDetection: isBitDepthDetectionEnabledOnProcessQueue,
+            now: now
+        )
+        let rawLogStats: [CMPlayerStats]
+        if shouldQueryLogs {
+            rawLogStats = statsFromLogs(for: targetTrack, recursion: recursion)
+            if presetRate != nil {
+                let foundBitDepth = rawLogStats.contains { TrackFormatResolutionPolicy.validBitDepth($0.bitDepth) != nil }
+                formatProbeBudget.recordLogAttempt(foundBitDepth: foundBitDepth, now: now)
+            }
+        } else {
+            rawLogStats = []
         }
 
-        let rawLogStats = self.statsFromLogs(for: targetTrack, recursion: recursion)
-        let toleranceThreshold = effectiveAppleMusicLogThreshold(recursion: recursion)
+        let aqSource = audioQueueSource(for: rawLogStats)
+        let resolution = TrackFormatResolutionPolicy.resolveNonAppleMusic(
+            mediaRemoteSampleRate: probeSampleRate,
+            mediaRemoteBitDepth: probeBitDepth,
+            logStats: rawLogStats,
+            cachedSampleRate: cachedMediaRemoteSampleRate,
+            cachedBitDepthEvidence: cachedBitDepthEvidence,
+            presetSampleRate: presetRate,
+            audioQueueSource: aqSource,
+            defaultLogSource: aqSource,
+            enableBitDepthDetection: isBitDepthDetectionEnabledOnProcessQueue,
+            now: now
+        )
+        if let resolvedEvidence = resolution.resolvedBitDepthEvidence,
+           TrackFormatResolutionPolicy.shouldPreferBitDepthEvidence(resolvedEvidence, over: cachedBitDepthEvidence) {
+            cachedBitDepthEvidence = resolvedEvidence
+        }
+        if let first = resolution.stats.first, let bundleID, presetRate != nil {
+            RateSyncLog.switching.info("[PresetMerge] \(bundleID, privacy: .public) -> \(first.sampleRate, privacy: .public) Hz, \(first.bitDepth ?? -1, privacy: .public) bit")
+        }
+        var statsToApply = resolution.stats
+        if statsToApply.isEmpty,
+           let bID = bundleID,
+           let confirmed = confirmedPlayerFormats[bID],
+           confirmed.track == targetTrack {
+            let fallbackStat = CMPlayerStats(
+                sampleRate: confirmed.sourceSampleRate ?? confirmed.sampleRate,
+                bitDepth: confirmed.sourceBitDepth,
+                date: confirmed.lastTrackChangeDate ?? lastTrackChangeDate ?? now
+            )
+            statsToApply = [fallbackStat]
+            RateSyncLog.switching.info("[RetryFallback] using confirmed format \(confirmed.sampleRate, privacy: .public) Hz for \(bID, privacy: .public)")
+        }
+        applyStats(
+            statsToApply,
+            source: resolution.stats.isEmpty && !statsToApply.isEmpty ? .decoderLog : resolution.source,
+            expectedTrack: expectedTrack,
+            generation: generation,
+            recursion: recursion
+        )
+    }
+
+    private func runAppleMusicLogChain(
+        targetTrack: MediaTrack?,
+        expectedTrack: MediaTrack?,
+        generation: UInt64,
+        recursion: Bool
+    ) {
+        let rawLogStats = statsFromLogs(for: targetTrack, recursion: recursion)
+        let toleranceThreshold = appleMusicState.effectiveLogThreshold(
+            lastTrackChangeDate: lastTrackChangeDate,
+            recursion: recursion
+        )
         let logStats = AppleMusicFormatPolicy.filterFallbackLogs(
             rawLogStats,
             expectedTrackID: targetTrack?.id,
@@ -173,15 +207,14 @@ extension OutputDevices {
         )
         rememberAppleMusicFormat(from: logStats, for: targetTrack)
         rememberAppleMusicDecoderFormat(from: logStats, for: targetTrack)
-        let preferredFallback = AppleMusicFormatPolicy.preferredFallbackEvidence(
-            formatEvidence: appleMusicFormatEvidence,
-            decoderEvidence: appleMusicDecoderFormatEvidence,
+        if let preferredFallback = AppleMusicFormatPolicy.preferredFallbackEvidence(
+            formatEvidence: appleMusicState.formatEvidence,
+            decoderEvidence: appleMusicState.decoderFormatEvidence,
             expectedTrackID: targetTrack?.id,
             expectedTrackTitle: targetTrack?.title,
             trackStartedAt: currentTrackStartedAt,
             decoderToleranceThreshold: toleranceThreshold
-        )
-        if let preferredFallback {
+        ) {
             applyStats(
                 [preferredFallback.stat],
                 source: preferredFallback.source,
@@ -192,7 +225,7 @@ extension OutputDevices {
             return
         }
         let source: RateSource = logStats.first?.isAppleMusicFormat == true ? .appleMusicFormatLog : .decoderLog
-        self.applyStats(logStats, source: source, expectedTrack: expectedTrack, generation: generation, recursion: recursion)
+        applyStats(logStats, source: source, expectedTrack: expectedTrack, generation: generation, recursion: recursion)
     }
 
     /// Classifies an AudioQueue log result for the gate.
@@ -244,7 +277,10 @@ extension OutputDevices {
             // written more than 0.5s before the MediaRemote event (e.g. delayed UI state updates);
             // a strict filter would permanently discard them and, if the AppleScript fallback
             // also fails, the switch would be lost.
-            let threshold = effectiveAppleMusicLogThreshold(recursion: recursion)
+            let threshold = appleMusicState.effectiveLogThreshold(
+                lastTrackChangeDate: lastTrackChangeDate,
+                recursion: recursion
+            )
             allStats = self.cachedAppleMusicStats(process: processName)
             if let threshold {
                 allStats = allStats.filter { $0.date >= threshold }
@@ -289,15 +325,15 @@ extension OutputDevices {
         generation: UInt64,
         recursion: Bool
     ) {
-        guard dacSwitch == nil, pendingDirectFormatWrite == nil else { return }
+        guard dacSwitch == nil, !coreAudioController.isDirectWritePending else { return }
         guard !isMultiPlayerConflictActiveOnProcessQueue && !arbitrationTracker.isStabilizationScheduled else {
             RateSyncLog.switching.info("[MultiPlayer] active conflict or stabilization scheduled, skipping applyStats")
             return
         }
         guard isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
         let policy = RateSwitchingPolicy.gatePolicy(for: source)
-        let defaultDevice = self.controlledOutputDevice
-        guard let defaultDeviceID = defaultDevice?.id else { return }
+        guard let defaultDevice = self.controlledOutputDevice else { return }
+        let defaultDeviceID = defaultDevice.id
 
         let processes = self.audioProcessMonitor.currentAudioProcesses()
         let activePlayers = MultiPlayerArbitrationPolicy.registeredPlayersWithActiveOutput(
@@ -316,115 +352,54 @@ extension OutputDevices {
             return
         }
 
-        var didFindStat = false
-
         if let first = allStats.first,
-           let device = defaultDevice,
-           let supported = self.supportedSampleRates(for: device),
+           let supported = coreAudioController.supportedSampleRates(for: defaultDevice),
            // Reject implausible rates before they can reach CoreAudio:
            // 0 Hz / negative rates would select the LOWEST supported rate
            // and absurd rates the highest, silently forcing the device to
-           // an extreme format. A rejected stat leaves didFindStat false, so
-           // the single non-recursive retry below can still pick up a later,
-           // valid reading without starting a retry loop.
+           // an extreme format. A rejected stat falls through so the single
+           // non-recursive retry below can still pick up a later valid reading.
            first.sampleRate.isFinite,
            first.sampleRate > 0,
            first.sampleRate <= RateSwitchingPolicy.maxPlausibleSampleRate {
-            didFindStat = true
             writeConfirmationCoordinator.invalidateIfCandidateChanged(
                 generation: generation,
                 sampleRate: first.sampleRate,
                 bitDepth: first.bitDepth
             )
             let sampleRate = Float64(first.sampleRate)
-            let currentOutputBitDepth = outputBitDepth(for: device)
+            let physicalFormat = coreAudioController.outputStreamPhysicalFormat(for: defaultDevice)
+            let currentOutputBitDepth = physicalFormat
+                .map { Int($0.mBitsPerChannel) }
+                .flatMap { $0 > 0 ? $0 : nil }
             // This is only a selector hint; the final 24-bit fallback must never count as evidence
             // for changing bit depth when the source did not report one.
             let selectionHintBitDepth = first.bitDepth ?? currentOutputBitDepth ?? previousBitDepth ?? 24
             // Clamp instead of truncating, and clamp before use:
             // Int32(truncatingIfNeeded:) silently turns an absurd depth
-            // into a bogus but plausible-looking value
-            // (99999999999999 -> 276447231). A garbage depth must not cost
-            // us a valid rate, so it is clamped, not rejected.
+            // into a bogus but plausible-looking value.
             let bitDepth = Int32(clamping: min(max(selectionHintBitDepth, 1), RateSwitchingPolicy.maxPlausibleBitDepth))
-
-            // Boundary gating: right after a track change, players
-            // transitioning between formats (e.g. Dolby Atmos) report an
-            // intermediate rate (44.1 kHz) for several seconds before
-            // settling on the real one — via decoder logs AND via the
-            // MediaRemote probe itself. A differing rate may only be
-            // applied when (a) the post-track-change window has closed
-            // AND (b) the same candidate has persisted across evaluations.
-            // Both windows count down concurrently from the candidate's first observation.
-            // Equal-rate candidates pass through untouched.
             let hasOtherAudioSource = processes.contains {
                 $0.isRunningOutput && $0.outputDeviceIDs.contains(defaultDeviceID) && $0.bundleIdentifier != bundleID
             }
-            let sinceTrackChange = lastTrackChangeDate.map {
-                Date().timeIntervalSince($0)
-            } ?? .infinity
-            let rateDiffersFromDevice = defaultDevice?.nominalSampleRate != sampleRate
-            let fastGate = DACSwitchPolicy.allowsFastGate(
-                enabled: isPauseBeforeSwitchEnabledOnProcessQueue,
-                initialSoloSwitch: activePlayers.count == 1 && !hasOtherAudioSource
-                    && lastDACPauseGeneration != generation
-                    && targetTrack.flatMap { trackAndSample[$0] } == nil,
-                player: targetBundleID, source: source, rate: sampleRate
-            )
-            if rateDiffersFromDevice && !fastGate {
-                let alreadyConfirmedForTrack = currentTrack.map { track in
-                    trackDeviceMatch[track]?.sourceSampleRate == sampleRate
-                } ?? false
-                if !alreadyConfirmedForTrack {
-                    let now = Date()
-                    let candidate = RateGateDecisionPolicy.updateCandidate(
-                        current: pendingCandidate,
-                        rate: sampleRate,
-                        generation: generation,
-                        now: now
-                    )
-                    pendingCandidate = candidate
 
-                    let isLocked = currentTrack.map { isTrackLockedOnDevice($0, device: defaultDevice) } ?? false
-                    let requiredPersistence = RateGateDecisionPolicy.requiredPersistence(
-                        isLocked: isLocked,
-                        policy: policy
-                    )
-                    let boundarySatisfied = RateGateDecisionPolicy.isBoundarySatisfied(
-                        sinceTrackChange: sinceTrackChange,
-                        policy: policy
-                    )
-                    let stabilitySatisfied = RateGateDecisionPolicy.isStabilitySatisfied(
-                        candidateFirstSeen: candidate.firstSeen,
-                        now: now,
-                        requiredPersistence: requiredPersistence
-                    )
-                    let confirmed = boundarySatisfied && stabilitySatisfied
-
-                    if !confirmed {
-                        let persistenceElapsed = now.timeIntervalSince(candidate.firstSeen)
-                        if !boundarySatisfied && !stabilitySatisfied {
-                            RateSyncLog.switching.info("[Gate] candidate \(sampleRate, privacy: .public) Hz inside boundary (\(String(format: "%.1f", sinceTrackChange), privacy: .public)/\(String(format: "%.1f", policy.boundary), privacy: .public)s) and awaiting stability (\(String(format: "%.1f", persistenceElapsed), privacy: .public)/\(String(format: "%.1f", requiredPersistence), privacy: .public)s), re-evaluating in 0.5s")
-                        } else if !boundarySatisfied {
-                            RateSyncLog.switching.info("[Gate] candidate \(sampleRate, privacy: .public) != device \(defaultDevice?.nominalSampleRate ?? -1, privacy: .public) Hz inside boundary window (\(String(format: "%.1f", sinceTrackChange), privacy: .public)/\(String(format: "%.1f", policy.boundary), privacy: .public)s), re-evaluating in 0.5s")
-                        } else {
-                            RateSyncLog.switching.info("[Gate] candidate \(sampleRate, privacy: .public) Hz awaiting stability (\(String(format: "%.1f", persistenceElapsed), privacy: .public)/\(String(format: "%.1f", requiredPersistence), privacy: .public)s), re-evaluating in 0.5s")
-                        }
-                        processQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                            guard let self,
-                                  self.isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
-                            self.switchLatestSampleRate(for: expectedTrack, recursion: true, generation: generation)
-                        }
-                        return
-                    }
-                    RateSyncLog.switching.info("[Gate] candidate \(sampleRate, privacy: .public) Hz confirmed stable, applying")
-                }
+            guard evaluateStabilityGate(
+                sampleRate: sampleRate,
+                device: defaultDevice,
+                targetTrack: targetTrack,
+                expectedTrack: expectedTrack,
+                targetBundleID: bundleID,
+                source: source,
+                policy: policy,
+                activePlayersCount: activePlayers.count,
+                hasOtherAudioSource: hasOtherAudioSource,
+                generation: generation
+            ) else {
+                return
             }
             pendingCandidate = nil
 
-            guard let defaultDevice = defaultDevice,
-                  let formats = self.getFormats(device: defaultDevice, supportedRates: supported) else { return }
-
+            guard let formats = getFormats(device: defaultDevice, supportedRates: supported) else { return }
             let availableDepthsAtTargetRate = formats
                 .filter { $0.mSampleRate == sampleRate }
                 .map { Int($0.mBitsPerChannel) }
@@ -443,237 +418,41 @@ extension OutputDevices {
                 supportedSampleRates: supported,
                 formats: formats,
                 preferSampleRateMultiples: isSampleRateMultiplesPreferredOnProcessQueue,
-                preferredChannels: defaultDevice.streams(scope: .output)?.first?.physicalFormat?.mChannelsPerFrame
+                preferredChannels: physicalFormat?.mChannelsPerFrame
             )
             RateSyncLog.switching.info("NEAREST FORMAT \(suitableFormat.map { "\($0.mSampleRate)Hz/\($0.mBitsPerChannel)bit" } ?? "none", privacy: .public)")
 
             if let suitableFormat {
-                // Same-track lock: once a sample rate has been applied for the current
-                // track, never switch again within the same song unless the output
-                // device itself changed (e.g. the user switched device), the parsed
-                // sample rate actually differs from the applied one (e.g. the stream
-                // switched to another version mid-song), or, in bit depth mode, the
-                // applicable bit depth actually changed within the track. Multiple decoder
-                // log entries (e.g. Dolby Atmos streams) can jitter between sample
-                // rates, which would otherwise cause repeated switching.
-                if let currentTrack = currentTrack,
-                   let cachedSampleRate = trackAndSample[currentTrack],
-                   isTrackLockedOnDevice(currentTrack, device: defaultDevice),
-                   cachedSampleRate == suitableFormat.mSampleRate {
-                    let bitDepthChanged = RateSwitchingPolicy.shouldApplyBitDepthChange(
-                        isEnabled: isBitDepthDetectionEnabledOnProcessQueue,
-                        reportedBitDepth: first.bitDepth,
-                        currentBitDepth: currentOutputBitDepth ?? trackAndBitDepth[currentTrack],
-                        selectedBitDepth: Int(suitableFormat.mBitsPerChannel)
-                    )
-                    if !bitDepthChanged {
-                        self.cacheConfirmedDeviceMatch(
-                            currentTrack,
-                            deviceUID: defaultDevice.uid,
-                            sampleRate: cachedSampleRate,
-                            bitDepth: currentOutputBitDepth ?? trackAndBitDepth[currentTrack],
-                            sourceSampleRate: sampleRate
-                        )
-                        if let firstBitDepth = first.bitDepth {
-                            self.cacheTrackResult(
-                                currentTrack,
-                                deviceUID: defaultDevice.uid,
-                                sampleRate: cachedSampleRate,
-                                bitDepth: currentOutputBitDepth ?? trackAndBitDepth[currentTrack],
-                                sourceSampleRate: sampleRate,
-                                sourceBitDepth: firstBitDepth
-                            )
-                        }
-                        self.cancelRetryTimer()
-                        RateSyncLog.switching.info("same track, sample rate already applied, skip")
-                        return
-                    }
-                    RateSyncLog.switching.info("same track, bit depth changed, re-applying format")
-                }
-                let currentDeviceSampleRate = defaultDevice.nominalSampleRate ?? previousSampleRate
-                let sampleRateChanged = suitableFormat.mSampleRate != currentDeviceSampleRate
-                let bitDepthChanged = RateSwitchingPolicy.shouldApplyBitDepthChange(
-                    isEnabled: isBitDepthDetectionEnabledOnProcessQueue,
-                    reportedBitDepth: first.bitDepth,
-                    currentBitDepth: currentOutputBitDepth ?? previousBitDepth,
-                    selectedBitDepth: Int(suitableFormat.mBitsPerChannel)
-                )
-                let formatChanged = sampleRateChanged || bitDepthChanged
-
-                let readBackOutputBitDepth = outputBitDepth(for: defaultDevice)
-                let appliedBitDepth = DeviceFormatVerification.resolveAppliedBitDepth(
-                    isBitDepthDetectionEnabled: isBitDepthDetectionEnabledOnProcessQueue,
-                    sourceReportedBitDepth: first.bitDepth,
-                    targetBitDepth: suitableFormat.mBitsPerChannel,
-                    readBackBitDepth: readBackOutputBitDepth,
-                    currentOutputBitDepth: currentOutputBitDepth,
-                    previousBitDepth: previousBitDepth
-                )
-
-                // An equal-rate result is a NO-OP (device already correct).
-                // Applying-and-caching it in `trackAndSample` would wrongly "settle" the track's
-                // switching lock: a genuine rate arriving later would then be forced onto
-                // the slow 12 s override tier (observed as ~20 s switching
-                // when the first read is stale data from the previous
-                // track). Leave `trackAndSample` uncached, and record the confirmed device
-                // match separately so steady-state polling stops after the settling window.
-                let mode = DACSwitchPolicy.mode(
-                    enabled: isPauseBeforeSwitchEnabledOnProcessQueue,
-                    formatChanged: formatChanged,
-                    player: targetBundleID
-                )
-                if mode == .unchanged {
-                    if let currentTrack = currentTrack {
-                        let matchedRate = currentDeviceSampleRate ?? suitableFormat.mSampleRate
-                        self.cacheConfirmedDeviceMatch(
-                            currentTrack,
-                            deviceUID: defaultDevice.uid,
-                            sampleRate: matchedRate,
-                            bitDepth: appliedBitDepth,
-                            sourceSampleRate: sampleRate
-                        )
-                        if let bundleID = Self.resolveBundleIdentifier(track: currentTrack) {
-                            self.confirmedPlayerFormats[bundleID] = ConfirmedPlayerSourceFormat(
-                                track: currentTrack,
-                                sampleRate: matchedRate,
-                                bitDepth: appliedBitDepth,
-                                sourceSampleRate: sampleRate,
-                                sourceBitDepth: first.bitDepth,
-                                deviceUID: defaultDevice.uid,
-                                lastTrackChangeDate: self.lastTrackChangeDatesByPlayer[bundleID] ?? self.lastTrackChangeDate,
-                                trackStartedAt: self.trackStartedAtByPlayer[bundleID] ?? self.currentTrackStartedAt,
-                                confirmedAt: Date()
-                            )
-                        }
-                    }
-                    RateSyncLog.switching.info("already at target format target=\(suitableFormat.mSampleRate, privacy: .public)Hz/\(suitableFormat.mBitsPerChannel, privacy: .public)bit (device at \(currentDeviceSampleRate ?? -1, privacy: .public)Hz/\(appliedBitDepth ?? -1, privacy: .public)bit), nothing to apply (left uncached)")
+                if tryReuseSameTrackLock(
+                    suitableFormat: suitableFormat,
+                    sourceFormat: first,
+                    sampleRate: sampleRate,
+                    device: defaultDevice,
+                    currentOutputBitDepth: currentOutputBitDepth
+                ) {
                     return
                 }
-
-                let sampleRateMatchMode: SampleRateMatchMode
-                if bundleID == PlayerProfile.appleMusic.bundleIdentifier {
-                    sampleRateMatchMode = AppleMusicFormatPolicy.sampleRateMatchMode(
-                        for: source,
-                        format: first,
-                        expectedTrackID: targetTrack?.id,
-                        expectedTrackTitle: targetTrack?.title
-                    )
-                } else {
-                    sampleRateMatchMode = .ignore
-                }
-                let expectedTrackIdentifier: String?
-                if sampleRateMatchMode != .ignore,
-                   let bound = self.appleMusicRateBoundTrack,
-                   bound.generation == generation,
-                   bound.sampleRate == first.sampleRate {
-                    expectedTrackIdentifier = bound.trackIdentifier
-                        ?? self.confirmedPlayerTrackIdentifiers[bundleID]
-                        ?? self.latestPlayerRecords[bundleID]?.trackIdentifier
-                } else {
-                    expectedTrackIdentifier = self.confirmedPlayerTrackIdentifiers[bundleID]
-                        ?? self.latestPlayerRecords[bundleID]?.trackIdentifier
-                }
-
-                // Several HAL clients can stay open when arbitration has
-                // verified only one player. Keep the standard write path when
-                // we cannot safely attribute the silence to one client.
-                let directWrite: () -> Void = { [weak self] in
-                    self?.applyConfirmedFormat(
-                        suitableFormat, to: defaultDevice, sourceRate: sampleRate,
-                        sourceBitDepth: first.bitDepth, expectedTrack: targetTrack, generation: generation
-                    )
-                }
-                if mode == .pause,
-                   activePlayers.count == 1,
-                   !hasOtherAudioSource,
-                   let uid = defaultDevice.uid,
-                   let track = targetTrack {
-                    let change = DeviceFormatChange(
-                        device: defaultDevice,
-                        format: suitableFormat,
-                        writesBitDepth: isBitDepthDetectionEnabledOnProcessQueue && first.bitDepth != nil
-                    )
-                    let token = DACSwitchToken(
-                        track: track,
-                        generation: generation,
-                        player: bundleID,
-                        deviceUID: uid,
-                        sampleRate: suitableFormat.mSampleRate,
-                        bitDepth: change.writesBitDepth ? Int(suitableFormat.mBitsPerChannel) : nil
-                    )
-                    if dacHistory.canBegin(token, formatAlreadyApplied: change.isApplied()) {
-                        let scriptRate: Double? = (source == .appleMusicCurrentTrack ? sampleRate : nil)
-                        let beginPauseSwitch: () -> Void = { [weak self] in
-                            guard let self else { return }
-                            self.beginDACSwitch(
-                                token,
-                                change: change,
-                                scriptRate: scriptRate,
-                                expectedTrackIdentifier: expectedTrackIdentifier,
-                                sampleRateMatchMode: sampleRateMatchMode,
-                                onSkippedToDirectFallback: directWrite
-                            ) { [weak self] success in
-                                self?.recordFormatWrite(
-                                    success,
-                                    change: change,
-                                    source: first,
-                                    currentOutputBitDepth: currentOutputBitDepth,
-                                    generation: generation
-                                )
-                            }
-                        }
-                        if self.authorizingDACProbe != nil {
-                            beginPauseSwitch()
-                        } else {
-                            self.confirmPlaybackBeforeFormatWrite(
-                                bundleID: bundleID,
-                                deviceID: defaultDeviceID,
-                                expectedTrack: targetTrack,
-                                generation: generation,
-                                sourceFormat: first,
-                                expectedTrackIdentifier: expectedTrackIdentifier,
-                                sampleRateMatchMode: sampleRateMatchMode,
-                                write: beginPauseSwitch
-                            )
-                        }
-                    } else if change.isApplied() {
-                        recordFormatWrite(
-                            true,
-                            change: change,
-                            source: first,
-                            currentOutputBitDepth: currentOutputBitDepth,
-                            generation: generation
-                        )
-                    } else {
-                        self.confirmPlaybackBeforeFormatWrite(
-                            bundleID: bundleID,
-                            deviceID: defaultDeviceID,
-                            expectedTrack: targetTrack,
-                            generation: generation,
-                            sourceFormat: first,
-                            expectedTrackIdentifier: expectedTrackIdentifier,
-                            sampleRateMatchMode: sampleRateMatchMode,
-                            write: directWrite
-                        )
-                    }
-                } else {
-                    self.confirmPlaybackBeforeFormatWrite(
-                        bundleID: bundleID,
-                        deviceID: defaultDeviceID,
-                        expectedTrack: targetTrack,
-                        generation: generation,
-                        sourceFormat: first,
-                        expectedTrackIdentifier: expectedTrackIdentifier,
-                        sampleRateMatchMode: sampleRateMatchMode,
-                        write: directWrite
-                    )
-                }
+                dispatchFormatWrite(
+                    suitableFormat: suitableFormat,
+                    sourceFormat: first,
+                    source: source,
+                    sampleRate: sampleRate,
+                    device: defaultDevice,
+                    deviceID: defaultDeviceID,
+                    currentOutputBitDepth: currentOutputBitDepth,
+                    targetTrack: targetTrack,
+                    bundleID: bundleID,
+                    activePlayersCount: activePlayers.count,
+                    hasOtherAudioSource: hasOtherAudioSource,
+                    generation: generation
+                )
             }
+            return
         }
 
         // Console logs may not contain the new track's format yet right after a track change.
         // Retry once shortly instead of waiting for the slower fallback timer.
-        if !didFindStat && !recursion {
+        if !recursion {
             processQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self,
                       self.isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
@@ -682,8 +461,334 @@ extension OutputDevices {
         }
     }
 
+    private func evaluateStabilityGate(
+        sampleRate: Float64,
+        device: AudioDevice,
+        targetTrack: MediaTrack?,
+        expectedTrack: MediaTrack?,
+        targetBundleID: String,
+        source: RateSource,
+        policy: RateGateDecisionPolicy.GatePolicy,
+        activePlayersCount: Int,
+        hasOtherAudioSource: Bool,
+        generation: UInt64
+    ) -> Bool {
+        let sinceTrackChange = lastTrackChangeDate.map { Date().timeIntervalSince($0) } ?? .infinity
+        let rateDiffersFromDevice = device.nominalSampleRate != sampleRate
+        let fastGate = DACSwitchPolicy.allowsFastGate(
+            enabled: isPauseBeforeSwitchEnabledOnProcessQueue,
+            initialSoloSwitch: activePlayersCount == 1 && !hasOtherAudioSource
+                && lastDACPauseGeneration != generation
+                && targetTrack.flatMap { trackFormatCache.lockedFormat(for: $0) } == nil,
+            player: targetBundleID,
+            source: source,
+            rate: sampleRate
+        )
+        guard rateDiffersFromDevice && !fastGate else { return true }
 
-    private func confirmPlaybackBeforeFormatWrite(
+        let alreadyConfirmedForTrack = currentTrack.map {
+            trackFormatCache.confirmedMatch(for: $0)?.sourceSampleRate == sampleRate
+        } ?? false
+        guard !alreadyConfirmedForTrack else { return true }
+
+        let now = Date()
+        let candidate = RateGateDecisionPolicy.updateCandidate(
+            current: pendingCandidate,
+            rate: sampleRate,
+            generation: generation,
+            now: now
+        )
+        pendingCandidate = candidate
+
+        let isLocked = currentTrack.map { isTrackLockedOnDevice($0, device: device) } ?? false
+        let requiredPersistence = RateGateDecisionPolicy.requiredPersistence(isLocked: isLocked, policy: policy)
+        let boundarySatisfied = RateGateDecisionPolicy.isBoundarySatisfied(sinceTrackChange: sinceTrackChange, policy: policy)
+        let stabilitySatisfied = RateGateDecisionPolicy.isStabilitySatisfied(
+            candidateFirstSeen: candidate.firstSeen,
+            now: now,
+            requiredPersistence: requiredPersistence
+        )
+        guard !(boundarySatisfied && stabilitySatisfied) else {
+            RateSyncLog.switching.info("[Gate] candidate \(sampleRate, privacy: .public) Hz confirmed stable, applying")
+            return true
+        }
+
+        let persistenceElapsed = now.timeIntervalSince(candidate.firstSeen)
+        if !boundarySatisfied && !stabilitySatisfied {
+            RateSyncLog.switching.info("[Gate] candidate \(sampleRate, privacy: .public) Hz inside boundary (\(String(format: "%.1f", sinceTrackChange), privacy: .public)/\(String(format: "%.1f", policy.boundary), privacy: .public)s) and awaiting stability (\(String(format: "%.1f", persistenceElapsed), privacy: .public)/\(String(format: "%.1f", requiredPersistence), privacy: .public)s), re-evaluating in 0.5s")
+        } else if !boundarySatisfied {
+            RateSyncLog.switching.info("[Gate] candidate \(sampleRate, privacy: .public) != device \(device.nominalSampleRate ?? -1, privacy: .public) Hz inside boundary window (\(String(format: "%.1f", sinceTrackChange), privacy: .public)/\(String(format: "%.1f", policy.boundary), privacy: .public)s), re-evaluating in 0.5s")
+        } else {
+            RateSyncLog.switching.info("[Gate] candidate \(sampleRate, privacy: .public) Hz awaiting stability (\(String(format: "%.1f", persistenceElapsed), privacy: .public)/\(String(format: "%.1f", requiredPersistence), privacy: .public)s), re-evaluating in 0.5s")
+        }
+        processQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self,
+                  self.isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
+            self.switchLatestSampleRate(for: expectedTrack, recursion: true, generation: generation)
+        }
+        return false
+    }
+
+    private func tryReuseSameTrackLock(
+        suitableFormat: AudioStreamBasicDescription,
+        sourceFormat: CMPlayerStats,
+        sampleRate: Float64,
+        device: AudioDevice,
+        currentOutputBitDepth: Int?
+    ) -> Bool {
+        // Same-track lock: once a sample rate has been applied for the current
+        // track, never switch again within the same song unless the output
+        // device itself changed, the parsed sample rate differs from the
+        // applied one, or bit depth changed in bit-depth mode.
+        guard let currentTrack,
+              let locked = trackFormatCache.lockedFormat(for: currentTrack),
+              isTrackLockedOnDevice(currentTrack, device: device),
+              locked.sampleRate == suitableFormat.mSampleRate else {
+            return false
+        }
+
+        let bitDepthChanged = RateSwitchingPolicy.shouldApplyBitDepthChange(
+            isEnabled: isBitDepthDetectionEnabledOnProcessQueue,
+            reportedBitDepth: sourceFormat.bitDepth,
+            currentBitDepth: currentOutputBitDepth ?? locked.bitDepth,
+            selectedBitDepth: Int(suitableFormat.mBitsPerChannel)
+        )
+        guard !bitDepthChanged else {
+            RateSyncLog.switching.info("same track, bit depth changed, re-applying format")
+            return false
+        }
+
+        let resolvedDepth = currentOutputBitDepth ?? locked.bitDepth
+        trackFormatCache.recordConfirmedMatch(
+            currentTrack,
+            deviceUID: device.uid,
+            sampleRate: locked.sampleRate,
+            bitDepth: resolvedDepth,
+            sourceSampleRate: sampleRate,
+            protecting: currentTrack
+        )
+        if let reportedBitDepth = sourceFormat.bitDepth {
+            trackFormatCache.recordLockedResult(
+                currentTrack,
+                deviceUID: device.uid,
+                sampleRate: locked.sampleRate,
+                bitDepth: resolvedDepth,
+                sourceSampleRate: sampleRate,
+                protecting: currentTrack
+            )
+            if let bundleID = Self.resolveBundleIdentifier(track: currentTrack) {
+                recordConfirmedPlayerFormat(
+                    bundleIdentifier: bundleID,
+                    sampleRate: locked.sampleRate,
+                    bitDepth: resolvedDepth,
+                    track: currentTrack,
+                    sourceSampleRate: sampleRate,
+                    sourceBitDepth: reportedBitDepth,
+                    deviceUID: device.uid
+                )
+            }
+        }
+        cancelRetryTimer()
+        RateSyncLog.switching.info("same track, sample rate already applied, skip")
+        return true
+    }
+
+    private func resolveAppleMusicWriteIdentity(
+        source: RateSource,
+        format: CMPlayerStats,
+        expectedTrack: MediaTrack?,
+        bundleID: String,
+        generation: UInt64
+    ) -> (sampleRateMatchMode: SampleRateMatchMode, expectedTrackIdentifier: String?) {
+        let sampleRateMatchMode: SampleRateMatchMode
+        if bundleID == PlayerProfile.appleMusic.bundleIdentifier {
+            sampleRateMatchMode = AppleMusicFormatPolicy.sampleRateMatchMode(
+                for: source,
+                format: format,
+                expectedTrackID: expectedTrack?.id,
+                expectedTrackTitle: expectedTrack?.title
+            )
+        } else {
+            sampleRateMatchMode = .ignore
+        }
+        let expectedTrackIdentifier: String?
+        if sampleRateMatchMode != .ignore,
+           let bound = appleMusicState.rateBoundTrack,
+           bound.generation == generation,
+           bound.sampleRate == format.sampleRate {
+            expectedTrackIdentifier = bound.trackIdentifier
+                ?? confirmedPlayerTrackIdentifiers[bundleID]
+                ?? latestPlayerRecords[bundleID]?.trackIdentifier
+        } else {
+            expectedTrackIdentifier = confirmedPlayerTrackIdentifiers[bundleID]
+                ?? latestPlayerRecords[bundleID]?.trackIdentifier
+        }
+        return (sampleRateMatchMode, expectedTrackIdentifier)
+    }
+
+    private func dispatchFormatWrite(
+        suitableFormat: AudioStreamBasicDescription,
+        sourceFormat: CMPlayerStats,
+        source: RateSource,
+        sampleRate: Float64,
+        device: AudioDevice,
+        deviceID: AudioObjectID,
+        currentOutputBitDepth: Int?,
+        targetTrack: MediaTrack?,
+        bundleID: String,
+        activePlayersCount: Int,
+        hasOtherAudioSource: Bool,
+        generation: UInt64
+    ) {
+        let currentDeviceSampleRate = device.nominalSampleRate ?? previousSampleRate
+        let sampleRateChanged = suitableFormat.mSampleRate != currentDeviceSampleRate
+        let bitDepthChanged = RateSwitchingPolicy.shouldApplyBitDepthChange(
+            isEnabled: isBitDepthDetectionEnabledOnProcessQueue,
+            reportedBitDepth: sourceFormat.bitDepth,
+            currentBitDepth: currentOutputBitDepth ?? previousBitDepth,
+            selectedBitDepth: Int(suitableFormat.mBitsPerChannel)
+        )
+        let formatChanged = sampleRateChanged || bitDepthChanged
+
+        let appliedBitDepth = DeviceFormatVerification.resolveAppliedBitDepth(
+            isBitDepthDetectionEnabled: isBitDepthDetectionEnabledOnProcessQueue,
+            sourceReportedBitDepth: sourceFormat.bitDepth,
+            targetBitDepth: suitableFormat.mBitsPerChannel,
+            readBackBitDepth: currentOutputBitDepth,
+            currentOutputBitDepth: currentOutputBitDepth,
+            previousBitDepth: previousBitDepth
+        )
+
+        // An equal-rate result is a NO-OP (device already correct).
+        // Leave `locked` uncached and record `confirmedMatch` separately so
+        // steady-state polling stops after the settling window without triggering
+        // the slow override tier on stale initial reads.
+        let mode = DACSwitchPolicy.mode(
+            enabled: isPauseBeforeSwitchEnabledOnProcessQueue,
+            formatChanged: formatChanged,
+            player: bundleID
+        )
+        if mode == .unchanged {
+            if let currentTrack {
+                let matchedRate = currentDeviceSampleRate ?? suitableFormat.mSampleRate
+                trackFormatCache.recordConfirmedMatch(
+                    currentTrack,
+                    deviceUID: device.uid,
+                    sampleRate: matchedRate,
+                    bitDepth: appliedBitDepth,
+                    sourceSampleRate: sampleRate,
+                    protecting: currentTrack
+                )
+                if let currentBundleID = Self.resolveBundleIdentifier(track: currentTrack) {
+                    recordConfirmedPlayerFormat(
+                        bundleIdentifier: currentBundleID,
+                        sampleRate: matchedRate,
+                        bitDepth: appliedBitDepth,
+                        track: currentTrack,
+                        sourceSampleRate: sampleRate,
+                        sourceBitDepth: sourceFormat.bitDepth,
+                        deviceUID: device.uid
+                    )
+                }
+            }
+            RateSyncLog.switching.info("already at target format target=\(suitableFormat.mSampleRate, privacy: .public)Hz/\(suitableFormat.mBitsPerChannel, privacy: .public)bit (device at \(currentDeviceSampleRate ?? -1, privacy: .public)Hz/\(appliedBitDepth ?? -1, privacy: .public)bit), nothing to apply (left uncached)")
+            return
+        }
+
+        let identity = resolveAppleMusicWriteIdentity(
+            source: source,
+            format: sourceFormat,
+            expectedTrack: targetTrack,
+            bundleID: bundleID,
+            generation: generation
+        )
+        let directWrite: () -> Void = { [weak self] in
+            self?.applyConfirmedFormat(
+                suitableFormat,
+                to: device,
+                sourceRate: sampleRate,
+                sourceBitDepth: sourceFormat.bitDepth,
+                expectedTrack: targetTrack,
+                generation: generation
+            )
+        }
+        let confirmWrite: (@escaping () -> Void) -> Void = { [weak self] writeAction in
+            self?.confirmPlaybackBeforeFormatWrite(
+                bundleID: bundleID,
+                deviceID: deviceID,
+                expectedTrack: targetTrack,
+                generation: generation,
+                sourceFormat: sourceFormat,
+                expectedTrackIdentifier: identity.expectedTrackIdentifier,
+                sampleRateMatchMode: identity.sampleRateMatchMode,
+                write: writeAction
+            )
+        }
+
+        if mode == .pause,
+           activePlayersCount == 1,
+           !hasOtherAudioSource,
+           let uid = device.uid,
+           let track = targetTrack {
+            let change = DeviceFormatChange(
+                device: device,
+                format: suitableFormat,
+                writesBitDepth: isBitDepthDetectionEnabledOnProcessQueue && sourceFormat.bitDepth != nil
+            )
+            let token = DACSwitchToken(
+                track: track,
+                generation: generation,
+                player: bundleID,
+                deviceUID: uid,
+                sampleRate: suitableFormat.mSampleRate,
+                bitDepth: change.writesBitDepth ? Int(suitableFormat.mBitsPerChannel) : nil
+            )
+            if dacHistory.canBegin(token, formatAlreadyApplied: change.isApplied()) {
+                let scriptRate: Double? = (source == .appleMusicCurrentTrack ? sampleRate : nil)
+                let beginPauseSwitch: () -> Void = { [weak self] in
+                    guard let self else { return }
+                    self.beginDACSwitch(
+                        token,
+                        change: change,
+                        scriptRate: scriptRate,
+                        expectedTrackIdentifier: identity.expectedTrackIdentifier,
+                        sampleRateMatchMode: identity.sampleRateMatchMode,
+                        onSkippedToDirectFallback: directWrite
+                    ) { [weak self] success in
+                        self?.recordFormatWrite(
+                            success,
+                            change: change,
+                            sourceRate: sampleRate,
+                            sourceBitDepth: sourceFormat.bitDepth,
+                            currentOutputBitDepth: currentOutputBitDepth,
+                            generation: generation
+                        )
+                    }
+                }
+                if authorizingDACProbe != nil {
+                    beginPauseSwitch()
+                } else {
+                    confirmWrite(beginPauseSwitch)
+                }
+            } else if change.isApplied() {
+                recordFormatWrite(
+                    true,
+                    change: change,
+                    sourceRate: sampleRate,
+                    sourceBitDepth: sourceFormat.bitDepth,
+                    currentOutputBitDepth: currentOutputBitDepth,
+                    generation: generation
+                )
+            } else {
+                confirmWrite(directWrite)
+            }
+        } else {
+            confirmWrite(directWrite)
+        }
+    }
+
+
+    func confirmPlaybackBeforeFormatWrite(
         bundleID: String,
         deviceID: AudioObjectID,
         expectedTrack: MediaTrack?,
@@ -874,7 +979,7 @@ extension OutputDevices {
         expectedTrack: MediaTrack?,
         generation: UInt64
     ) {
-        let currentOutputBitDepth = outputBitDepth(for: defaultDevice)
+        let currentOutputBitDepth = coreAudioController.outputBitDepth(for: defaultDevice)
         let sampleRateChanged = suitableFormat.mSampleRate != (defaultDevice.nominalSampleRate ?? previousSampleRate)
         let bitDepthChanged = RateSwitchingPolicy.shouldApplyBitDepthChange(
             isEnabled: isBitDepthDetectionEnabledOnProcessQueue,
@@ -890,108 +995,32 @@ extension OutputDevices {
             RateSyncLog.switching.info("APPLYING rate \(suitableFormat.mSampleRate, privacy: .public) Hz; bit depth unknown, preserving current depth")
         }
 
-        cancelPendingDirectFormatWrite()
-        let writeID = UUID()
         let change = DeviceFormatChange(
             device: defaultDevice,
             format: suitableFormat,
             writesBitDepth: isBitDepthDetectionEnabledOnProcessQueue && sourceBitDepth != nil
         )
-        performDeviceFormatWrite(
+        coreAudioController.performDirectFormatWrite(
             change,
             isStillCurrent: { [weak self] in
                 guard let self else { return false }
-                let current = self.pendingDirectFormatWrite?.id == writeID
-                    && self.dacSwitch == nil
+                return self.dacSwitch == nil
                     && !self.isMultiPlayerConflictActiveOnProcessQueue
                     && !self.arbitrationTracker.isStabilizationScheduled
                     && self.isExpectedTrackCurrent(expectedTrack, generation: generation)
                     && self.controlledOutputDevice?.id == defaultDevice.id
-                if !current, self.pendingDirectFormatWrite?.id == writeID {
-                    self.pendingDirectFormatWrite = nil
-                }
-                return current
-            },
-            assignWork: { [weak self] work in
-                self?.pendingDirectFormatWrite = (id: writeID, work: work)
             },
             completion: { [weak self] applied in
-                guard let self else { return }
-                self.pendingDirectFormatWrite = nil
-                self.recordFormatWrite(
+                self?.recordFormatWrite(
                     applied,
                     change: change,
-                    source: CMPlayerStats(sampleRate: sampleRate, bitDepth: sourceBitDepth, date: Date()),
+                    sourceRate: sampleRate,
+                    sourceBitDepth: sourceBitDepth,
                     currentOutputBitDepth: currentOutputBitDepth,
                     generation: generation
                 )
             }
         )
-    }
-
-    /// Records the format applied for a track, under a hard size cap.
-    /// Only `currentTrack` is ever read back, but entries survive until the
-    /// next track change, so an unbounded table would retain one entry per
-    /// distinct track ever played in a long-running menu bar process.
-    func cacheTrackResult(
-        _ track: MediaTrack,
-        deviceUID: String? = nil,
-        sampleRate: Float64,
-        bitDepth: Int?,
-        sourceSampleRate: Float64? = nil,
-        sourceBitDepth: Int? = nil
-    ) {
-        self.trackAndSample[track] = sampleRate
-        self.trackAndBitDepth[track] = bitDepth
-        self.trackLockedDeviceUID[track] = deviceUID
-        self.cacheConfirmedDeviceMatch(
-            track,
-            deviceUID: deviceUID,
-            sampleRate: sampleRate,
-            bitDepth: bitDepth,
-            sourceSampleRate: sourceSampleRate ?? sampleRate
-        )
-        if let bundleID = Self.resolveBundleIdentifier(track: track) {
-            self.confirmedPlayerFormats[bundleID] = ConfirmedPlayerSourceFormat(
-                track: track,
-                sampleRate: sampleRate,
-                bitDepth: bitDepth,
-                sourceSampleRate: sourceSampleRate ?? sampleRate,
-                sourceBitDepth: sourceBitDepth,
-                deviceUID: deviceUID,
-                lastTrackChangeDate: self.lastTrackChangeDatesByPlayer[bundleID] ?? self.lastTrackChangeDate,
-                trackStartedAt: self.trackStartedAtByPlayer[bundleID] ?? self.currentTrackStartedAt,
-                confirmedAt: Date()
-            )
-        }
-        // Dictionary ordering is unspecified, so this trims arbitrary
-        // victims rather than a true LRU - the cap is the safety net, and
-        // trackDidChange already removes entries as tracks move on.
-        while self.trackAndSample.count > Self.maxCachedTracks {
-            guard let victim = self.trackAndSample.keys.first(where: { $0 != self.currentTrack })
-                    ?? self.trackAndSample.keys.first else { break }
-            self.clearTrackFormatCache(for: victim)
-        }
-    }
-
-    func cacheConfirmedDeviceMatch(
-        _ track: MediaTrack,
-        deviceUID: String?,
-        sampleRate: Float64,
-        bitDepth: Int?,
-        sourceSampleRate: Float64?
-    ) {
-        self.trackDeviceMatch[track] = SteadyStatePollingPolicy.ConfirmedDeviceMatch(
-            deviceUID: deviceUID,
-            sampleRate: sampleRate,
-            bitDepth: bitDepth,
-            sourceSampleRate: sourceSampleRate
-        )
-        while self.trackDeviceMatch.count > Self.maxCachedTracks {
-            guard let victim = self.trackDeviceMatch.keys.first(where: { $0 != self.currentTrack })
-                    ?? self.trackDeviceMatch.keys.first else { break }
-            self.trackDeviceMatch.removeValue(forKey: victim)
-        }
     }
 
 }

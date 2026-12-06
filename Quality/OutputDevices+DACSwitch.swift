@@ -54,7 +54,8 @@ extension OutputDevices {
                              finish: @escaping (AppleMusicSampleRateQueryResult, AppleMusicService.PlaybackState?) -> Void) -> Bool {
         let music = PlayerProfile.appleMusic.bundleIdentifier
         guard isPauseBeforeSwitchEnabledOnProcessQueue, dacTerminationCompletion == nil, dacSwitch == nil,
-              Self.resolveBundleIdentifier(track: track) == music, trackAndSample[track] == nil,
+              Self.resolveBundleIdentifier(track: track) == music,
+              trackFormatCache.lockedFormat(for: track) == nil,
               lastDACPauseGeneration != generation, !isMultiPlayerConflictActiveOnProcessQueue, !isArbitrationPending,
               !arbitrationTracker.isStabilizationScheduled,
               let device = controlledOutputDevice, device.nominalSampleRate != nil else { return false }
@@ -121,7 +122,7 @@ extension OutputDevices {
                         onSkippedToDirectFallback: (() -> Void)? = nil,
                         recordResult: @escaping (Bool) -> Void) {
         guard dacTerminationCompletion == nil, dacSwitch == nil else { return }
-        cancelPendingDirectFormatWrite()
+        coreAudioController.cancelPendingDirectWrite()
         if change.isApplied() {
             dacHistory.verifiedWrite(token)
             recordResult(true)
@@ -138,11 +139,11 @@ extension OutputDevices {
                                     delay: dacSettleDelayOnProcessQueue, playback: session, recordResult: recordResult)
         dacSwitch = op
         dacArbitrationCutoff = arbitrationTracker.beginQuery()
-        if token.player == PlayerProfile.appleMusic.bundleIdentifier, appleMusicSampleRateState == .querying {
+        if token.player == PlayerProfile.appleMusic.bundleIdentifier, appleMusicState.sampleRateState == .querying {
             // An Atmos decision can win while a script rate query is still
             // pending. Its ensuing "not playing" answer belongs to our pause.
-            appleMusicSampleRateQueryID &+= 1
-            appleMusicSampleRateState = appleMusicLastKnownCurrentTrackSampleRate.map {
+            appleMusicState.queryID &+= 1
+            appleMusicState.sampleRateState = appleMusicState.lastKnownSampleRate.map {
                 .resolved($0)
             } ?? .waiting
         }
@@ -215,7 +216,7 @@ extension OutputDevices {
         // A newly attributed Atmos format can arrive while the AppleScript
         // identity query is in flight. Stop before writing that obsolete rate
         // and return an owned pause to playback without an unnecessary seek.
-        let superseded = op.scriptRate != nil && appleMusicFormatEvidence.map {
+        let superseded = op.scriptRate != nil && appleMusicState.formatEvidence.map {
             $0.sampleRate != op.scriptRate && AppleMusicFormatPolicy.canOverrideConfirmedTrackRate(
                 formatEvidence: $0, expectedTrackID: op.token.track.id, expectedTrackTitle: op.token.track.title,
                 trackStartedAt: currentTrackStartedAt)
@@ -308,7 +309,7 @@ extension OutputDevices {
     }
 
     private func applyDACFormat(_ op: DACSwitchOperation) {
-        performDeviceFormatWrite(
+        coreAudioController.performFormatWrite(
             op.change,
             isStillCurrent: { [weak self, weak op] in
                 guard let self, let op else { return false }
