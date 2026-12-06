@@ -6,13 +6,8 @@ struct SharedAudioFormat: Equatable {
     let bitDepth: Int?
     let updatedAt: Date
 
-    var sampleRateText: String {
-        String(format: "%.1f kHz", sampleRate / 1_000)
-    }
-
-    var bitDepthText: String {
-        bitDepth.map { "\($0) bit" } ?? "— bit"
-    }
+    var sampleRateText: String { String(format: "%.1f kHz", sampleRate / 1_000) }
+    var bitDepthText: String { bitDepth.map { "\($0) bit" } ?? "— bit" }
 }
 
 struct SharedNowPlayingTrack: Equatable {
@@ -22,13 +17,7 @@ struct SharedNowPlayingTrack: Equatable {
     let artworkData: Data?
     let updatedAt: Date
 
-    init(
-        title: String?,
-        artist: String?,
-        artworkDataBase64: String?,
-        artworkData: Data? = nil,
-        updatedAt: Date
-    ) {
+    init(title: String?, artist: String?, artworkDataBase64: String?, artworkData: Data? = nil, updatedAt: Date) {
         self.title = title
         self.artist = artist
         self.artworkDataBase64 = artworkDataBase64
@@ -37,14 +26,9 @@ struct SharedNowPlayingTrack: Equatable {
     }
 
     func matchesArtwork(base64: String?) -> Bool {
-        guard let base64 else {
-            return artworkData == nil && artworkDataBase64 == nil
-        }
-        if artworkDataBase64 == base64 {
-            return true
-        }
-        guard let artworkData else { return false }
-        return Data(base64Encoded: base64) == artworkData
+        guard let base64 else { return artworkData == nil && artworkDataBase64 == nil }
+        if artworkDataBase64 == base64 { return true }
+        return artworkData.map { Data(base64Encoded: base64) == $0 } ?? false
     }
 
     var titleText: String {
@@ -56,9 +40,7 @@ struct SharedNowPlayingTrack: Equatable {
     }
 
     private func normalized(_ value: String?, fallback: String) -> String {
-        guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return fallback
-        }
+        guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return fallback }
         return value
     }
 }
@@ -73,36 +55,18 @@ enum RateSyncWidgetConfiguration {
     private static let widgetBundleIdentifier = "com.biking.RateSync.Widget"
 
     struct WidgetState: Codable, Equatable {
-        var sampleRate: Double?
-        var bitDepth: Int?
-        var formatUpdatedAt: Date?
-        var title: String?
-        var artist: String?
-        var artworkDataBase64: String?
-        var trackUpdatedAt: Date?
-        var formatClearedAt: Date?
-        var trackClearedAt: Date?
+        var sampleRate: Double? = nil
+        var bitDepth: Int? = nil
+        var formatUpdatedAt: Date? = nil
+        var title: String? = nil
+        var artist: String? = nil
+        var artworkDataBase64: String? = nil
+        var trackUpdatedAt: Date? = nil
+        var formatClearedAt: Date? = nil
+        var trackClearedAt: Date? = nil
 
-        init(
-            sampleRate: Double? = nil,
-            bitDepth: Int? = nil,
-            formatUpdatedAt: Date? = nil,
-            title: String? = nil,
-            artist: String? = nil,
-            artworkDataBase64: String? = nil,
-            trackUpdatedAt: Date? = nil,
-            formatClearedAt: Date? = nil,
-            trackClearedAt: Date? = nil
-        ) {
-            self.sampleRate = sampleRate
-            self.bitDepth = bitDepth
-            self.formatUpdatedAt = formatUpdatedAt
-            self.title = title
-            self.artist = artist
-            self.artworkDataBase64 = artworkDataBase64
-            self.trackUpdatedAt = trackUpdatedAt
-            self.formatClearedAt = formatClearedAt
-            self.trackClearedAt = trackClearedAt
+        fileprivate var hasAnyTimestamp: Bool {
+            formatUpdatedAt != nil || trackUpdatedAt != nil || formatClearedAt != nil || trackClearedAt != nil
         }
     }
 
@@ -147,51 +111,30 @@ enum RateSyncWidgetConfiguration {
     }
 
     static var localWidgetStateURL: URL {
-        let applicationSupportURL: URL
-        if Bundle.main.bundleIdentifier == widgetBundleIdentifier,
-           let extensionApplicationSupportURL = FileManager.default.urls(
-               for: .applicationSupportDirectory,
-               in: .userDomainMask
-           ).first {
-            applicationSupportURL = extensionApplicationSupportURL
+        let applicationSupportURL: URL = if isWidgetExtensionProcess,
+           let extensionURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            extensionURL
         } else {
-            applicationSupportURL = realUserHomeURL
-                .appendingPathComponent(
-                    "Library/Containers/\(widgetBundleIdentifier)/Data/Library/Application Support",
-                    isDirectory: true
-                )
+            realUserHomeURL.appendingPathComponent(
+                "Library/Containers/\(widgetBundleIdentifier)/Data/Library/Application Support",
+                isDirectory: true
+            )
         }
-        return applicationSupportURL
-            .appendingPathComponent("RateSync", isDirectory: true)
-            .appendingPathComponent(stateFileName)
+        return applicationSupportURL.appendingPathComponent("RateSync", isDirectory: true).appendingPathComponent(stateFileName)
     }
 
-    static func nextRefreshDate(after date: Date) -> Date {
-        date.addingTimeInterval(fallbackRefreshInterval)
-    }
-
-    static func preferredAudioFormat(
-        persisted: SharedAudioFormat?,
-        live: SharedAudioFormat?
-    ) -> SharedAudioFormat? {
-        live ?? persisted
-    }
-
-    static func widgetAudioFormat(persisted: SharedAudioFormat?) -> SharedAudioFormat? {
-        persisted
-    }
+    static func nextRefreshDate(after date: Date) -> Date { date.addingTimeInterval(fallbackRefreshInterval) }
+    static func preferredAudioFormat(persisted: SharedAudioFormat?, live: SharedAudioFormat?) -> SharedAudioFormat? { live ?? persisted }
+    static func widgetAudioFormat(persisted: SharedAudioFormat?) -> SharedAudioFormat? { persisted }
 
     static func loadNowPlayingTrack() -> SharedNowPlayingTrack? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard let state = loadStateLocked(), let updatedAt = state.trackUpdatedAt else {
-            return nil
-        }
-        if let clearedAt = state.trackClearedAt, clearedAt >= updatedAt {
-            return nil
-        }
-        let artworkData: Data?
+        guard let state = loadStateLocked(), let updatedAt = state.trackUpdatedAt else { return nil }
+        if let clearedAt = state.trackClearedAt, clearedAt >= updatedAt { return nil }
+
         let artworkBase64: String?
+        let artworkData: Data?
         if isWidgetExtensionProcess {
             artworkBase64 = state.artworkDataBase64
             artworkData = artworkBase64.flatMap { Data(base64Encoded: $0) } ?? readArtworkDataFromDisk()
@@ -213,17 +156,9 @@ enum RateSyncWidgetConfiguration {
         defer { stateLock.unlock() }
         guard let state = loadStateLocked(),
               let sampleRate = state.sampleRate,
-              let updatedAt = state.formatUpdatedAt else {
-            return nil
-        }
-        if let clearedAt = state.formatClearedAt, clearedAt >= updatedAt {
-            return nil
-        }
-        return SharedAudioFormat(
-            sampleRate: sampleRate,
-            bitDepth: state.bitDepth,
-            updatedAt: updatedAt
-        )
+              let updatedAt = state.formatUpdatedAt else { return nil }
+        if let clearedAt = state.formatClearedAt, clearedAt >= updatedAt { return nil }
+        return SharedAudioFormat(sampleRate: sampleRate, bitDepth: state.bitDepth, updatedAt: updatedAt)
     }
 
     static func migrateLegacyState() {
@@ -232,12 +167,9 @@ enum RateSyncWidgetConfiguration {
         stateLock.lock()
         let existing = loadStateLocked()
         let legacyStates = legacyStateURLs.compactMap { readState(at: $0) }
-        let legacyPreferenceStates = legacyPreferencesURLs
-            .compactMap { loadLegacyValues(at: $0) }
-            .compactMap { state(from: $0) }
-        guard let state = mergeStates(
-            ([existing] + legacyStates + legacyPreferenceStates).compactMap { $0 }
-        ), state != existing else {
+        let legacyPreferenceStates = legacyPreferencesURLs.compactMap { loadLegacyValues(at: $0) }.compactMap { state(from: $0) }
+        guard let state = mergeStates(([existing] + legacyStates + legacyPreferenceStates).compactMap { $0 }),
+              state != existing else {
             stateLock.unlock()
             return
         }
@@ -255,80 +187,50 @@ enum RateSyncWidgetConfiguration {
             clearAudioFormat(clearedAt: updatedAt)
             return
         }
-        stateLock.lock()
-        var state = loadStateLocked() ?? WidgetState()
-        state.sampleRate = sampleRate
-        state.bitDepth = bitDepth
-        state.formatUpdatedAt = updatedAt
-        state.formatClearedAt = nil
-        cachedState = state
-        let artworkData = cachedArtworkData
-        stateLock.unlock()
-
-        persistState(state, artworkData: artworkData, asynchronous: true)
+        updateState {
+            $0.sampleRate = sampleRate
+            $0.bitDepth = bitDepth
+            $0.formatUpdatedAt = updatedAt
+            $0.formatClearedAt = nil
+        }
     }
 
     static func clearAudioFormat(clearedAt: Date = Date()) {
-        stateLock.lock()
-        var state = loadStateLocked() ?? WidgetState()
-        state.sampleRate = nil
-        state.bitDepth = nil
-        state.formatUpdatedAt = nil
-        state.formatClearedAt = clearedAt
-        cachedState = state
-        let artworkData = cachedArtworkData
-        stateLock.unlock()
-
-        persistState(state, artworkData: artworkData, asynchronous: true)
+        updateState {
+            $0.sampleRate = nil
+            $0.bitDepth = nil
+            $0.formatUpdatedAt = nil
+            $0.formatClearedAt = clearedAt
+        }
     }
 
-    static func saveNowPlayingTrack(
-        title: String?,
-        artist: String?,
-        artworkDataBase64: String?,
-        updatedAt: Date = Date()
-    ) {
+    static func saveNowPlayingTrack(title: String?, artist: String?, artworkDataBase64: String?, updatedAt: Date = Date()) {
         let artworkData = sanitizedArtworkData(artworkDataBase64)
         let sanitizedBase64 = artworkData != nil ? artworkDataBase64 : nil
-
-        stateLock.lock()
-        var state = loadStateLocked() ?? WidgetState()
-        state.title = title
-        state.artist = artist
-        state.artworkDataBase64 = sanitizedBase64
-        state.trackUpdatedAt = updatedAt
-        state.trackClearedAt = nil
-        cachedState = state
-        cachedArtworkBase64 = sanitizedBase64
-        cachedArtworkData = artworkData
-        stateLock.unlock()
-
-        persistState(state, artworkData: artworkData, asynchronous: true)
+        updateState(artworkDataOverride: (artworkData, sanitizedBase64)) {
+            $0.title = title
+            $0.artist = artist
+            $0.artworkDataBase64 = sanitizedBase64
+            $0.trackUpdatedAt = updatedAt
+            $0.trackClearedAt = nil
+        }
     }
 
     static func clearNowPlayingTrack(clearedAt: Date = Date()) {
-        stateLock.lock()
-        var state = loadStateLocked() ?? WidgetState()
-        state.title = nil
-        state.artist = nil
-        state.artworkDataBase64 = nil
-        state.trackUpdatedAt = nil
-        state.trackClearedAt = clearedAt
-        cachedState = state
-        cachedArtworkBase64 = nil
-        cachedArtworkData = nil
-        stateLock.unlock()
-
-        persistState(state, artworkData: nil, asynchronous: true)
+        updateState(artworkDataOverride: (nil, nil)) {
+            $0.title = nil
+            $0.artist = nil
+            $0.artworkDataBase64 = nil
+            $0.trackUpdatedAt = nil
+            $0.trackClearedAt = clearedAt
+        }
     }
 
     static func sanitizedArtworkData(_ value: String?) -> Data? {
         guard let value,
               value.utf8.count <= maxArtworkBase64Length,
               let data = Data(base64Encoded: value),
-              data.count <= maxArtworkDataBytes else {
-            return nil
-        }
+              data.count <= maxArtworkDataBytes else { return nil }
         return data
     }
 
@@ -343,97 +245,58 @@ enum RateSyncWidgetConfiguration {
     }
 
     private static var legacyStateURLs: [URL] {
-        [
-            legacyGroupContainerURL
-                .appendingPathComponent("Library/Application Support/RateSync", isDirectory: true)
-                .appendingPathComponent(stateFileName),
-        ]
+        [legacyGroupContainerURL.appendingPathComponent("Library/Application Support/RateSync", isDirectory: true).appendingPathComponent(stateFileName)]
     }
 
     private static var legacyPreferencesURLs: [URL] {
-        [
-            legacyGroupContainerURL
-                .appendingPathComponent("Library/Preferences", isDirectory: true)
-                .appendingPathComponent("\(legacyGroupIdentifier).plist"),
-        ]
+        [legacyGroupContainerURL.appendingPathComponent("Library/Preferences", isDirectory: true).appendingPathComponent("\(legacyGroupIdentifier).plist")]
     }
 
-    private static var stateURLs: [URL] {
-        [sharedApplicationSupportStateURL, localWidgetStateURL]
-    }
+    private static var stateURLs: [URL] { [sharedApplicationSupportStateURL, localWidgetStateURL] }
+    static var stateStorageURLs: [URL] { stateURLs }
 
-    static var stateStorageURLs: [URL] {
-        stateURLs
+    private static func updateState(
+        artworkDataOverride: (data: Data?, base64: String?)? = nil,
+        mutate: (inout WidgetState) -> Void
+    ) {
+        stateLock.lock()
+        var state = loadStateLocked() ?? WidgetState()
+        mutate(&state)
+        cachedState = state
+        if let artworkDataOverride {
+            cachedArtworkData = artworkDataOverride.data
+            cachedArtworkBase64 = artworkDataOverride.base64
+        }
+        let artworkData = cachedArtworkData
+        stateLock.unlock()
+
+        persistState(state, artworkData: artworkData, asynchronous: true)
     }
 
     private static func readState(at url: URL) -> WidgetState? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? PropertyListDecoder().decode(WidgetState.self, from: data)
+        (try? Data(contentsOf: url)).flatMap { try? PropertyListDecoder().decode(WidgetState.self, from: $0) }
     }
 
     private static func loadLegacyValues(at url: URL) -> [String: Any]? {
         guard let data = try? Data(contentsOf: url),
-              let propertyList = try? PropertyListSerialization.propertyList(
-                  from: data,
-                  options: [],
-                  format: nil
-              ) else { return nil }
+              let propertyList = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) else { return nil }
         return propertyList as? [String: Any]
     }
 
     static func mergeStates(_ states: [WidgetState]) -> WidgetState? {
         guard !states.isEmpty else { return nil }
 
-        // Format resolution: compare newest set vs newest cleared
-        let newestFormatSet = states
-            .filter { state in
-                guard let sampleRate = state.sampleRate,
-                      sampleRate.isFinite,
-                      sampleRate > 0 else {
-                    return false
-                }
-                return state.formatUpdatedAt != nil
-            }
-            .max {
-                ($0.formatUpdatedAt ?? .distantPast) < ($1.formatUpdatedAt ?? .distantPast)
-            }
-
-        let newestFormatCleared = states
-            .filter { $0.formatClearedAt != nil }
-            .max {
-                ($0.formatClearedAt ?? .distantPast) < ($1.formatClearedAt ?? .distantPast)
-            }
-
-        let isFormatCleared: Bool = {
-            guard let clearedAt = newestFormatCleared?.formatClearedAt else { return false }
-            let setAt = newestFormatSet?.formatUpdatedAt ?? .distantPast
-            return clearedAt >= setAt
-        }()
-
-        let effectiveFormat = isFormatCleared ? nil : newestFormatSet
-        let effectiveFormatClearedAt = isFormatCleared ? newestFormatCleared?.formatClearedAt : nil
-
-        // Track resolution: compare newest set vs newest cleared
-        let newestTrackSet = states
-            .filter { $0.trackUpdatedAt != nil }
-            .max {
-                ($0.trackUpdatedAt ?? .distantPast) < ($1.trackUpdatedAt ?? .distantPast)
-            }
-
-        let newestTrackCleared = states
-            .filter { $0.trackClearedAt != nil }
-            .max {
-                ($0.trackClearedAt ?? .distantPast) < ($1.trackClearedAt ?? .distantPast)
-            }
-
-        let isTrackCleared: Bool = {
-            guard let clearedAt = newestTrackCleared?.trackClearedAt else { return false }
-            let setAt = newestTrackSet?.trackUpdatedAt ?? .distantPast
-            return clearedAt >= setAt
-        }()
-
-        let effectiveTrack = isTrackCleared ? nil : newestTrackSet
-        let effectiveTrackClearedAt = isTrackCleared ? newestTrackCleared?.trackClearedAt : nil
+        let (effectiveFormat, effectiveFormatClearedAt) = resolveLatest(
+            in: states,
+            setDate: \.formatUpdatedAt,
+            clearedDate: \.formatClearedAt,
+            isValidSet: { $0.sampleRate.map { $0.isFinite && $0 > 0 } ?? false }
+        )
+        let (effectiveTrack, effectiveTrackClearedAt) = resolveLatest(
+            in: states,
+            setDate: \.trackUpdatedAt,
+            clearedDate: \.trackClearedAt
+        )
 
         let merged = WidgetState(
             sampleRate: effectiveFormat?.sampleRate,
@@ -446,16 +309,26 @@ enum RateSyncWidgetConfiguration {
             formatClearedAt: effectiveFormatClearedAt,
             trackClearedAt: effectiveTrackClearedAt
         )
-        return merged.formatUpdatedAt != nil || merged.trackUpdatedAt != nil ||
-               merged.formatClearedAt != nil || merged.trackClearedAt != nil
-            ? merged
-            : nil
+        return merged.hasAnyTimestamp ? merged : nil
     }
 
-    static func mergePersistedStates(
-        fileStates: [WidgetState],
-        sharedDefaultsState: WidgetState?
-    ) -> WidgetState? {
+    private static func resolveLatest(
+        in states: [WidgetState],
+        setDate: (WidgetState) -> Date?,
+        clearedDate: (WidgetState) -> Date?,
+        isValidSet: (WidgetState) -> Bool = { _ in true }
+    ) -> (active: WidgetState?, clearedAt: Date?) {
+        let newestSet = states
+            .filter { setDate($0) != nil && isValidSet($0) }
+            .max { (setDate($0) ?? .distantPast) < (setDate($1) ?? .distantPast) }
+        if let clearedAt = states.compactMap(clearedDate).max(),
+           clearedAt >= (newestSet.flatMap(setDate) ?? .distantPast) {
+            return (nil, clearedAt)
+        }
+        return (newestSet, nil)
+    }
+
+    static func mergePersistedStates(fileStates: [WidgetState], sharedDefaultsState: WidgetState?) -> WidgetState? {
         mergeStates(fileStates + [sharedDefaultsState].compactMap { $0 })
     }
 
@@ -465,23 +338,17 @@ enum RateSyncWidgetConfiguration {
 
     private static func readArtworkDataFromDisk() -> Data? {
         for url in artworkURLs {
-            if let data = try? Data(contentsOf: url), data.count <= maxArtworkDataBytes {
-                return data
-            }
+            if let data = try? Data(contentsOf: url), data.count <= maxArtworkDataBytes { return data }
         }
         return nil
     }
 
     private static func loadStateLocked() -> WidgetState? {
-        if !isWidgetExtensionProcess, let cachedState {
-            return cachedState
-        }
-        let fileStates = stateURLs.compactMap { readState(at: $0) }
-        let merged = mergeStates(fileStates)
+        if !isWidgetExtensionProcess, let cachedState { return cachedState }
+        let merged = mergeStates(stateURLs.compactMap { readState(at: $0) })
         if !isWidgetExtensionProcess {
             if cachedArtworkData == nil {
-                if let inlineBase64 = merged?.artworkDataBase64,
-                   let decoded = sanitizedArtworkData(inlineBase64) {
+                if let inlineBase64 = merged?.artworkDataBase64, let decoded = sanitizedArtworkData(inlineBase64) {
                     cachedArtworkBase64 = inlineBase64
                     cachedArtworkData = decoded
                 } else {
@@ -491,6 +358,11 @@ enum RateSyncWidgetConfiguration {
             cachedState = merged
         }
         return merged
+    }
+
+    private static func writeAtomically(_ data: Data, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
     }
 
     private static func persistState(_ state: WidgetState, artworkData: Data?, asynchronous: Bool) {
@@ -503,11 +375,8 @@ enum RateSyncWidgetConfiguration {
             stateLock.lock()
             let isSuperseded = generation != pendingWriteGeneration
             let shouldUpdateArtwork = !hasRecordedArtworkWrite || lastWrittenArtworkData != artworkData
-            if isSuperseded {
-                stateLock.unlock()
-                return
-            }
             stateLock.unlock()
+            guard !isSuperseded else { return }
 
             var diskState = state
             diskState.artworkDataBase64 = nil
@@ -519,11 +388,7 @@ enum RateSyncWidgetConfiguration {
             }
             for stateURL in stateURLs {
                 do {
-                    try FileManager.default.createDirectory(
-                        at: stateURL.deletingLastPathComponent(),
-                        withIntermediateDirectories: true
-                    )
-                    try data.write(to: stateURL, options: .atomic)
+                    try writeAtomically(data, to: stateURL)
                 } catch {
                     logger.debug("Failed to write widget state to \(stateURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 }
@@ -533,11 +398,7 @@ enum RateSyncWidgetConfiguration {
                 for artworkURL in artworkURLs {
                     do {
                         if let artworkData {
-                            try FileManager.default.createDirectory(
-                                at: artworkURL.deletingLastPathComponent(),
-                                withIntermediateDirectories: true
-                            )
-                            try artworkData.write(to: artworkURL, options: .atomic)
+                            try writeAtomically(artworkData, to: artworkURL)
                         } else if FileManager.default.fileExists(atPath: artworkURL.path) {
                             try FileManager.default.removeItem(at: artworkURL)
                         }
@@ -571,11 +432,6 @@ enum RateSyncWidgetConfiguration {
             formatClearedAt: values[formatClearedAtKey] as? Date,
             trackClearedAt: values[trackClearedAtKey] as? Date
         )
-        guard state.formatUpdatedAt != nil || state.trackUpdatedAt != nil ||
-              state.formatClearedAt != nil || state.trackClearedAt != nil else {
-            return nil
-        }
-        return state
+        return state.hasAnyTimestamp ? state : nil
     }
-
 }

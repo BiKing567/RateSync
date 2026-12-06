@@ -69,8 +69,10 @@ final class DACSilenceJournal {
         guard try !player.isMuted() else { return false }
         let original = try player.level()
         guard original > 0 else { return false }
-        defaults.set(["owner": owner, "level": original, "property": "pVol", "pid": ProcessInfo.processInfo.processIdentifier],
-                     forKey: key(player.bundleID))
+        defaults.set(
+            ["owner": owner, "level": original, "property": "pVol", "pid": ProcessInfo.processInfo.processIdentifier],
+            forKey: key(player.bundleID)
+        )
         guard defaults.synchronize() else { throw CocoaError(.fileWriteUnknown) }
         try player.setLevel(0)
         return true
@@ -143,15 +145,9 @@ final class DACPlaybackSession {
         authorize: (AppleMusicSampleRateQueryResult, DACPlayerSnapshot?) -> AuthorizedPause?
     ) {
         do {
-            guard try player.state() == .playing else {
-                _ = authorize(.notPlaying, nil)
-                return
-            }
+            guard try player.state() == .playing else { _ = authorize(.notPlaying, nil); return }
             let snapshot = try player.snapshot()
-            guard matches(snapshot), let rate = snapshot.sampleRate else {
-                _ = authorize(.missingValue, nil)
-                return
-            }
+            guard matches(snapshot), let rate = snapshot.sampleRate else { _ = authorize(.missingValue, nil); return }
             if let command = authorize(.sampleRate(rate), snapshot) {
                 command.complete(pause(snapshot: snapshot, scriptRate: command.rate, ticket: command.ticket))
             }
@@ -177,40 +173,23 @@ final class DACPlaybackSession {
             guard !ticket.isCancelled else { return .skipped }
             let snapshot = try snapshot ?? player.snapshot()
             guard matches(snapshot), scriptRate == nil || snapshot.sampleRate == scriptRate,
-                  try player.state() == .playing, try player.trackID() == snapshot.id,
-                  !ticket.isCancelled else { return .skipped }
-            if let expectedTrackIdentifier, snapshot.id != expectedTrackIdentifier {
-                return .skipped
-            }
+                  try isActive(.playing, id: snapshot.id, ticket: ticket) else { return .skipped }
+            if let expectedTrackIdentifier, snapshot.id != expectedTrackIdentifier { return .skipped }
             if player.bundleID == PlayerProfile.appleMusic.bundleIdentifier,
                enforceAppleMusicWritePolicy || expectedTrackIdentifier != nil || sampleRateMatchMode != .ignore {
-                let expectedIdentity = PlayerTrackIdentity(
-                    playerTrackID: expectedTrackIdentifier,
-                    title: title,
-                    artist: artist,
-                    album: album,
-                    sampleRate: expectedSampleRate
-                )
-                let liveIdentity = PlayerTrackIdentity(
-                    playerTrackID: snapshot.id,
-                    title: snapshot.title,
-                    artist: snapshot.artist,
-                    album: snapshot.album,
-                    sampleRate: snapshot.sampleRate
-                )
+                let expected = PlayerTrackIdentity(playerTrackID: expectedTrackIdentifier, title: title,
+                                                   artist: artist, album: album, sampleRate: expectedSampleRate)
+                let live = PlayerTrackIdentity(playerTrackID: snapshot.id, title: snapshot.title,
+                                               artist: snapshot.artist, album: snapshot.album, sampleRate: snapshot.sampleRate)
                 guard AppleMusicFormatPolicy.verifyLiveWriteCandidate(
-                    expected: expectedIdentity,
-                    live: liveIdentity,
-                    sampleRateMatchMode: sampleRateMatchMode
-                ) == .authorized else {
-                    return .skipped
-                }
+                    expected: expected, live: live, sampleRateMatchMode: sampleRateMatchMode
+                ) == .authorized else { return .skipped }
             }
             if try journal.silence(player, owner: owner) { timing("mute acknowledged") }
             // Muting (especially Spotify volume) can wait on a player reply.
             // A user skip or pause during that interval relinquishes control.
-            guard !ticket.isCancelled, try player.trackID() == snapshot.id,
-                  try player.state() == .playing, ticket.issuePause(snapshot.id) else { return .skipped }
+            guard try isActive(.playing, id: snapshot.id, ticket: ticket),
+                  ticket.issuePause(snapshot.id) else { return .skipped }
             issuedID = snapshot.id
             timing("pause issued")
             try player.pause()
@@ -229,14 +208,10 @@ final class DACPlaybackSession {
 
     func resume(id: String?, rewind: Bool, ticket: DACCommandTicket) -> DACSwitchState.Event {
         do {
-            guard !ticket.isCancelled, let id, try player.trackID() == id, try player.state() == .paused else {
-                return .skipped
-            }
+            guard let id, try isActive(.paused, id: id, ticket: ticket) else { return .skipped }
             if player.bundleID == PlayerProfile.spotify.bundleIdentifier { try journal.restore(player, owner: owner) }
             if rewind {
-                guard !ticket.isCancelled, try player.trackID() == id, try player.state() == .paused else {
-                    return .skipped
-                }
+                guard try isActive(.paused, id: id, ticket: ticket) else { return .skipped }
                 try player.rewind()
             }
             guard !ticket.isCancelled, try player.trackID() == id else { return .skipped }
@@ -249,6 +224,10 @@ final class DACPlaybackSession {
             RateSyncLog.switching.error("[DAC] resume: \(error.localizedDescription, privacy: .public)")
             return .played(false)
         }
+    }
+
+    private func isActive(_ desired: PlayerPlaybackStatus, id: String, ticket: DACCommandTicket) throws -> Bool {
+        try !ticket.isCancelled && player.trackID() == id && player.state() == desired
     }
 
     private func confirm(_ desired: PlayerPlaybackStatus, id: String, ticket: DACCommandTicket) throws -> Bool {
@@ -269,14 +248,14 @@ final class DACPlaybackSession {
 final class DACPlaybackWorker {
     let queue = DispatchQueue(label: "com.biking.RateSync.dac-playback", qos: .userInitiated)
     let journal: DACSilenceJournal
-
     private let runningPlayer: (String) -> DACPlayerAccess?
+    private var retryOwners: [String: String] = [:]
+
     init(journal: DACSilenceJournal = DACSilenceJournal(),
          runningPlayer: @escaping (String) -> DACPlayerAccess? = { DACNativePlayer(bundleID: $0) }) {
         self.journal = journal
         self.runningPlayer = runningPlayer
     }
-    private var retryOwners: [String: String] = [:]
 
     func finish(_ session: DACPlaybackSession) {
         queue.async { self.restore(player: session.player.bundleID, owner: session.owner, target: session.player) }
@@ -302,9 +281,7 @@ final class DACPlaybackWorker {
             journal.receipt(for: player)?.owner == owner && runningPlayer(player) != nil
         }
         guard awaitingReply else { completion(); return }
-        queue.asyncAfter(deadline: .now() + 0.5) {
-            self.waitForActiveRestores(completion: completion)
-        }
+        queue.asyncAfter(deadline: .now() + 0.5) { self.waitForActiveRestores(completion: completion) }
     }
 
     private func restore(player: String, owner: String, target: DACPlayerAccess? = nil) {

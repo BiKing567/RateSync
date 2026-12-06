@@ -3,154 +3,53 @@ import AppKit
 import SwiftUI
 import WidgetKit
 
-private enum RateSyncWidgetStyle {
-    static let readoutSpacing: CGFloat = 4
+private struct RateSyncWidgetMetrics {
     static let signalBarWidth: CGFloat = 12
     static let signalBarHeight: CGFloat = 3
     static let signalBarRadius: CGFloat = 1.5
-    static let artworkSize: CGFloat = 52
-    static let artworkCornerRadius: CGFloat = 10
-    static let metadataSpacing: CGFloat = 10
-    static let titleArtistSpacing: CGFloat = 2
     static let metadataBottomPadding: CGFloat = 16
-    static let titleFontSize: CGFloat = 20
-    static let artistFontSize: CGFloat = 14
-    static let sampleRateFontSize: CGFloat = 36
-    static let bitDepthFontSize: CGFloat = 17
-    static let mediumArtworkSize: CGFloat = 128
-    static let mediumArtworkCornerRadius: CGFloat = 22
-    static let mediumMetadataSpacing: CGFloat = 14
-    static let mediumTitleArtistSpacing: CGFloat = 2
     static let mediumSectionSpacing: CGFloat = 8
     static let mediumDividerHeight: CGFloat = 1
     static let mediumDividerOpacity: CGFloat = 0.48
-    static let mediumTitleFontSize: CGFloat = 24
-    static let mediumArtistFontSize: CGFloat = 16
-    static let mediumSampleRateFontSize: CGFloat = 27
-    static let mediumBitDepthFontSize: CGFloat = 14
-    static let mediumReadoutSpacing: CGFloat = 2
-    static var titleFont: Font {
-        .system(size: titleFontSize, weight: .semibold, design: .rounded)
-    }
-    static var artistFont: Font {
-        .system(size: artistFontSize, weight: .medium, design: .rounded)
-    }
-    static var sampleRateFont: Font {
-        .system(size: sampleRateFontSize, weight: .semibold, design: .rounded)
-    }
-    static var bitDepthFont: Font {
-        .system(size: bitDepthFontSize, weight: .medium, design: .rounded)
-    }
-    static var mediumTitleFont: Font {
-        .system(size: mediumTitleFontSize, weight: .semibold, design: .rounded)
-    }
-    static var mediumArtistFont: Font {
-        .system(size: mediumArtistFontSize, weight: .medium, design: .rounded)
-    }
-    static var mediumSampleRateFont: Font {
-        .system(size: mediumSampleRateFontSize, weight: .semibold, design: .rounded)
-    }
-    static var mediumBitDepthFont: Font {
-        .system(size: mediumBitDepthFontSize, weight: .medium, design: .rounded)
-    }
     static let widgetSurface = Color.primary.opacity(0.045)
     static let accentGlow = Color.accentColor.opacity(0.16)
     static let sampleRateMinimumScaleFactor: CGFloat = 0.68
     static let bitDepthMinimumScaleFactor: CGFloat = 0.8
-}
 
-private enum RateSyncWidgetLayout {
-    case small
-    case medium
+    static let small = RateSyncWidgetMetrics(
+        artworkSize: 52, artworkCornerRadius: 10, metadataSpacing: 10, readoutSpacing: 4,
+        titleLineLimit: 1, titleSize: 20, artistSize: 14, sampleRateSize: 36, bitDepthSize: 17
+    )
+    static let medium = RateSyncWidgetMetrics(
+        artworkSize: 128, artworkCornerRadius: 22, metadataSpacing: 14, readoutSpacing: 2,
+        titleLineLimit: 2, titleSize: 24, artistSize: 16, sampleRateSize: 27, bitDepthSize: 14
+    )
 
-    var artworkSize: CGFloat {
-        switch self {
-        case .small:
-            RateSyncWidgetStyle.artworkSize
-        case .medium:
-            RateSyncWidgetStyle.mediumArtworkSize
-        }
-    }
+    let artworkSize: CGFloat
+    let artworkCornerRadius: CGFloat
+    let metadataSpacing: CGFloat
+    let titleArtistSpacing: CGFloat = 2
+    let readoutSpacing: CGFloat
+    let titleLineLimit: Int
+    let titleFont: Font
+    let artistFont: Font
+    let sampleRateFont: Font
+    let bitDepthFont: Font
 
-    var artworkCornerRadius: CGFloat {
-        switch self {
-        case .small:
-            RateSyncWidgetStyle.artworkCornerRadius
-        case .medium:
-            RateSyncWidgetStyle.mediumArtworkCornerRadius
-        }
-    }
-
-    var metadataSpacing: CGFloat {
-        switch self {
-        case .small:
-            RateSyncWidgetStyle.metadataSpacing
-        case .medium:
-            RateSyncWidgetStyle.mediumMetadataSpacing
-        }
-    }
-
-    var titleArtistSpacing: CGFloat {
-        switch self {
-        case .small:
-            RateSyncWidgetStyle.titleArtistSpacing
-        case .medium:
-            RateSyncWidgetStyle.mediumTitleArtistSpacing
-        }
-    }
-
-    var titleFont: Font {
-        switch self {
-        case .small:
-            RateSyncWidgetStyle.titleFont
-        case .medium:
-            RateSyncWidgetStyle.mediumTitleFont
-        }
-    }
-
-    var artistFont: Font {
-        switch self {
-        case .small:
-            RateSyncWidgetStyle.artistFont
-        case .medium:
-            RateSyncWidgetStyle.mediumArtistFont
-        }
-    }
-
-    var sampleRateFont: Font {
-        switch self {
-        case .small:
-            RateSyncWidgetStyle.sampleRateFont
-        case .medium:
-            RateSyncWidgetStyle.mediumSampleRateFont
-        }
-    }
-
-    var bitDepthFont: Font {
-        switch self {
-        case .small:
-            RateSyncWidgetStyle.bitDepthFont
-        case .medium:
-            RateSyncWidgetStyle.mediumBitDepthFont
-        }
-    }
-
-    var readoutSpacing: CGFloat {
-        switch self {
-        case .small:
-            RateSyncWidgetStyle.readoutSpacing
-        case .medium:
-            RateSyncWidgetStyle.mediumReadoutSpacing
-        }
-    }
-
-    var titleLineLimit: Int {
-        switch self {
-        case .small:
-            1
-        case .medium:
-            2
-        }
+    private init(
+        artworkSize: CGFloat, artworkCornerRadius: CGFloat, metadataSpacing: CGFloat,
+        readoutSpacing: CGFloat, titleLineLimit: Int,
+        titleSize: CGFloat, artistSize: CGFloat, sampleRateSize: CGFloat, bitDepthSize: CGFloat
+    ) {
+        self.artworkSize = artworkSize
+        self.artworkCornerRadius = artworkCornerRadius
+        self.metadataSpacing = metadataSpacing
+        self.readoutSpacing = readoutSpacing
+        self.titleLineLimit = titleLineLimit
+        self.titleFont = .system(size: titleSize, weight: .semibold, design: .rounded)
+        self.artistFont = .system(size: artistSize, weight: .medium, design: .rounded)
+        self.sampleRateFont = .system(size: sampleRateSize, weight: .semibold, design: .rounded)
+        self.bitDepthFont = .system(size: bitDepthSize, weight: .medium, design: .rounded)
     }
 }
 
@@ -165,12 +64,7 @@ struct RateSyncWidgetProvider: TimelineProvider {
         RateSyncWidgetEntry(
             date: Date(),
             audioFormat: SharedAudioFormat(sampleRate: 96_000, bitDepth: 24, updatedAt: Date()),
-            nowPlayingTrack: SharedNowPlayingTrack(
-                title: "Song Title",
-                artist: "Artist Name",
-                artworkDataBase64: nil,
-                updatedAt: Date()
-            )
+            nowPlayingTrack: SharedNowPlayingTrack(title: "Song Title", artist: "Artist Name", artworkDataBase64: nil, updatedAt: Date())
         )
     }
 
@@ -180,41 +74,28 @@ struct RateSyncWidgetProvider: TimelineProvider {
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<RateSyncWidgetEntry>) -> Void) {
         let entry = currentEntry()
-        completion(
-            Timeline(
-                entries: [entry],
-                policy: .after(RateSyncWidgetConfiguration.nextRefreshDate(after: entry.date))
-            )
-        )
+        completion(Timeline(entries: [entry], policy: .after(RateSyncWidgetConfiguration.nextRefreshDate(after: entry.date))))
     }
 
     private func currentEntry() -> RateSyncWidgetEntry {
-        let persistedAudioFormat = RateSyncWidgetConfiguration.loadAudioFormat()
-        return RateSyncWidgetEntry(
+        RateSyncWidgetEntry(
             date: Date(),
-            audioFormat: RateSyncWidgetConfiguration.widgetAudioFormat(persisted: persistedAudioFormat),
+            audioFormat: RateSyncWidgetConfiguration.widgetAudioFormat(persisted: RateSyncWidgetConfiguration.loadAudioFormat()),
             nowPlayingTrack: RateSyncWidgetConfiguration.loadNowPlayingTrack()
         )
     }
 }
 
 private struct AlbumArtworkView: View {
-    let artworkData: Data?
-    let artworkDataBase64: String?
-    let size: CGFloat
-    let cornerRadius: CGFloat
+    let track: SharedNowPlayingTrack?
+    let metrics: RateSyncWidgetMetrics
 
     var body: some View {
         artwork
-            .frame(
-                width: size,
-                height: size
-            )
-            .clipShape(
-                RoundedRectangle(cornerRadius: cornerRadius)
-            )
+            .frame(width: metrics.artworkSize, height: metrics.artworkSize)
+            .clipShape(RoundedRectangle(cornerRadius: metrics.artworkCornerRadius))
             .overlay {
-                RoundedRectangle(cornerRadius: cornerRadius)
+                RoundedRectangle(cornerRadius: metrics.artworkCornerRadius)
                     .stroke(Color.primary.opacity(0.12), lineWidth: 0.5)
             }
             .accessibilityHidden(true)
@@ -231,10 +112,7 @@ private struct AlbumArtworkView: View {
         } else {
             ZStack {
                 LinearGradient(
-                    colors: [
-                        Color.accentColor.opacity(0.9),
-                        Color.accentColor.opacity(0.38)
-                    ],
+                    colors: [Color.accentColor.opacity(0.9), Color.accentColor.opacity(0.38)],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
@@ -246,52 +124,19 @@ private struct AlbumArtworkView: View {
     }
 
     private var decodedArtwork: NSImage? {
-        let resolvedData: Data?
-        if let artworkData, artworkData.count <= RateSyncWidgetConfiguration.maxArtworkDataBytes {
-            resolvedData = artworkData
-        } else if let artworkDataBase64,
-                  artworkDataBase64.utf8.count <= RateSyncWidgetConfiguration.maxArtworkBase64Length,
-                  let decoded = Data(base64Encoded: artworkDataBase64),
-                  decoded.count <= RateSyncWidgetConfiguration.maxArtworkDataBytes {
-            resolvedData = decoded
-        } else {
-            resolvedData = nil
-        }
+        let resolvedData = track?.artworkData.flatMap { $0.count <= RateSyncWidgetConfiguration.maxArtworkDataBytes ? $0 : nil }
+            ?? RateSyncWidgetConfiguration.sanitizedArtworkData(track?.artworkDataBase64)
         guard let data = resolvedData,
               let image = NSImage(data: data),
-              image.size.width.isFinite,
-              image.size.height.isFinite,
-              image.size.width > 0,
-              image.size.height > 0 else {
-            return nil
-        }
+              image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0 else { return nil }
         return image
-    }
-}
-
-private struct NowPlayingMetadataView: View {
-    let track: SharedNowPlayingTrack?
-    let layout: RateSyncWidgetLayout
-
-    var body: some View {
-        HStack(alignment: .center, spacing: layout.metadataSpacing) {
-            AlbumArtworkView(
-                artworkData: track?.artworkData,
-                artworkDataBase64: track?.artworkDataBase64,
-                size: layout.artworkSize,
-                cornerRadius: layout.artworkCornerRadius
-            )
-
-            TrackMetadataTextView(track: track, layout: layout)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
     }
 }
 
 private struct TrackMetadataTextView: View {
     let track: SharedNowPlayingTrack?
-    let layout: RateSyncWidgetLayout
+    let metrics: RateSyncWidgetMetrics
 
     private var title: String {
         track?.titleText ?? NSLocalizedString("Not Playing", comment: "Widget placeholder when no track is playing")
@@ -302,17 +147,17 @@ private struct TrackMetadataTextView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: layout.titleArtistSpacing) {
+        VStack(alignment: .leading, spacing: metrics.titleArtistSpacing) {
             Text(title)
-                .font(layout.titleFont)
+                .font(metrics.titleFont)
                 .foregroundStyle(.primary)
-                .lineLimit(layout.titleLineLimit)
+                .lineLimit(metrics.titleLineLimit)
                 .truncationMode(.tail)
                 .minimumScaleFactor(0.72)
-                .fixedSize(horizontal: false, vertical: layout.titleLineLimit > 1)
+                .fixedSize(horizontal: false, vertical: metrics.titleLineLimit > 1)
 
             Text(artist)
-                .font(layout.artistFont)
+                .font(metrics.artistFont)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -326,32 +171,29 @@ private struct TrackMetadataTextView: View {
 
 private struct AudioFormatReadoutView: View {
     let audioFormat: SharedAudioFormat?
-    let layout: RateSyncWidgetLayout
+    let metrics: RateSyncWidgetMetrics
 
     var body: some View {
-        VStack(alignment: .leading, spacing: layout.readoutSpacing) {
+        VStack(alignment: .leading, spacing: metrics.readoutSpacing) {
             Text(audioFormat?.sampleRateText ?? "— kHz")
-                .font(layout.sampleRateFont)
+                .font(metrics.sampleRateFont)
                 .foregroundStyle(.primary)
                 .monospacedDigit()
                 .lineLimit(1)
-                .minimumScaleFactor(RateSyncWidgetStyle.sampleRateMinimumScaleFactor)
+                .minimumScaleFactor(RateSyncWidgetMetrics.sampleRateMinimumScaleFactor)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(alignment: .center, spacing: layout.readoutSpacing) {
-                RoundedRectangle(cornerRadius: RateSyncWidgetStyle.signalBarRadius)
+            HStack(alignment: .center, spacing: metrics.readoutSpacing) {
+                RoundedRectangle(cornerRadius: RateSyncWidgetMetrics.signalBarRadius)
                     .fill(Color.accentColor)
-                    .frame(
-                        width: RateSyncWidgetStyle.signalBarWidth,
-                        height: RateSyncWidgetStyle.signalBarHeight
-                    )
+                    .frame(width: RateSyncWidgetMetrics.signalBarWidth, height: RateSyncWidgetMetrics.signalBarHeight)
                     .accessibilityHidden(true)
 
                 Text(audioFormat?.bitDepthText ?? "— bit")
-                    .font(layout.bitDepthFont)
+                    .font(metrics.bitDepthFont)
                     .monospacedDigit()
                     .lineLimit(1)
-                    .minimumScaleFactor(RateSyncWidgetStyle.bitDepthMinimumScaleFactor)
+                    .minimumScaleFactor(RateSyncWidgetMetrics.bitDepthMinimumScaleFactor)
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -367,69 +209,53 @@ struct RateSyncWidgetView: View {
     var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-        .containerBackground(for: .widget) {
-            ZStack(alignment: .topTrailing) {
-                RateSyncWidgetStyle.widgetSurface
-                RadialGradient(
-                    colors: [RateSyncWidgetStyle.accentGlow, .clear],
-                    center: .topTrailing,
-                    startRadius: 0,
-                    endRadius: 120
-                )
+            .containerBackground(for: .widget) {
+                ZStack(alignment: .topTrailing) {
+                    RateSyncWidgetMetrics.widgetSurface
+                    RadialGradient(
+                        colors: [RateSyncWidgetMetrics.accentGlow, .clear],
+                        center: .topTrailing,
+                        startRadius: 0,
+                        endRadius: 120
+                    )
+                }
             }
-        }
     }
 
     @ViewBuilder
     private var content: some View {
         if widgetFamily == .systemMedium {
-            HStack(alignment: .center, spacing: RateSyncWidgetStyle.mediumMetadataSpacing) {
-                AlbumArtworkView(
-                    artworkData: entry.nowPlayingTrack?.artworkData,
-                    artworkDataBase64: entry.nowPlayingTrack?.artworkDataBase64,
-                    size: RateSyncWidgetStyle.mediumArtworkSize,
-                    cornerRadius: RateSyncWidgetStyle.mediumArtworkCornerRadius
-                )
+            let metrics = RateSyncWidgetMetrics.medium
+            HStack(alignment: .center, spacing: metrics.metadataSpacing) {
+                AlbumArtworkView(track: entry.nowPlayingTrack, metrics: metrics)
 
                 VStack(alignment: .leading, spacing: 0) {
-                    TrackMetadataTextView(
-                        track: entry.nowPlayingTrack,
-                        layout: .medium
-                    )
+                    TrackMetadataTextView(track: entry.nowPlayingTrack, metrics: metrics)
 
-                    Spacer(minLength: RateSyncWidgetStyle.mediumSectionSpacing)
-
+                    Spacer(minLength: RateSyncWidgetMetrics.mediumSectionSpacing)
                     Rectangle()
-                        .fill(Color.primary.opacity(RateSyncWidgetStyle.mediumDividerOpacity))
-                        .frame(height: RateSyncWidgetStyle.mediumDividerHeight)
+                        .fill(Color.primary.opacity(RateSyncWidgetMetrics.mediumDividerOpacity))
+                        .frame(height: RateSyncWidgetMetrics.mediumDividerHeight)
                         .widgetAccentable(false)
                         .accessibilityHidden(true)
+                    Spacer(minLength: RateSyncWidgetMetrics.mediumSectionSpacing)
 
-                    Spacer(minLength: RateSyncWidgetStyle.mediumSectionSpacing)
-
-                    AudioFormatReadoutView(
-                        audioFormat: entry.audioFormat,
-                        layout: .medium
-                    )
+                    AudioFormatReadoutView(audioFormat: entry.audioFormat, metrics: metrics)
                 }
-                .frame(
-                    maxWidth: .infinity,
-                    maxHeight: .infinity,
-                    alignment: .leading
-                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
         } else {
+            let metrics = RateSyncWidgetMetrics.small
             VStack(alignment: .leading, spacing: 0) {
-                NowPlayingMetadataView(
-                    track: entry.nowPlayingTrack,
-                    layout: .small
-                )
-                .padding(.bottom, RateSyncWidgetStyle.metadataBottomPadding)
+                HStack(alignment: .center, spacing: metrics.metadataSpacing) {
+                    AlbumArtworkView(track: entry.nowPlayingTrack, metrics: metrics)
+                    TrackMetadataTextView(track: entry.nowPlayingTrack, metrics: metrics)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+                .padding(.bottom, RateSyncWidgetMetrics.metadataBottomPadding)
 
-                AudioFormatReadoutView(
-                    audioFormat: entry.audioFormat,
-                    layout: .small
-                )
+                AudioFormatReadoutView(audioFormat: entry.audioFormat, metrics: metrics)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -442,12 +268,8 @@ struct RateSyncWidget: Widget {
         StaticConfiguration(kind: RateSyncWidgetConfiguration.widgetKind, provider: RateSyncWidgetProvider()) { entry in
             RateSyncWidgetView(entry: entry)
         }
-        .configurationDisplayName(
-            LocalizedStringResource("widget.configurationDisplayName", bundle: .main)
-        )
-        .description(
-            LocalizedStringResource("widget.configurationDescription", bundle: .main)
-        )
+        .configurationDisplayName(LocalizedStringResource("widget.configurationDisplayName", bundle: .main))
+        .description(LocalizedStringResource("widget.configurationDescription", bundle: .main))
         .supportedFamilies([.systemSmall, .systemMedium])
     }
 }

@@ -29,13 +29,8 @@ struct TrackFormatCache<Track: Hashable> {
         self.maxEntries = max(1, maxEntries)
     }
 
-    func lockedFormat(for track: Track) -> LockedFormat? {
-        entries[track]?.locked
-    }
-
-    func confirmedMatch(for track: Track) -> SteadyStatePollingPolicy.ConfirmedDeviceMatch? {
-        entries[track]?.confirmedMatch
-    }
+    func lockedFormat(for track: Track) -> LockedFormat? { entries[track]?.locked }
+    func confirmedMatch(for track: Track) -> SteadyStatePollingPolicy.ConfirmedDeviceMatch? { entries[track]?.confirmedMatch }
 
     func hasConfirmedFormat(for track: Track) -> Bool {
         guard let entry = entries[track] else { return false }
@@ -43,25 +38,13 @@ struct TrackFormatCache<Track: Hashable> {
     }
 
     func isTrackLocked(_ track: Track, deviceRate: Float64?, deviceUID: String?) -> Bool {
-        guard let locked = entries[track]?.locked,
-              let deviceRate,
-              deviceRate == locked.sampleRate else {
-            return false
-        }
-        if let lockedUID = locked.deviceUID,
-           let deviceUID,
-           lockedUID != deviceUID {
-            return false
-        }
+        guard let locked = entries[track]?.locked, deviceRate == locked.sampleRate else { return false }
+        if let lockedUID = locked.deviceUID, let deviceUID, lockedUID != deviceUID { return false }
         return true
     }
 
     func isDeviceMatched(
-        _ track: Track,
-        deviceUID: String?,
-        sampleRate: Float64?,
-        bitDepth: Int?,
-        enableBitDepthDetection: Bool
+        _ track: Track, deviceUID: String?, sampleRate: Float64?, bitDepth: Int?, enableBitDepthDetection: Bool
     ) -> Bool {
         let entry = entries[track]
         return SteadyStatePollingPolicy.isDeviceMatched(
@@ -77,67 +60,32 @@ struct TrackFormatCache<Track: Hashable> {
     }
 
     mutating func recordLockedResult(
-        _ track: Track,
-        deviceUID: String?,
-        sampleRate: Float64,
-        bitDepth: Int?,
-        sourceSampleRate: Float64?,
-        protecting currentTrack: Track?
+        _ track: Track, deviceUID: String?, sampleRate: Float64, bitDepth: Int?,
+        sourceSampleRate: Float64?, protecting currentTrack: Track?
     ) {
-        var entry = upsertEntry(for: track)
-        entry.locked = LockedFormat(
-            sampleRate: sampleRate,
-            bitDepth: bitDepth,
-            deviceUID: deviceUID
-        )
-        entry.confirmedMatch = SteadyStatePollingPolicy.ConfirmedDeviceMatch(
-            deviceUID: deviceUID,
-            sampleRate: sampleRate,
-            bitDepth: bitDepth,
-            sourceSampleRate: sourceSampleRate ?? sampleRate
-        )
-        entries[track] = entry
-        evictIfNeeded(protecting: currentTrack)
+        upsert(track, protecting: currentTrack) { entry in
+            entry.locked = LockedFormat(sampleRate: sampleRate, bitDepth: bitDepth, deviceUID: deviceUID)
+            entry.confirmedMatch = SteadyStatePollingPolicy.ConfirmedDeviceMatch(
+                deviceUID: deviceUID, sampleRate: sampleRate, bitDepth: bitDepth,
+                sourceSampleRate: sourceSampleRate ?? sampleRate
+            )
+        }
     }
 
     mutating func recordConfirmedMatch(
-        _ track: Track,
-        deviceUID: String?,
-        sampleRate: Float64,
-        bitDepth: Int?,
-        sourceSampleRate: Float64?,
-        protecting currentTrack: Track?
+        _ track: Track, deviceUID: String?, sampleRate: Float64, bitDepth: Int?,
+        sourceSampleRate: Float64?, protecting currentTrack: Track?
     ) {
-        var entry = upsertEntry(for: track)
-        entry.confirmedMatch = SteadyStatePollingPolicy.ConfirmedDeviceMatch(
-            deviceUID: deviceUID,
-            sampleRate: sampleRate,
-            bitDepth: bitDepth,
-            sourceSampleRate: sourceSampleRate
-        )
-        entries[track] = entry
-        evictIfNeeded(protecting: currentTrack)
-    }
-
-    mutating func clearLock(for track: Track) {
-        guard var entry = entries[track] else { return }
-        entry.locked = nil
-        if entry.confirmedMatch == nil {
-            remove(track)
-        } else {
-            entries[track] = entry
+        upsert(track, protecting: currentTrack) { entry in
+            entry.confirmedMatch = SteadyStatePollingPolicy.ConfirmedDeviceMatch(
+                deviceUID: deviceUID, sampleRate: sampleRate, bitDepth: bitDepth,
+                sourceSampleRate: sourceSampleRate
+            )
         }
     }
 
-    mutating func removeConfirmedMatch(for track: Track) {
-        guard var entry = entries[track] else { return }
-        entry.confirmedMatch = nil
-        if entry.locked == nil {
-            remove(track)
-        } else {
-            entries[track] = entry
-        }
-    }
+    mutating func clearLock(for track: Track) { pruneOrUpdate(track) { $0.locked = nil } }
+    mutating func removeConfirmedMatch(for track: Track) { pruneOrUpdate(track) { $0.confirmedMatch = nil } }
 
     mutating func remove(_ track: Track) {
         guard entries.removeValue(forKey: track) != nil else { return }
@@ -149,22 +97,23 @@ struct TrackFormatCache<Track: Hashable> {
         order.removeAll()
     }
 
-    private mutating func upsertEntry(for track: Track) -> Entry {
-        if let existing = entries[track] {
-            return existing
+    private mutating func upsert(_ track: Track, protecting currentTrack: Track?, _ mutate: (inout Entry) -> Void) {
+        var entry = entries[track] ?? { order.append(track); return Entry() }()
+        mutate(&entry)
+        entries[track] = entry
+        while entries.count > maxEntries {
+            guard let victimIndex = order.firstIndex(where: { $0 != currentTrack }) ?? (order.isEmpty ? nil : 0) else { break }
+            entries.removeValue(forKey: order.remove(at: victimIndex))
         }
-        order.append(track)
-        return Entry()
     }
 
-    private mutating func evictIfNeeded(protecting currentTrack: Track?) {
-        while entries.count > maxEntries {
-            guard let victimIndex = order.firstIndex(where: { $0 != currentTrack })
-                    ?? (order.isEmpty ? nil : 0) else {
-                break
-            }
-            let victim = order.remove(at: victimIndex)
-            entries.removeValue(forKey: victim)
+    private mutating func pruneOrUpdate(_ track: Track, _ mutate: (inout Entry) -> Void) {
+        guard var entry = entries[track] else { return }
+        mutate(&entry)
+        if entry.locked == nil && entry.confirmedMatch == nil {
+            remove(track)
+        } else {
+            entries[track] = entry
         }
     }
 }

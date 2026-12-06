@@ -40,9 +40,7 @@ struct AppleMusicSessionState {
         recoveryWorkItem?.cancel()
         recoveryWorkItem = nil
         recoveryAttempts = 0
-        if resetAtmosLatches {
-            resetAtmosProbeLatches()
-        }
+        if resetAtmosLatches { resetAtmosProbeLatches() }
     }
 
     mutating func resetAtmosProbeLatches() {
@@ -63,30 +61,16 @@ struct AppleMusicSessionState {
         resetAtmosLatches: Bool = false,
         minimumLogDate: Date?? = nil
     ) {
-        if clearRateBoundTrack {
-            rateBoundTrack = nil
-        }
+        if clearRateBoundTrack { rateBoundTrack = nil }
         lastKnownSampleRate = nil
         formatEvidence = nil
-        if clearDecoderEvidence {
-            decoderFormatEvidence = nil
-        }
-        if let minimumLogDate {
-            self.minimumLogDate = minimumLogDate
-        }
-        if resetAtmosLatches {
-            resetAtmosProbeLatches()
-        }
+        if clearDecoderEvidence { decoderFormatEvidence = nil }
+        if let minimumLogDate { self.minimumLogDate = minimumLogDate }
+        if resetAtmosLatches { resetAtmosProbeLatches() }
     }
 
-    mutating func beginWaiting(
-        at now: Date,
-        resetQueryID: Bool = true,
-        resetAtmosCompletion: Bool = true
-    ) {
-        if resetQueryID {
-            queryID &+= 1
-        }
+    mutating func beginWaiting(at now: Date, resetQueryID: Bool = true, resetAtmosCompletion: Bool = true) {
+        if resetQueryID { queryID &+= 1 }
         sampleRateState = .waiting
         waitStartedAt = now
         lastQueriedAt = nil
@@ -97,25 +81,14 @@ struct AppleMusicSessionState {
     }
 
     func effectiveLogThreshold(lastTrackChangeDate: Date?, recursion: Bool) -> Date? {
-        let base = recursion
-            ? lastTrackChangeDate?.addingTimeInterval(-1.5)
-            : lastTrackChangeDate
+        let base = recursion ? lastTrackChangeDate?.addingTimeInterval(-1.5) : lastTrackChangeDate
         switch (base, minimumLogDate) {
-        case (let lhs?, let rhs?):
-            return max(lhs, rhs)
-        case (let lhs?, nil):
-            return lhs
-        case (nil, let rhs?):
-            return rhs
-        case (nil, nil):
-            return nil
+        case let (lhs?, rhs?): return max(lhs, rhs)
+        default: return base ?? minimumLogDate
         }
     }
 
     func isCurrentQuery(_ expectedQueryID: UInt64) -> Bool {
-        AppleMusicSampleRateQueryPolicy.isCurrent(
-            expectedQueryID: expectedQueryID,
-            currentQueryID: queryID
-        )
+        AppleMusicSampleRateQueryPolicy.isCurrent(expectedQueryID: expectedQueryID, currentQueryID: queryID)
     }
 }

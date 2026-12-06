@@ -7,31 +7,14 @@ import Foundation
 
 /// Coordinates multi-phase live playback confirmation before applying a format change.
 final class PlaybackWriteConfirmationCoordinator {
-    enum PlaybackStatus: Equatable {
-        case playing
-        case paused
-        case stopped
-        case unknown
-    }
-
-    enum RateMatchMode: Equatable {
-        case ignore
-        case requireExact
-        case rejectMismatchIfReported
-    }
+    enum PlaybackStatus: Equatable { case playing, paused, stopped, unknown }
+    enum RateMatchMode: Equatable { case ignore, requireExact, rejectMismatchIfReported }
 
     struct ProcessSnapshot: Equatable {
         let pid: Int32
         let bundleIdentifier: String?
         let isRunningOutput: Bool
         let outputDeviceIDs: [UInt32]
-
-        init(pid: Int32, bundleIdentifier: String?, isRunningOutput: Bool, outputDeviceIDs: [UInt32]) {
-            self.pid = pid
-            self.bundleIdentifier = bundleIdentifier
-            self.isRunningOutput = isRunningOutput
-            self.outputDeviceIDs = outputDeviceIDs
-        }
     }
 
     struct PendingCheck: Equatable {
@@ -47,32 +30,10 @@ final class PlaybackWriteConfirmationCoordinator {
         let generation: UInt64
         let sourceSampleRate: Double
         let sourceBitDepth: Int?
-        let expectedTrackIdentifier: String?
-        let sampleRateMatchMode: RateMatchMode
+        var expectedTrackIdentifier: String? = nil
+        var sampleRateMatchMode: RateMatchMode = .ignore
         let maxLiveAnswerAge: TimeInterval
-        let timeout: TimeInterval
-
-        init(
-            bundleID: String,
-            deviceID: UInt32,
-            generation: UInt64,
-            sourceSampleRate: Double,
-            sourceBitDepth: Int?,
-            expectedTrackIdentifier: String? = nil,
-            sampleRateMatchMode: RateMatchMode = .ignore,
-            maxLiveAnswerAge: TimeInterval,
-            timeout: TimeInterval = 2
-        ) {
-            self.bundleID = bundleID
-            self.deviceID = deviceID
-            self.generation = generation
-            self.sourceSampleRate = sourceSampleRate
-            self.sourceBitDepth = sourceBitDepth
-            self.expectedTrackIdentifier = expectedTrackIdentifier
-            self.sampleRateMatchMode = sampleRateMatchMode
-            self.maxLiveAnswerAge = maxLiveAnswerAge
-            self.timeout = timeout
-        }
+        var timeout: TimeInterval = 2
     }
 
     struct Environment {
@@ -105,63 +66,9 @@ final class PlaybackWriteConfirmationCoordinator {
         let onAuthorized: () -> Void
         let onDiscoveredTrackIdentifier: (String) -> Void
         let onRejected: (_ bundleID: String, _ targetStatus: PlaybackStatus, _ hasOtherAudioSource: Bool) -> Void
-
-        init(
-            now: @escaping () -> TimeInterval,
-            dispatchToQueue: @escaping (@escaping () -> Void) -> Void,
-            scheduleAfter: @escaping (TimeInterval, @escaping () -> Void) -> Void,
-            currentProcesses: @escaping () -> [ProcessSnapshot],
-            registeredActivePlayers: @escaping ([ProcessSnapshot], UInt32) -> Set<String>,
-            activeOutputPIDs: @escaping ([ProcessSnapshot], UInt32) -> Set<Int32>,
-            canWriteFormatForPlayer: @escaping (String, Set<String>, [ProcessSnapshot], UInt32) -> Bool,
-            currentQueryGeneration: @escaping () -> UInt64,
-            isQueryResultValid: @escaping (UInt64) -> Bool,
-            isExpectedTrackCurrent: @escaping () -> Bool,
-            controlledDeviceID: @escaping () -> UInt32?,
-            resolvePlaybackStatus: @escaping (
-                _ player: String,
-                _ activeProcessIDs: Set<Int32>,
-                _ hasOtherAudioSource: Bool,
-                _ completion: @escaping (PlaybackStatus) -> Void
-            ) -> Void,
-            resolveDirectTrackPlaybackStatus: @escaping (
-                _ player: String,
-                _ activeProcessIDs: Set<Int32>,
-                _ expectedTrackIdentifier: String?,
-                _ expectedSampleRate: Double?,
-                _ sampleRateMatchMode: RateMatchMode,
-                _ onDiscoveredTrackIdentifier: @escaping (String) -> Void,
-                _ completion: @escaping (PlaybackStatus) -> Void
-            ) -> Void,
-            onAuthorized: @escaping () -> Void,
-            onDiscoveredTrackIdentifier: @escaping (String) -> Void,
-            onRejected: @escaping (_ bundleID: String, _ targetStatus: PlaybackStatus, _ hasOtherAudioSource: Bool) -> Void
-        ) {
-            self.now = now
-            self.dispatchToQueue = dispatchToQueue
-            self.scheduleAfter = scheduleAfter
-            self.currentProcesses = currentProcesses
-            self.registeredActivePlayers = registeredActivePlayers
-            self.activeOutputPIDs = activeOutputPIDs
-            self.canWriteFormatForPlayer = canWriteFormatForPlayer
-            self.currentQueryGeneration = currentQueryGeneration
-            self.isQueryResultValid = isQueryResultValid
-            self.isExpectedTrackCurrent = isExpectedTrackCurrent
-            self.controlledDeviceID = controlledDeviceID
-            self.resolvePlaybackStatus = resolvePlaybackStatus
-            self.resolveDirectTrackPlaybackStatus = resolveDirectTrackPlaybackStatus
-            self.onAuthorized = onAuthorized
-            self.onDiscoveredTrackIdentifier = onDiscoveredTrackIdentifier
-            self.onRejected = onRejected
-        }
     }
 
-    private enum CheckPhase {
-        case initial
-        case refreshOlderAnswers
-        case verifyTargetAfterPeers
-    }
-
+    private enum CheckPhase { case initial, refreshOlderAnswers, verifyTargetAfterPeers }
     private typealias TimedAnswers = [String: (status: PlaybackStatus, at: TimeInterval)]
 
     private struct ConfirmationSession {
@@ -183,18 +90,14 @@ final class PlaybackWriteConfirmationCoordinator {
     init() {}
 
     /// Cancels any active confirmation check.
-    func invalidate() {
-        pendingCheck = nil
-    }
+    func invalidate() { pendingCheck = nil }
 
     /// Clears the pending check if the active candidate generation or format changed.
     func invalidateIfCandidateChanged(generation: UInt64, sampleRate: Double, bitDepth: Int?) {
-        guard let pendingCheck else { return }
-        if pendingCheck.generation != generation
-            || pendingCheck.sampleRate != sampleRate
-            || pendingCheck.bitDepth != bitDepth {
-            self.pendingCheck = nil
-        }
+        guard let pendingCheck,
+              (pendingCheck.generation, pendingCheck.sampleRate, pendingCheck.bitDepth)
+                != (generation, sampleRate, bitDepth) else { return }
+        self.pendingCheck = nil
     }
 
     /// Starts live playback confirmation for the requested player and format write.
@@ -205,12 +108,9 @@ final class PlaybackWriteConfirmationCoordinator {
             return
         }
 
-        let outputProcesses = processes.filter {
-            $0.isRunningOutput && $0.outputDeviceIDs.contains(request.deviceID)
-        }
-        let hasOtherAudioSource = outputProcesses.contains { $0.bundleIdentifier != request.bundleID }
-
+        let outputProcesses = processes.filter { $0.isRunningOutput && $0.outputDeviceIDs.contains(request.deviceID) }
         guard pendingCheck == nil else { return }
+
         let id = UUID()
         pendingCheck = PendingCheck(
             id: id,
@@ -218,13 +118,8 @@ final class PlaybackWriteConfirmationCoordinator {
             sampleRate: request.sourceSampleRate,
             bitDepth: request.sourceBitDepth
         )
-
-        let queryGeneration = environment.currentQueryGeneration()
-        let outputPIDs = Set(outputProcesses.map(\.pid))
-        let deadline = environment.now() + request.timeout
         environment.scheduleAfter(request.timeout) { [weak self] in
-            guard let self, self.pendingCheck?.id == id else { return }
-            self.pendingCheck = nil
+            if self?.pendingCheck?.id == id { self?.pendingCheck = nil }
         }
 
         let session = ConfirmationSession(
@@ -233,12 +128,23 @@ final class PlaybackWriteConfirmationCoordinator {
             environment: environment,
             activePlayers: activePlayers,
             outputProcesses: outputProcesses,
-            outputPIDs: outputPIDs,
-            hasOtherAudioSource: hasOtherAudioSource,
-            queryGeneration: queryGeneration,
-            deadline: deadline
+            outputPIDs: Set(outputProcesses.map(\.pid)),
+            hasOtherAudioSource: outputProcesses.contains { $0.bundleIdentifier != request.bundleID },
+            queryGeneration: environment.currentQueryGeneration(),
+            deadline: environment.now() + request.timeout
         )
         read(activePlayers, keeping: [:], phase: .initial, session: session)
+    }
+
+    private func dispatchEvaluation(
+        answers: TimedAnswers,
+        discoveredTrackID: String?,
+        phase: CheckPhase,
+        session: ConfirmationSession
+    ) {
+        session.environment.dispatchToQueue { [weak self] in
+            self?.evaluateBatch(answers: answers, discoveredTrackID: discoveredTrackID, phase: phase, session: session)
+        }
     }
 
     private func read(
@@ -248,14 +154,7 @@ final class PlaybackWriteConfirmationCoordinator {
         session: ConfirmationSession
     ) {
         if players.isEmpty {
-            session.environment.dispatchToQueue { [weak self] in
-                self?.evaluateBatch(
-                    answers: recentAnswers,
-                    discoveredTrackID: nil,
-                    phase: phase,
-                    session: session
-                )
-            }
+            dispatchEvaluation(answers: recentAnswers, discoveredTrackID: nil, phase: phase, session: session)
             return
         }
 
@@ -269,52 +168,34 @@ final class PlaybackWriteConfirmationCoordinator {
             let pids = Set(session.outputProcesses.filter { $0.bundleIdentifier == player }.map(\.pid))
             let receive: (PlaybackStatus) -> Void = { [weak self] status in
                 let answeredAt = session.environment.now()
-                var completedBatch: (answers: TimedAnswers, discoveredTrackID: String?)?
-                lock.lock()
-                if completedPlayers.insert(player).inserted {
+                var completedBatch: (TimedAnswers, String?)?
+                lock.withLock {
+                    guard completedPlayers.insert(player).inserted else { return }
                     answers[player] = (status, answeredAt)
                     remaining -= 1
-                    if remaining == 0 {
-                        completedBatch = (answers, discoveredTrackID)
-                    }
+                    if remaining == 0 { completedBatch = (answers, discoveredTrackID) }
                 }
-                lock.unlock()
-                if let completedBatch {
-                    session.environment.dispatchToQueue { [weak self] in
-                        self?.evaluateBatch(
-                            answers: completedBatch.answers,
-                            discoveredTrackID: completedBatch.discoveredTrackID,
-                            phase: phase,
-                            session: session
-                        )
-                    }
+                if let (batchAnswers, batchTrackID) = completedBatch {
+                    self?.dispatchEvaluation(
+                        answers: batchAnswers,
+                        discoveredTrackID: batchTrackID,
+                        phase: phase,
+                        session: session
+                    )
                 }
             }
 
-            if phase == .verifyTargetAfterPeers && player == session.request.bundleID {
+            if phase == .verifyTargetAfterPeers, player == session.request.bundleID {
                 let expectedSampleRate: Double? = session.request.sampleRateMatchMode == .ignore
-                    ? nil
-                    : session.request.sourceSampleRate
+                    ? nil : session.request.sourceSampleRate
                 session.environment.resolveDirectTrackPlaybackStatus(
-                    player,
-                    pids,
-                    session.request.expectedTrackIdentifier,
-                    expectedSampleRate,
-                    session.request.sampleRateMatchMode,
-                    { discoveredID in
-                        lock.lock()
-                        discoveredTrackID = discoveredID
-                        lock.unlock()
-                    },
+                    player, pids, session.request.expectedTrackIdentifier,
+                    expectedSampleRate, session.request.sampleRateMatchMode,
+                    { discoveredID in lock.withLock { discoveredTrackID = discoveredID } },
                     receive
                 )
             } else {
-                session.environment.resolvePlaybackStatus(
-                    player,
-                    pids,
-                    session.hasOtherAudioSource,
-                    receive
-                )
+                session.environment.resolvePlaybackStatus(player, pids, session.hasOtherAudioSource, receive)
             }
         }
     }
@@ -328,26 +209,20 @@ final class PlaybackWriteConfirmationCoordinator {
         guard pendingCheck?.id == session.id else { return }
         var refreshing = false
         defer {
-            if !refreshing, pendingCheck?.id == session.id {
-                pendingCheck = nil
-            }
+            if !refreshing, pendingCheck?.id == session.id { pendingCheck = nil }
         }
 
         let env = session.environment
         let request = session.request
         guard env.isQueryResultValid(session.queryGeneration),
               env.isExpectedTrackCurrent(),
-              env.controlledDeviceID() == request.deviceID else {
-            return
-        }
+              env.controlledDeviceID() == request.deviceID else { return }
 
         let liveProcesses = env.currentProcesses()
         let livePlayers = env.registeredActivePlayers(liveProcesses, request.deviceID)
         guard livePlayers == session.activePlayers,
               env.activeOutputPIDs(liveProcesses, request.deviceID) == session.outputPIDs,
-              env.canWriteFormatForPlayer(request.bundleID, livePlayers, liveProcesses, request.deviceID) else {
-            return
-        }
+              env.canWriteFormatForPlayer(request.bundleID, livePlayers, liveProcesses, request.deviceID) else { return }
 
         let now = env.now()
         let freshAnswers = answers.filter { now - $0.value.at <= request.maxLiveAnswerAge }
@@ -383,33 +258,25 @@ final class PlaybackWriteConfirmationCoordinator {
         if now < session.deadline, answersAgree, canRefreshStalePeers, !freshAnswers.isEmpty {
             // Retry only the earlier answers, once, without extending the deadline.
             var nextSession = session
-            if phase == .verifyTargetAfterPeers {
-                nextSession.refreshedStalePeersAfterVerify = true
-            }
+            let verifying = phase == .verifyTargetAfterPeers
+            if verifying { nextSession.refreshedStalePeersAfterVerify = true }
             refreshing = true
-            let nextPhase: CheckPhase = phase == .verifyTargetAfterPeers ? .verifyTargetAfterPeers : .refreshOlderAnswers
             read(
                 livePlayers.subtracting(freshAnswers.keys),
                 keeping: freshAnswers,
-                phase: nextPhase,
+                phase: verifying ? .verifyTargetAfterPeers : .refreshOlderAnswers,
                 session: nextSession
             )
             return
         }
 
-        if now <= session.deadline,
-           phase == .verifyTargetAfterPeers,
-           let discoveredTrackID {
+        if now <= session.deadline, phase == .verifyTargetAfterPeers, let discoveredTrackID {
             pendingCheck = nil
             env.onDiscoveredTrackIdentifier(discoveredTrackID)
             return
         }
 
         pendingCheck = nil
-        env.onRejected(
-            request.bundleID,
-            now <= session.deadline ? targetStatus : .unknown,
-            session.hasOtherAudioSource
-        )
+        env.onRejected(request.bundleID, now <= session.deadline ? targetStatus : .unknown, session.hasOtherAudioSource)
     }
 }
