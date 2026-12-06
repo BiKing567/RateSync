@@ -21,14 +21,9 @@ final class DACSwitchOperation {
     init(token: DACSwitchToken<MediaTrack>, change: DeviceFormatChange, scriptRate: Double?,
          expectedTrackIdentifier: String? = nil, sampleRateMatchMode: SampleRateMatchMode = .ignore,
          delay: TimeInterval, playback: DACPlaybackSession, recordResult: @escaping (Bool) -> Void) {
-        self.token = token
-        self.change = change
-        self.scriptRate = scriptRate
-        self.expectedTrackIdentifier = expectedTrackIdentifier
-        self.sampleRateMatchMode = sampleRateMatchMode
-        self.playback = playback
-        self.delay = delay
-        self.recordResult = recordResult
+        self.token = token; self.change = change; self.scriptRate = scriptRate
+        self.expectedTrackIdentifier = expectedTrackIdentifier; self.sampleRateMatchMode = sampleRateMatchMode
+        self.playback = playback; self.delay = delay; self.recordResult = recordResult
     }
 }
 
@@ -75,12 +70,8 @@ extension OutputDevices {
             session.queryRateAndSnapshotThenPauseIfNeeded { result, snapshot in
                 let playbackState = snapshot.map {
                     AppleMusicService.PlaybackState(
-                        isPlaying: true,
-                        sampleRate: $0.sampleRate,
-                        trackIdentifier: $0.id,
-                        title: $0.title,
-                        artist: $0.artist,
-                        album: $0.album
+                        isPlaying: true, sampleRate: $0.sampleRate, trackIdentifier: $0.id,
+                        title: $0.title, artist: $0.artist, album: $0.album
                     )
                 }
                 return self.processQueue.sync { () -> DACPlaybackSession.AuthorizedPause? in
@@ -89,9 +80,7 @@ extension OutputDevices {
                     defer { self.authorizingDACProbe = nil }
                     finish(result, playbackState)
                     guard let op = self.dacSwitch, op.playback === session, let ticket = op.ticket else { return nil }
-                    return .init(rate: op.scriptRate, ticket: ticket) { event in
-                        self.completeDACCommand(event, op: op, phase: .pausing)
-                    }
+                    return .init(rate: op.scriptRate, ticket: ticket) { self.completeDACCommand($0, op: op, phase: .pausing) }
                 }
             }
         }
@@ -133,19 +122,16 @@ extension OutputDevices {
             onSkippedToDirectFallback?()
             return
         }
-        let op = DACSwitchOperation(token: token, change: change, scriptRate: scriptRate,
-                                    expectedTrackIdentifier: expectedTrackIdentifier,
-                                    sampleRateMatchMode: sampleRateMatchMode,
-                                    delay: dacSettleDelayOnProcessQueue, playback: session, recordResult: recordResult)
+        let op = DACSwitchOperation(
+            token: token, change: change, scriptRate: scriptRate,
+            expectedTrackIdentifier: expectedTrackIdentifier, sampleRateMatchMode: sampleRateMatchMode,
+            delay: dacSettleDelayOnProcessQueue, playback: session, recordResult: recordResult
+        )
         dacSwitch = op
         dacArbitrationCutoff = arbitrationTracker.beginQuery()
         if token.player == PlayerProfile.appleMusic.bundleIdentifier, appleMusicState.sampleRateState == .querying {
-            // An Atmos decision can win while a script rate query is still
-            // pending. Its ensuing "not playing" answer belongs to our pause.
             appleMusicState.queryID &+= 1
-            appleMusicState.sampleRateState = appleMusicState.lastKnownSampleRate.map {
-                .resolved($0)
-            } ?? .waiting
+            appleMusicState.sampleRateState = appleMusicState.lastKnownSampleRate.map { .resolved($0) } ?? .waiting
         }
         runDACPhase(op)
     }
@@ -287,21 +273,16 @@ extension OutputDevices {
             let expectedRate = op.sampleRateMatchMode == .ignore ? nil : op.token.sampleRate
             let event = phase == .pausing
                 ? op.playback.pause(
-                    snapshot: nil,
-                    scriptRate: op.scriptRate,
-                    ticket: ticket,
-                    expectedTrackIdentifier: op.expectedTrackIdentifier,
-                    expectedSampleRate: expectedRate,
-                    sampleRateMatchMode: op.sampleRateMatchMode,
-                    enforceAppleMusicWritePolicy: true
+                    snapshot: nil, scriptRate: op.scriptRate, ticket: ticket,
+                    expectedTrackIdentifier: op.expectedTrackIdentifier, expectedSampleRate: expectedRate,
+                    sampleRateMatchMode: op.sampleRateMatchMode, enforceAppleMusicWritePolicy: true
                 )
                 : op.playback.resume(id: id, rewind: phase == .restarting, ticket: ticket)
             self.completeDACCommand(event, op: op, phase: phase)
         }
     }
 
-    private func completeDACCommand(_ event: DACSwitchState.Event, op: DACSwitchOperation,
-                                    phase: DACSwitchState.Phase) {
+    private func completeDACCommand(_ event: DACSwitchState.Event, op: DACSwitchOperation, phase: DACSwitchState.Phase) {
         processQueue.async {
             guard self.dacSwitch === op, op.state.phase == phase else { return }
             self.advanceDACSwitch(op, event)
@@ -319,12 +300,10 @@ extension OutputDevices {
                 guard let self, let op else { return false }
                 return self.dacContextIsCurrent(op)
             },
-            assignWork: { [weak op] work in
-                op?.write = work
-            },
-            completion: { [weak self, weak op] applied in
+            assignWork: { [weak op] in op?.write = $0 },
+            completion: { [weak self, weak op] in
                 guard let self, let op else { return }
-                self.advanceDACSwitch(op, .written(applied))
+                self.advanceDACSwitch(op, .written($0))
             }
         )
     }
