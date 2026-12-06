@@ -121,6 +121,7 @@ extension OutputDevices {
                         onSkippedToDirectFallback: (() -> Void)? = nil,
                         recordResult: @escaping (Bool) -> Void) {
         guard dacTerminationCompletion == nil, dacSwitch == nil else { return }
+        cancelPendingDirectFormatWrite()
         if change.isApplied() {
             dacHistory.verifiedWrite(token)
             recordResult(true)
@@ -306,27 +307,24 @@ extension OutputDevices {
         }
     }
 
-    /// Some USB drivers acknowledge the write before publishing the new
-    /// stream format. Retry only readback, without blocking or writing twice.
-    private func applyDACFormat(_ op: DACSwitchOperation, readbackAttempt: Int = 0) {
-        let work = DispatchWorkItem { [weak self] in
-            let accepted = readbackAttempt > 0 || op.change.write()
-            let applied = accepted && op.change.isApplied()
-            self?.processQueue.async { [weak self] in
-                guard let self, self.dacSwitch === op, op.state.phase == .writing else { return }
-                if DACSwitchPolicy.shouldRetryReadback(accepted: accepted, applied: applied, attempt: readbackAttempt),
-                   self.dacContextIsCurrent(op) {
-                    self.applyDACFormat(op, readbackAttempt: readbackAttempt + 1)
-                } else {
-                    self.advanceDACSwitch(op, .written(applied))
-                }
+    private func applyDACFormat(_ op: DACSwitchOperation) {
+        performDeviceFormatWrite(
+            op.change,
+            isStillCurrent: { [weak self, weak op] in
+                guard let self, let op else { return false }
+                return self.dacSwitch === op && op.state.phase == .writing
+            },
+            canRetry: { [weak self, weak op] in
+                guard let self, let op else { return false }
+                return self.dacContextIsCurrent(op)
+            },
+            assignWork: { [weak op] work in
+                op?.write = work
+            },
+            completion: { [weak self, weak op] applied in
+                guard let self, let op else { return }
+                self.advanceDACSwitch(op, .written(applied))
             }
-        }
-        op.write = work
-        if readbackAttempt == 0 {
-            dacWriteQueue.async(execute: work)
-        } else {
-            dacWriteQueue.asyncAfter(deadline: .now() + DACSwitchPolicy.readbackInterval, execute: work)
-        }
+        )
     }
 }

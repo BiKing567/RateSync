@@ -13,19 +13,6 @@ import MediaRemoteAdapter
 extension OutputDevices {
     // MARK: - Multi-Player Arbitration & Stabilization
 
-    func recordPlayerTrackInfo(_ trackInfo: TrackInfo, bundleIdentifier: String?, recordedAt: Date = Date()) {
-        guard let bundleID = bundleIdentifier ?? trackInfo.payload.bundleIdentifier else { return }
-        let record = PlayerTrackRecord(
-            trackInfo: trackInfo,
-            bundleIdentifier: bundleID,
-            processID: trackInfo.payload.PID,
-            recordedAt: recordedAt
-        )
-        processQueue.async { [weak self] in
-            self?.latestPlayerRecords[bundleID] = record
-        }
-    }
-
     func handlePlayerPauseOrStop(_ trackInfo: TrackInfo, eventDate: Date?) {
         let newMediaTrack = MediaTrack(trackInfo: trackInfo)
         if consumesDACTrackEvent(newMediaTrack, player: Self.resolveBundleIdentifier(track: newMediaTrack),
@@ -42,23 +29,10 @@ extension OutputDevices {
             self.appleMusic.invalidatePlaybackStateCache()
             self.appleMusicSampleRateState = .notPlaying
             self.appleMusicSampleRateWaitStartedAt = nil
-            self.appleMusicSampleRateQueryID &+= 1
-            self.appleMusicResumeRetryWorkItem?.cancel()
-            self.appleMusicResumeRetryWorkItem = nil
-            self.appleMusicResumeCheckAttempts = 0
-            self.appleMusicRecoveryWorkItem?.cancel()
-            self.appleMusicRecoveryWorkItem = nil
-            self.appleMusicRecoveryAttempts = 0
+            self.cancelAppleMusicProbeTimersAndInvalidateQuery()
             let isConfirmed = self.hasConfirmedTrackFormat(for: newMediaTrack)
             if trackChanged || !isConfirmed {
-                self.appleMusicLastKnownCurrentTrackSampleRate = nil
-                self.appleMusicFormatEvidence = nil
-                self.appleMusicDecoderFormatEvidence = nil
-                self.appleMusicFallbackFormat = nil
-                self.appleMusicFallbackAttemptedForTrack = false
-                self.appleMusicAtmosProbeScheduledGeneration = nil
-                self.appleMusicAtmosProbeCompletedGeneration = nil
-                self.appleMusicAtmosProbeLastCompletedAt = nil
+                self.resetAppleMusicFormatEvidence(resetAtmosLatches: true)
             }
         } else {
             self.formatProbeBudget.setPaused(true)
@@ -119,16 +93,11 @@ extension OutputDevices {
                 self.confirmedPlayerFormats.removeValue(forKey: bundleID)
                 self.confirmedPlayerTrackIdentifiers.removeValue(forKey: bundleID)
                 if bundleID == PlayerProfile.appleMusic.bundleIdentifier {
-                    self.appleMusicRateBoundTrack = nil
-                    self.appleMusicLastKnownCurrentTrackSampleRate = nil
-                    self.appleMusicFormatEvidence = nil
-                    self.appleMusicDecoderFormatEvidence = nil
-                    self.appleMusicFallbackFormat = nil
-                    self.appleMusicFallbackAttemptedForTrack = false
-                    self.appleMusicMinimumLogDate = nil
-                    self.appleMusicAtmosProbeScheduledGeneration = nil
-                    self.appleMusicAtmosProbeCompletedGeneration = nil
-                    self.appleMusicAtmosProbeLastCompletedAt = nil
+                    self.resetAppleMusicFormatEvidence(
+                        clearRateBoundTrack: true,
+                        resetAtmosLatches: true,
+                        minimumLogDate: .some(nil)
+                    )
                 }
                 self.trackStartedAtByPlayer[bundleID] = receivedAt
                 self.lastTrackChangeDatesByPlayer[bundleID] = receivedAt.addingTimeInterval(-0.5)
@@ -248,6 +217,7 @@ extension OutputDevices {
         if let current = self.currentTrack,
            let currentBundleID = Self.resolveBundleIdentifier(track: current),
            !activeOutputPlayers.contains(currentBundleID) {
+            self.cancelPendingDirectFormatWrite()
             self.currentTrackGeneration &+= 1
             self.pendingCandidate = nil
         }
@@ -385,16 +355,11 @@ extension OutputDevices {
                             self.confirmedPlayerTrackIdentifiers.removeValue(forKey: player)
                         }
                         if player == PlayerProfile.appleMusic.bundleIdentifier {
-                            self.appleMusicRateBoundTrack = nil
-                            self.appleMusicLastKnownCurrentTrackSampleRate = nil
-                            self.appleMusicFormatEvidence = nil
-                            self.appleMusicDecoderFormatEvidence = nil
-                            self.appleMusicFallbackFormat = nil
-                            self.appleMusicFallbackAttemptedForTrack = false
-                            self.appleMusicMinimumLogDate = (identity.playerTrackID != nil && identity.sampleRate == nil) ? evaluatedAt : nil
-                            self.appleMusicAtmosProbeScheduledGeneration = nil
-                            self.appleMusicAtmosProbeCompletedGeneration = nil
-                            self.appleMusicAtmosProbeLastCompletedAt = nil
+                            self.resetAppleMusicFormatEvidence(
+                                clearRateBoundTrack: true,
+                                resetAtmosLatches: true,
+                                minimumLogDate: .some((identity.playerTrackID != nil && identity.sampleRate == nil) ? evaluatedAt : nil)
+                            )
                             self.clearLogStatsCache()
                         }
                         self.trackStartedAtByPlayer[player] = evaluatedAt
@@ -406,12 +371,7 @@ extension OutputDevices {
                               self.pendingFormatWriteCheck == nil,
                               self.confirmedPlayerFormats[player] == nil {
                         if player == PlayerProfile.appleMusic.bundleIdentifier && identity.sampleRate == nil {
-                            self.appleMusicFormatEvidence = nil
-                            self.appleMusicDecoderFormatEvidence = nil
-                            self.appleMusicFallbackFormat = nil
-                            self.appleMusicFallbackAttemptedForTrack = false
-                            self.appleMusicLastKnownCurrentTrackSampleRate = nil
-                            self.appleMusicMinimumLogDate = evaluatedAt
+                            self.resetAppleMusicFormatEvidence(minimumLogDate: .some(evaluatedAt))
                             self.clearLogStatsCache()
                         }
                         self.confirmedPlayerTrackIdentifiers[player] = trackID
@@ -435,12 +395,7 @@ extension OutputDevices {
                     self.latestPlayerRecords[player] = newRecord
                     if let trackID = identity.playerTrackID {
                         if player == PlayerProfile.appleMusic.bundleIdentifier && identity.sampleRate == nil {
-                            self.appleMusicFormatEvidence = nil
-                            self.appleMusicDecoderFormatEvidence = nil
-                            self.appleMusicFallbackFormat = nil
-                            self.appleMusicFallbackAttemptedForTrack = false
-                            self.appleMusicLastKnownCurrentTrackSampleRate = nil
-                            self.appleMusicMinimumLogDate = evaluatedAt
+                            self.resetAppleMusicFormatEvidence(minimumLogDate: .some(evaluatedAt))
                             self.clearLogStatsCache()
                         }
                         self.confirmedPlayerTrackIdentifiers[player] = trackID
@@ -467,6 +422,7 @@ extension OutputDevices {
             case .multiPlayerConflict(let targetRate, let isSupported):
                 self.arbitrationConfirmedSinglePlayer = nil
                 // Invalidate in-flight single track probes immediately
+                self.cancelPendingDirectFormatWrite()
                 self.currentTrackGeneration &+= 1
                 self.pendingCandidate = nil
 
@@ -709,6 +665,7 @@ extension OutputDevices {
 
     private func applyConfirmedMultiPlayerConflict(targetRate: Double, device: AudioDevice) {
         RateSyncLog.switching.info("[MultiPlayer] multiple players active, switching output to \(targetRate, privacy: .public) Hz")
+        self.cancelPendingDirectFormatWrite()
         self.currentTrackGeneration &+= 1
         self.pendingCandidate = nil
         let rateOk = device.setNominalSampleRate(targetRate)
@@ -722,9 +679,7 @@ extension OutputDevices {
             self.setMultiPlayerConflictActive(true)
             self.arbitrationTracker.markConflictActive()
             RateSyncLog.switching.info("[MultiPlayer] 48 kHz verified and applied to device '\(device.name, privacy: .public)'")
-            let readBackOutputBitDepth = device.streams(scope: .output)?.first?.physicalFormat
-                .map { Int($0.mBitsPerChannel) }
-                .flatMap { $0 > 0 ? $0 : nil }
+            let readBackOutputBitDepth = outputBitDepth(for: device)
             self.updateSampleRate(
                 targetRate,
                 bitDepth: readBackOutputBitDepth ?? self.previousBitDepth,
@@ -746,6 +701,7 @@ extension OutputDevices {
             return
         }
         RateSyncLog.switching.info("[MultiPlayer] re-evaluating single player format for \(bundleIdentifier, privacy: .public)")
+        self.cancelPendingDirectFormatWrite()
         self.currentTrackGeneration &+= 1
         self.pendingCandidate = nil
 
@@ -793,21 +749,11 @@ extension OutputDevices {
             self.currentTrackRequeryStartedAt = now
             let isConfirmed = trackSnapshot.map { self.hasConfirmedTrackFormat(for: $0) } ?? false
             if trackChanged || !isConfirmed {
-                self.appleMusicLastKnownCurrentTrackSampleRate = nil
-                self.appleMusicFormatEvidence = nil
-                self.appleMusicDecoderFormatEvidence = nil
-                self.appleMusicFallbackFormat = nil
-                self.appleMusicFallbackAttemptedForTrack = false
-                self.appleMusicAtmosProbeScheduledGeneration = nil
-                self.appleMusicAtmosProbeCompletedGeneration = nil
-                self.appleMusicAtmosProbeLastCompletedAt = nil
+                self.resetAppleMusicFormatEvidence(resetAtmosLatches: true)
             }
             self.renewTimer()
             if let track = trackSnapshot {
-                self.trackDeviceMatch.removeValue(forKey: track)
-                self.trackAndSample.removeValue(forKey: track)
-                self.trackAndBitDepth.removeValue(forKey: track)
-                self.trackLockedDeviceUID.removeValue(forKey: track)
+                self.clearTrackFormatCache(for: track)
                 self.switchLatestSampleRate(for: track, generation: self.currentTrackGeneration)
             }
         } else {
@@ -816,10 +762,7 @@ extension OutputDevices {
             self.currentTrackRequeryStartedAt = now
             self.renewTimer()
             if let track = trackSnapshot {
-                self.trackDeviceMatch.removeValue(forKey: track)
-                self.trackAndSample.removeValue(forKey: track)
-                self.trackAndBitDepth.removeValue(forKey: track)
-                self.trackLockedDeviceUID.removeValue(forKey: track)
+                self.clearTrackFormatCache(for: track)
                 if let confirmed = self.confirmedPlayerFormats[bundleIdentifier],
                    confirmed.track == track {
                     RateSyncLog.switching.info("[MultiPlayer] restoring preserved format \(confirmed.sampleRate, privacy: .public) Hz / \(confirmed.sourceBitDepth.map { "\($0)bit" } ?? "nil", privacy: .public) for \(bundleIdentifier, privacy: .public)")

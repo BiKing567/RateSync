@@ -75,6 +75,8 @@ class OutputDevices: ObservableObject {
     var confirmedPlayerTrackIdentifiers: [String: String] = [:]
     var appleMusicRateBoundTrack: (generation: UInt64, trackIdentifier: String?, sampleRate: Double)?
     var pendingFormatWriteCheck: (id: UUID, generation: UInt64, sampleRate: Double, bitDepth: Int?)?
+    var pendingDirectFormatWrite: (id: UUID, work: DispatchWorkItem)?
+    private var hasStarted = false
     let appleMusicAtmosProbeQueue = DispatchQueue(
         label: "com.biking.RateSync.apple-music-atmos-probe",
         qos: .userInitiated
@@ -233,8 +235,6 @@ class OutputDevices: ObservableObject {
     var trackStartedAtByPlayer = [String: Date]()
     var appleMusicFormatEvidence: CMPlayerStats?
     var appleMusicDecoderFormatEvidence: CMPlayerStats?
-    var appleMusicFallbackFormat: CMPlayerStats?
-    var appleMusicFallbackAttemptedForTrack = false
     /// Strict lower bound for accepting Apple Music logs after a track ID is newly
     /// discovered during pre-write verification, preventing pre-existing logs from
     /// being reused under the newly bound ID (even across recursive -1.5s retries).
@@ -246,19 +246,33 @@ class OutputDevices: ObservableObject {
     
     var timerCalls = 0
     
-    init(audioProcessMonitor: AudioProcessMonitoring = CoreAudioProcessMonitor()) {
+    init(
+        audioProcessMonitor: AudioProcessMonitoring = CoreAudioProcessMonitor(),
+        startImmediately: Bool = true
+    ) {
         self.audioProcessMonitor = audioProcessMonitor
         self.outputDevices = self.coreAudio.allOutputDevices
         self.defaultOutputDevice = self.coreAudio.defaultOutputDevice
+        self.activeDefaultOutputDevice = self.defaultOutputDevice
+        self.activeSelectedOutputDevice = self.selectedOutputDevice
+        self.isBitDepthDetectionEnabledOnProcessQueue = self.enableBitDepthDetection
+
+        if startImmediately {
+            start()
+        }
+    }
+
+    func start() {
+        guard !hasStarted else { return }
+        hasStarted = true
+
         // Order orphaned mute restoration before any track/route monitoring.
         dacPlayback.restorePending()
         // Restore the device the user picked in a previous session.
         // The UID is persisted but was never read back, so the selection
         // silently reverted to "Default Device" on every launch.
         self.restoreSelectedDevice()
-        self.activeDefaultOutputDevice = self.defaultOutputDevice
         self.activeSelectedOutputDevice = self.selectedOutputDevice
-        self.isBitDepthDetectionEnabledOnProcessQueue = self.enableBitDepthDetection
         self.getDeviceSampleRate()
 
         audioProcessMonitor.onProcessActivityChanged = { [weak self] in
@@ -407,7 +421,10 @@ class OutputDevices: ObservableObject {
         dacSettleDelayCancellable?.cancel()
         appleMusicResumeRetryWorkItem?.cancel()
         appleMusicRecoveryWorkItem?.cancel()
-        audioProcessMonitor.stopMonitoring()
+        pendingDirectFormatWrite?.work.cancel()
+        if hasStarted {
+            audioProcessMonitor.stopMonitoring()
+        }
         //timer.upstream.connect().cancel()
     }
     
@@ -497,8 +514,25 @@ class OutputDevices: ObservableObject {
         Self.resolveBundleIdentifier(track: currentTrack) == PlayerProfile.appleMusic.bundleIdentifier
     }
 
-    var shouldPrioritizeAppleMusic: Bool {
-        return false
+    func clearTrackFormatCache(for track: MediaTrack, includeDeviceMatch: Bool = true) {
+        trackAndSample.removeValue(forKey: track)
+        trackAndBitDepth.removeValue(forKey: track)
+        trackLockedDeviceUID.removeValue(forKey: track)
+        if includeDeviceMatch {
+            trackDeviceMatch.removeValue(forKey: track)
+        }
+    }
+
+    func clearAllTrackFormatCaches() {
+        trackAndSample.removeAll()
+        trackAndBitDepth.removeAll()
+        trackLockedDeviceUID.removeAll()
+        trackDeviceMatch.removeAll()
+    }
+
+    func cancelPendingDirectFormatWrite() {
+        pendingDirectFormatWrite?.work.cancel()
+        pendingDirectFormatWrite = nil
     }
 
     func isExpectedTrackCurrent(_ expectedTrack: MediaTrack?, generation: UInt64? = nil) -> Bool {
@@ -539,6 +573,7 @@ class OutputDevices: ObservableObject {
 
     func invalidatePendingFormatWrites(reason: String) {
         cancelRetryTimer()
+        cancelPendingDirectFormatWrite()
         currentTrackGeneration &+= 1
         pendingCandidate = nil
         pendingFormatWriteCheck = nil
@@ -657,7 +692,7 @@ class OutputDevices: ObservableObject {
         recursion: Bool = false,
         generation: UInt64? = nil
     ) {
-        guard dacSwitch == nil else { return }
+        guard dacSwitch == nil, pendingDirectFormatWrite == nil else { return }
         let requestGeneration = generation ?? currentTrackGeneration
         let requestTrack = expectedTrack ?? currentTrack
         // P1: stale-task guard. The switch task is queued on the serial processQueue
@@ -762,7 +797,7 @@ class OutputDevices: ObservableObject {
                     hasBitDepth: validDepth != nil,
                     now: now
                 )
-                self.applyAppleMusicPriorityOrMediaRemote(
+                self.applyMediaRemoteProbe(
                     sampleRate: validRate,
                     reportedBitDepth: validDepth,
                     expectedTrack: requestTrack,
@@ -873,10 +908,7 @@ class OutputDevices: ObservableObject {
             guard let self else { return }
             self.isBitDepthDetectionEnabledOnProcessQueue = isEnabled
             guard isEnabled, let track = self.currentTrack else { return }
-            self.trackAndSample.removeValue(forKey: track)
-            self.trackAndBitDepth.removeValue(forKey: track)
-            self.trackLockedDeviceUID.removeValue(forKey: track)
-            self.trackDeviceMatch.removeValue(forKey: track)
+            self.clearTrackFormatCache(for: track)
             self.resetNonAppleMusicProbeWindow()
             self.previousSampleRate = nil
             self.previousBitDepth = nil
@@ -959,6 +991,7 @@ class OutputDevices: ObservableObject {
         }
 
         if trackChanged {
+            cancelPendingDirectFormatWrite()
             currentTrackGeneration &+= 1
             appleMusic.invalidatePlaybackStateCache()
 
@@ -969,16 +1002,10 @@ class OutputDevices: ObservableObject {
             // dead weight that would otherwise accumulate one per distinct
             // track played for the lifetime of the process.
             if let currentTrack = currentTrack {
-                self.trackAndSample.removeValue(forKey: currentTrack)
-                self.trackAndBitDepth.removeValue(forKey: currentTrack)
-                self.trackLockedDeviceUID.removeValue(forKey: currentTrack)
-                self.trackDeviceMatch.removeValue(forKey: currentTrack)
+                self.clearTrackFormatCache(for: currentTrack)
             }
             if let previousTrack = previousTrack {
-                self.trackAndSample.removeValue(forKey: previousTrack)
-                self.trackAndBitDepth.removeValue(forKey: previousTrack)
-                self.trackLockedDeviceUID.removeValue(forKey: previousTrack)
-                self.trackDeviceMatch.removeValue(forKey: previousTrack)
+                self.clearTrackFormatCache(for: previousTrack)
             }
             // Decoder log entries are timestamped when the new track starts decoding,
             // which can be slightly before the MediaRemote event arrives. Use the event
@@ -1000,22 +1027,8 @@ class OutputDevices: ObservableObject {
             self.appleMusicSampleRateState = isAppleMusicSource ? .waiting : .inactive
             self.appleMusicSampleRateWaitStartedAt = isAppleMusicSource ? trackStartedAt : nil
             self.appleMusicSampleRateLastQueriedAt = nil
-            self.appleMusicSampleRateQueryID &+= 1
-            self.appleMusicLastKnownCurrentTrackSampleRate = nil
-            self.appleMusicAtmosProbeScheduledGeneration = nil
-            self.appleMusicAtmosProbeCompletedGeneration = nil
-            self.appleMusicAtmosProbeLastCompletedAt = nil
-            self.appleMusicResumeRetryWorkItem?.cancel()
-            self.appleMusicResumeRetryWorkItem = nil
-            self.appleMusicResumeCheckAttempts = 0
-            self.appleMusicRecoveryWorkItem?.cancel()
-            self.appleMusicRecoveryWorkItem = nil
-            self.appleMusicRecoveryAttempts = 0
-            self.appleMusicFormatEvidence = nil
-            self.appleMusicDecoderFormatEvidence = nil
-            self.appleMusicFallbackFormat = nil
-            self.appleMusicFallbackAttemptedForTrack = false
-            self.appleMusicMinimumLogDate = nil
+            self.cancelAppleMusicProbeTimersAndInvalidateQuery(resetAtmosLatches: true)
+            self.resetAppleMusicFormatEvidence(minimumLogDate: .some(nil))
             self.resetNonAppleMusicProbeWindow()
             self.clearLogStatsCache()
             self.pendingCandidate = nil
@@ -1029,15 +1042,10 @@ class OutputDevices: ObservableObject {
             self.appleMusic.invalidatePlaybackStateCache()
             let isPlaying = newTrack.payload.isPlaying
             if isPlaying == false {
+                self.cancelPendingDirectFormatWrite()
                 self.appleMusicSampleRateState = .notPlaying
                 self.appleMusicSampleRateWaitStartedAt = nil
-                self.appleMusicSampleRateQueryID &+= 1
-                self.appleMusicResumeRetryWorkItem?.cancel()
-                self.appleMusicResumeRetryWorkItem = nil
-                self.appleMusicResumeCheckAttempts = 0
-                self.appleMusicRecoveryWorkItem?.cancel()
-                self.appleMusicRecoveryWorkItem = nil
-                self.appleMusicRecoveryAttempts = 0
+                self.cancelAppleMusicProbeTimersAndInvalidateQuery()
                 self.currentTrackGeneration &+= 1
                 self.pendingCandidate = nil
                 return
@@ -1048,6 +1056,7 @@ class OutputDevices: ObservableObject {
                 self.appleMusicResumeCheckAttempts = 0
                 if wasNotPlaying || hasResumedFromPause {
                     let resumedAt = eventDate ?? Date()
+                    self.cancelPendingDirectFormatWrite()
                     self.currentTrackGeneration &+= 1
                     self.appleMusicSampleRateQueryID &+= 1
                     self.currentTrackStartedAt = resumedAt
@@ -1058,10 +1067,7 @@ class OutputDevices: ObservableObject {
                     self.appleMusicAtmosProbeCompletedGeneration = nil
                     self.appleMusicAtmosProbeLastCompletedAt = nil
                     if let currentTrack = self.currentTrack {
-                        self.trackAndSample.removeValue(forKey: currentTrack)
-                        self.trackAndBitDepth.removeValue(forKey: currentTrack)
-                        self.trackLockedDeviceUID.removeValue(forKey: currentTrack)
-                        self.trackDeviceMatch.removeValue(forKey: currentTrack)
+                        self.clearTrackFormatCache(for: currentTrack)
                     }
                     self.pendingCandidate = nil
                     self.renewTimer()
@@ -1082,6 +1088,7 @@ class OutputDevices: ObservableObject {
             }
         } else {
             if newTrack.payload.isPlaying == false {
+                self.cancelPendingDirectFormatWrite()
                 self.formatProbeBudget.setPaused(true)
                 self.currentTrackGeneration &+= 1
                 self.pendingCandidate = nil
@@ -1108,6 +1115,7 @@ class OutputDevices: ObservableObject {
 
     func resumeFormatProbing(at resumedAt: Date) {
         guard let track = currentTrack else { return }
+        cancelPendingDirectFormatWrite()
         currentTrackGeneration &+= 1
         resetNonAppleMusicProbeWindow()
         currentTrackStartedAt = resumedAt
@@ -1119,10 +1127,7 @@ class OutputDevices: ObservableObject {
             confirmedPlayerFormats.removeValue(forKey: bundleID)
         }
         clearLogStatsCache()
-        trackDeviceMatch.removeValue(forKey: track)
-        trackAndSample.removeValue(forKey: track)
-        trackAndBitDepth.removeValue(forKey: track)
-        trackLockedDeviceUID.removeValue(forKey: track)
+        clearTrackFormatCache(for: track)
         pendingCandidate = nil
         renewTimer()
     }
@@ -1145,38 +1150,21 @@ class OutputDevices: ObservableObject {
             return
         }
         cancelDACSwitch()
+        cancelPendingDirectFormatWrite()
         self.currentTrackGeneration &+= 1
         self.appleMusic.invalidatePlaybackStateCache()
         self.appleMusicSampleRateState = .inactive
         self.appleMusicSampleRateWaitStartedAt = nil
         self.appleMusicSampleRateLastQueriedAt = nil
-        self.appleMusicSampleRateQueryID &+= 1
-        self.appleMusicLastKnownCurrentTrackSampleRate = nil
-        self.appleMusicAtmosProbeScheduledGeneration = nil
-        self.appleMusicAtmosProbeCompletedGeneration = nil
-        self.appleMusicAtmosProbeLastCompletedAt = nil
-        self.appleMusicResumeRetryWorkItem?.cancel()
-        self.appleMusicResumeRetryWorkItem = nil
-        self.appleMusicResumeCheckAttempts = 0
-        self.appleMusicRecoveryWorkItem?.cancel()
-        self.appleMusicRecoveryWorkItem = nil
-        self.appleMusicRecoveryAttempts = 0
+        self.cancelAppleMusicProbeTimersAndInvalidateQuery(resetAtmosLatches: true)
         self.pendingNowPlayingClear?.cancel()
         self.pendingNowPlayingClear = nil
         self.currentTrack = nil
         self.previousTrack = nil
-        self.trackAndSample.removeAll()
-        self.trackAndBitDepth.removeAll()
-        self.trackLockedDeviceUID.removeAll()
-        self.trackDeviceMatch.removeAll()
+        self.clearAllTrackFormatCaches()
         self.clearLogStatsCache()
-        self.appleMusicFormatEvidence = nil
-        self.appleMusicDecoderFormatEvidence = nil
-        self.appleMusicFallbackFormat = nil
-        self.appleMusicFallbackAttemptedForTrack = false
-        self.appleMusicMinimumLogDate = nil
+        self.resetAppleMusicFormatEvidence(clearRateBoundTrack: true, minimumLogDate: .some(nil))
         self.confirmedPlayerTrackIdentifiers.removeAll()
-        self.appleMusicRateBoundTrack = nil
         self.resetNonAppleMusicProbeWindow()
         self.currentTrackStartedAt = nil
         self.currentTrackRequeryStartedAt = nil

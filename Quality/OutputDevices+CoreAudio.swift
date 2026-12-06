@@ -36,6 +36,7 @@ extension OutputDevices {
             }
             self.refreshCurrentOutputFormat()
             self.cancelRetryTimer()
+            self.cancelPendingDirectFormatWrite()
             self.currentTrackGeneration &+= 1
             self.pendingCandidate = nil
             self.pendingFormatWriteCheck = nil
@@ -190,10 +191,7 @@ extension OutputDevices {
         let sampleRate = first.sampleRate
         if !applySucceeded {
             if let currentTrack = currentTrack {
-                self.trackDeviceMatch.removeValue(forKey: currentTrack)
-                self.trackAndSample.removeValue(forKey: currentTrack)
-                self.trackAndBitDepth.removeValue(forKey: currentTrack)
-                self.trackLockedDeviceUID.removeValue(forKey: currentTrack)
+                self.clearTrackFormatCache(for: currentTrack)
             }
             let streams = defaultDevice.streams(scope: .output)
             let currentStreamFormat = streams?.first?.physicalFormat
@@ -268,6 +266,44 @@ extension OutputDevices {
         }
         if runUserScript {
             UserScriptRunner.run(sampleRate: sampleRate, bitDepth: bitDepth)
+        }
+    }
+
+    /// Some USB drivers acknowledge the write before publishing the new
+    /// stream format. Retry only readback, without blocking or writing twice.
+    func performDeviceFormatWrite(
+        _ change: DeviceFormatChange,
+        readbackAttempt: Int = 0,
+        isStillCurrent: @escaping () -> Bool,
+        canRetry: @escaping () -> Bool = { true },
+        assignWork: @escaping (DispatchWorkItem) -> Void,
+        completion: @escaping (Bool) -> Void
+    ) {
+        let work = DispatchWorkItem { [weak self] in
+            let accepted = readbackAttempt > 0 || change.write()
+            let applied = accepted && change.isApplied()
+            self?.processQueue.async { [weak self] in
+                guard let self, isStillCurrent() else { return }
+                if DACSwitchPolicy.shouldRetryReadback(accepted: accepted, applied: applied, attempt: readbackAttempt),
+                   canRetry() {
+                    self.performDeviceFormatWrite(
+                        change,
+                        readbackAttempt: readbackAttempt + 1,
+                        isStillCurrent: isStillCurrent,
+                        canRetry: canRetry,
+                        assignWork: assignWork,
+                        completion: completion
+                    )
+                } else {
+                    completion(applied)
+                }
+            }
+        }
+        assignWork(work)
+        if readbackAttempt == 0 {
+            dacWriteQueue.async(execute: work)
+        } else {
+            dacWriteQueue.asyncAfter(deadline: .now() + DACSwitchPolicy.readbackInterval, execute: work)
         }
     }
 

@@ -342,9 +342,7 @@ extension OutputDevices {
         // normal stability gate can confirm and apply the corrected rate.
         if let cachedSampleRate = trackAndSample[expectedTrack],
            cachedSampleRate != effectiveRate {
-            trackAndSample.removeValue(forKey: expectedTrack)
-            trackAndBitDepth.removeValue(forKey: expectedTrack)
-            trackLockedDeviceUID.removeValue(forKey: expectedTrack)
+            clearTrackFormatCache(for: expectedTrack, includeDeviceMatch: false)
             pendingCandidate = nil
             RateSyncLog.switching.info(
                 "[AM CurrentTrackRate] replacing stale same-track rate \(cachedSampleRate, privacy: .public) with \(effectiveRate, privacy: .public)"
@@ -402,7 +400,6 @@ extension OutputDevices {
         let atmosProbeStatus = appleMusicAtmosProbeCompletedGeneration == generation ? "complete" : "pending"
         let bitDepthEvidence = AppleMusicFormatPolicy.bitDepthEvidence(
             formatEvidence: appleMusicFormatEvidence,
-            fallbackEvidence: appleMusicFallbackFormat,
             decoderEvidence: appleMusicDecoderFormatEvidence,
             targetSampleRate: effectiveRate,
             expectedTrackID: expectedTrack.id,
@@ -460,7 +457,6 @@ extension OutputDevices {
         recursion: Bool
     ) {
         guard isExpectedTrackCurrent(expectedTrack, generation: generation) else { return }
-        appleMusicFallbackAttemptedForTrack = true
         runLogChain(expectedTrack: expectedTrack, generation: generation, recursion: recursion)
         scheduleAppleMusicRecoveryProbeIfNeeded(expectedTrack: expectedTrack, generation: generation)
     }
@@ -488,7 +484,6 @@ extension OutputDevices {
 
             RateSyncLog.switching.info("[AM RecoveryProbe] attempting to recover primary AppleScript source (attempt \(attempts, privacy: .public))")
             self.appleMusicSampleRateState = .waiting
-            self.appleMusicFallbackAttemptedForTrack = false
             self.appleMusicSampleRateWaitStartedAt = Date()
             self.resolveAppleMusicCurrentTrackSampleRate(
                 expectedTrack: expectedTrack,
@@ -716,6 +711,47 @@ extension OutputDevices {
         }
     }
 
+    func cancelAppleMusicProbeTimersAndInvalidateQuery(resetAtmosLatches: Bool = false) {
+        appleMusicSampleRateQueryID &+= 1
+        appleMusicResumeRetryWorkItem?.cancel()
+        appleMusicResumeRetryWorkItem = nil
+        appleMusicResumeCheckAttempts = 0
+        appleMusicRecoveryWorkItem?.cancel()
+        appleMusicRecoveryWorkItem = nil
+        appleMusicRecoveryAttempts = 0
+        if resetAtmosLatches {
+            resetAppleMusicAtmosProbeLatches()
+        }
+    }
+
+    func resetAppleMusicAtmosProbeLatches() {
+        appleMusicAtmosProbeScheduledGeneration = nil
+        appleMusicAtmosProbeCompletedGeneration = nil
+        appleMusicAtmosProbeLastCompletedAt = nil
+    }
+
+    func resetAppleMusicFormatEvidence(
+        clearRateBoundTrack: Bool = false,
+        clearDecoderEvidence: Bool = true,
+        resetAtmosLatches: Bool = false,
+        minimumLogDate: Date?? = nil
+    ) {
+        if clearRateBoundTrack {
+            appleMusicRateBoundTrack = nil
+        }
+        appleMusicLastKnownCurrentTrackSampleRate = nil
+        appleMusicFormatEvidence = nil
+        if clearDecoderEvidence {
+            appleMusicDecoderFormatEvidence = nil
+        }
+        if let minimumLogDate {
+            appleMusicMinimumLogDate = minimumLogDate
+        }
+        if resetAtmosLatches {
+            resetAppleMusicAtmosProbeLatches()
+        }
+    }
+
     func handleDiscoveredAppleMusicTrackIdentifier(_ trackID: String, expectedTrack: MediaTrack?) {
         let appleMusicBundleID = PlayerProfile.appleMusic.bundleIdentifier
         let now = Date()
@@ -735,10 +771,7 @@ extension OutputDevices {
         confirmedPlayerTrackIdentifiers[appleMusicBundleID] = trackID
         confirmedPlayerFormats.removeValue(forKey: appleMusicBundleID)
         if let track = expectedTrack ?? currentTrack {
-            trackAndSample.removeValue(forKey: track)
-            trackAndBitDepth.removeValue(forKey: track)
-            trackLockedDeviceUID.removeValue(forKey: track)
-            trackDeviceMatch.removeValue(forKey: track)
+            clearTrackFormatCache(for: track)
         }
         appleMusic.invalidatePlaybackStateCache()
         let keepAttributedFormatEvidence = appleMusicFormatEvidence.map {
@@ -758,13 +791,12 @@ extension OutputDevices {
                 "[AM TrackID] discovered trackID=\(trackID, privacy: .public) matching attributed format log (\(evidence.sampleRate, privacy: .public) Hz); preserving evidence"
             )
         } else {
-            appleMusicRateBoundTrack = nil
-            appleMusicLastKnownCurrentTrackSampleRate = nil
-            appleMusicFormatEvidence = nil
-            appleMusicDecoderFormatEvidence = keepAttributedDecoderEvidence ? appleMusicDecoderFormatEvidence : nil
-            appleMusicFallbackFormat = nil
-            appleMusicFallbackAttemptedForTrack = false
-            appleMusicMinimumLogDate = now
+            cancelAppleMusicProbeTimersAndInvalidateQuery(resetAtmosLatches: true)
+            resetAppleMusicFormatEvidence(
+                clearRateBoundTrack: true,
+                clearDecoderEvidence: !keepAttributedDecoderEvidence,
+                minimumLogDate: .some(now)
+            )
             currentTrackStartedAt = now
             currentTrackRequeryStartedAt = now
             lastTrackChangeDate = now
@@ -773,16 +805,6 @@ extension OutputDevices {
             appleMusicSampleRateState = .waiting
             appleMusicSampleRateWaitStartedAt = now
             appleMusicSampleRateLastQueriedAt = nil
-            appleMusicSampleRateQueryID &+= 1
-            appleMusicAtmosProbeScheduledGeneration = nil
-            appleMusicAtmosProbeCompletedGeneration = nil
-            appleMusicAtmosProbeLastCompletedAt = nil
-            appleMusicResumeRetryWorkItem?.cancel()
-            appleMusicResumeRetryWorkItem = nil
-            appleMusicResumeCheckAttempts = 0
-            appleMusicRecoveryWorkItem?.cancel()
-            appleMusicRecoveryWorkItem = nil
-            appleMusicRecoveryAttempts = 0
             clearLogStatsCache()
 
             RateSyncLog.switching.info(
