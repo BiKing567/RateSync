@@ -494,10 +494,15 @@ extension OutputDevices {
         let isProcessTapConflictProbeEnabled = isProcessTapConflictProbeEnabledOnProcessQueue
         let deviceUID = device.uid ?? ""
 
-        func confirm(_ players: [String: Set<pid_t>], keeping recentAnswers: [String: TimeInterval]) {
+        func confirm(
+            _ players: [String: Set<pid_t>],
+            keeping recentAnswers: [String: TimeInterval],
+            keepingProbeDerived: Set<String> = []
+        ) {
             let group = DispatchGroup()
             let lock = NSLock()
             var playingAnswers = recentAnswers
+            var probeDerivedPlayers = keepingProbeDerived.intersection(recentAnswers.keys)
             for (bundleID, pids) in players {
                 group.enter()
                 playerPlaybackResolver.resolvePlaybackStatus(
@@ -506,7 +511,10 @@ extension OutputDevices {
                 ) { [weak self] status in
                     let answeredAt = ProcessInfo.processInfo.systemUptime
                     if status == .playing {
-                        lock.withLock { playingAnswers[bundleID] = answeredAt }
+                        lock.withLock {
+                            playingAnswers[bundleID] = answeredAt
+                            probeDerivedPlayers.remove(bundleID)
+                        }
                         group.leave()
                         return
                     }
@@ -529,7 +537,10 @@ extension OutputDevices {
                         reading: reading,
                         nowUptime: probeNowUptime
                     ) {
-                        lock.withLock { playingAnswers[bundleID] = confirmedUptime }
+                        lock.withLock {
+                            playingAnswers[bundleID] = confirmedUptime
+                            probeDerivedPlayers.insert(bundleID)
+                        }
                         group.leave()
                         return
                     }
@@ -540,16 +551,18 @@ extension OutputDevices {
                         activeProcessIDs: pids,
                         mode: .quickConfirmation
                     ) { [weak self] verdict in
-                        if verdict == .sustainedAudible {
-                            let lookupNowUptime = ProcessInfo.processInfo.systemUptime
-                            let refreshedReading = self?.signalProbe.cachedReading(
-                                for: bundleID,
-                                deviceID: deviceID,
-                                activeProcessIDs: pids,
-                                nowUptime: lookupNowUptime
-                            )
-                            let observedUptime = refreshedReading?.observedUptime ?? ProcessInfo.processInfo.systemUptime
-                            lock.withLock { playingAnswers[bundleID] = observedUptime }
+                        if verdict == .sustainedAudible,
+                           let refreshedReading = self?.signalProbe.cachedReading(
+                               for: bundleID,
+                               deviceID: deviceID,
+                               activeProcessIDs: pids,
+                               nowUptime: ProcessInfo.processInfo.systemUptime
+                           ),
+                           refreshedReading.verdict == .sustainedAudible {
+                            lock.withLock {
+                                playingAnswers[bundleID] = refreshedReading.observedUptime
+                                probeDerivedPlayers.insert(bundleID)
+                            }
                         }
                         group.leave()
                     }
@@ -572,13 +585,27 @@ extension OutputDevices {
                     return
                 }
 
+                if !self.isProcessTapConflictProbeEnabledOnProcessQueue && !probeDerivedPlayers.isEmpty {
+                    for player in probeDerivedPlayers {
+                        playingAnswers.removeValue(forKey: player)
+                    }
+                    if playingAnswers.count < 2 {
+                        self.evaluateMultiPlayerActivity()
+                        return
+                    }
+                }
+
                 let now = ProcessInfo.processInfo.systemUptime
                 guard now <= deadline else { return }
                 let fresh = playingAnswers.filter { now - $0.value <= maxAnswerAge }
                 if fresh.count >= 2 {
                     self.applyConfirmedMultiPlayerConflict(targetRate: targetRate, device: liveDevice)
                 } else if recentAnswers.isEmpty, !fresh.isEmpty, playingAnswers.count >= 2 {
-                    confirm(candidates.filter { playingAnswers[$0.key] != nil && fresh[$0.key] == nil }, keeping: fresh)
+                    confirm(
+                        candidates.filter { playingAnswers[$0.key] != nil && fresh[$0.key] == nil },
+                        keeping: fresh,
+                        keepingProbeDerived: probeDerivedPlayers
+                    )
                 } else {
                     RateSyncLog.switching.info("[MultiPlayer] fewer than two fresh playing answers; keeping current format")
                 }
