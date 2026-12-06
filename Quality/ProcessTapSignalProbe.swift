@@ -11,17 +11,21 @@ import Synchronization
 /// player process is actually emitting sustained audible PCM on the controlled
 /// output device when higher-level playback status is `.unknown`.
 final class ProcessTapSignalProbe: SignalActivityProbing {
+    static let maxConcurrentProbes = 2
     static let normalVerdictTTL: TimeInterval = SignalProbeCacheStore.normalVerdictTTL
     static let emptyMatchCooldown: TimeInterval = SignalProbeCacheStore.emptyMatchCooldown
     static let baseTapFailureCooldown: TimeInterval = SignalProbeCacheStore.baseTapFailureCooldown
     static let maxTapFailureCooldown: TimeInterval = SignalProbeCacheStore.maxTapFailureCooldown
     static let probeWindowDuration: TimeInterval = 2.5
     static let sustainedRunMinimum: TimeInterval = 1.5
+    static let quickConfirmationWindowDuration: TimeInterval = 0.50
+    static let quickConfirmationRunMinimum: TimeInterval = 0.20
     static let defaultStreamIndex: UInt = 0
 
     private final class ActiveProbe {
         let id = UUID()
         let key: SignalProbeKey
+        let mode: SignalProbeMode
         let processObjectIDs: [AudioObjectID]
         let token: SignalProbeInvalidationToken
         let session: ProcessTapSession
@@ -32,19 +36,22 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         var completions: [(SignalProbeVerdict) -> Void]
 
         init(
-            key: SignalProbeKey, processObjectIDs: [AudioObjectID], token: SignalProbeInvalidationToken,
+            key: SignalProbeKey, mode: SignalProbeMode,
+            processObjectIDs: [AudioObjectID], token: SignalProbeInvalidationToken,
             session: ProcessTapSession, timer: DispatchSourceTimer,
             startUptime: TimeInterval, deadlineUptime: TimeInterval,
+            minimumRun: TimeInterval,
             completions: [(SignalProbeVerdict) -> Void]
         ) {
             self.key = key
+            self.mode = mode
             self.processObjectIDs = processObjectIDs
             self.token = token
             self.session = session
             self.timer = timer
             self.previousUptime = startUptime
             self.deadlineUptime = deadlineUptime
-            self.signal = SustainedSignal(sampleRate: session.sampleRate, minimumRun: ProcessTapSignalProbe.sustainedRunMinimum)
+            self.signal = SustainedSignal(sampleRate: session.sampleRate, minimumRun: minimumRun)
             self.completions = completions
         }
     }
@@ -54,17 +61,17 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
     private var cacheStore = SignalProbeCacheStore()
 
     // Strictly confined to `probeQueue` (except `deinit` after all references drop).
-    private var activeProbe: ActiveProbe?
+    private var activeProbes: [SignalProbeKey: ActiveProbe] = [:]
     private var pendingQueue = SignalProbePendingQueue()
 
     init() {}
 
     deinit {
-        if let probe = activeProbe {
+        for probe in activeProbes.values {
             probe.timer.cancel()
             probe.session.stop()
-            activeProbe = nil
         }
+        activeProbes.removeAll()
         pendingQueue.removeAll()
     }
 
@@ -72,10 +79,10 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         for bundleIdentifier: String,
         deviceID: AudioObjectID,
         activeProcessIDs: Set<pid_t>,
-        now: Date
+        nowUptime: TimeInterval
     ) -> SignalProbeReading? {
         let key = SignalProbeKey(bundleIdentifier: bundleIdentifier, deviceID: deviceID, activeProcessIDs: activeProcessIDs)
-        return stateLock.withLock { cacheStore.cachedReading(for: key, now: now) }
+        return stateLock.withLock { cacheStore.cachedReading(for: key, nowUptime: nowUptime) }
     }
 
     func probeIfNeeded(
@@ -83,12 +90,19 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         deviceID: AudioObjectID,
         deviceUID: String,
         activeProcessIDs: Set<pid_t>,
+        mode: SignalProbeMode,
         completion: @escaping (SignalProbeVerdict) -> Void
     ) {
         let key = SignalProbeKey(bundleIdentifier: bundleIdentifier, deviceID: deviceID, activeProcessIDs: activeProcessIDs)
-        let token = stateLock.withLock { cacheStore.captureToken(for: key) }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let (token, precheckCached) = stateLock.withLock {
+            (
+                cacheStore.captureToken(for: key),
+                cacheStore.cachedReading(for: key, nowUptime: nowUptime, mode: mode)
+            )
+        }
 
-        if let cached = cachedReading(for: bundleIdentifier, deviceID: deviceID, activeProcessIDs: activeProcessIDs, now: Date()) {
+        if let cached = precheckCached {
             probeQueue.async { [weak self] in
                 guard let self, self.isTokenCurrent(token, for: key) else {
                     completion(.unknown)
@@ -101,26 +115,42 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
 
         probeQueue.async { [weak self] in
             guard let self else { completion(.unknown); return }
-            let now = Date()
-            if let cached = self.cachedReading(for: bundleIdentifier, deviceID: deviceID, activeProcessIDs: activeProcessIDs, now: now) {
-                completion(cached.verdict)
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            if let cached = self.stateLock.withLock({
+                self.cacheStore.cachedReading(for: key, nowUptime: nowUptime, mode: mode)
+            }) {
+                let verdict = self.isTokenCurrent(token, for: key) ? cached.verdict : .unknown
+                completion(verdict)
                 return
             }
             guard self.isTokenCurrent(token, for: key) else { completion(.unknown); return }
 
-            if let existing = self.activeProbe, !self.isTokenCurrent(existing.token, for: existing.key) {
-                self.finishActiveProbe(verdict: .unknown, cacheResult: false)
+            self.pruneInvalidatedActiveProbes()
+            self.startNextQueuedProbe()
+
+            if let existing = self.activeProbes[key] {
+                existing.completions.append(completion)
+                return
             }
-            if let existing = self.activeProbe {
-                if existing.key == key {
-                    existing.completions.append(completion)
-                } else {
-                    self.pendingQueue.enqueueOrCoalesce(key: key, deviceUID: deviceUID, token: token, completion: completion)
-                }
+            if self.activeProbes.count >= Self.maxConcurrentProbes {
+                self.pendingQueue.enqueueOrCoalesce(
+                    key: key,
+                    deviceUID: deviceUID,
+                    token: token,
+                    mode: mode,
+                    completion: completion
+                )
                 return
             }
 
-            self.startProbe(key: key, deviceUID: deviceUID, token: token, completions: [completion], now: now)
+            self.startProbe(
+                key: key,
+                deviceUID: deviceUID,
+                token: token,
+                mode: mode,
+                completions: [completion],
+                nowUptime: nowUptime
+            )
         }
     }
 
@@ -130,9 +160,11 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
             guard let self else { return }
             let cancelledQueued = self.pendingQueue.removeMatching(deviceID: deviceID)
             for completion in cancelledQueued { completion(.unknown) }
-            if let probe = self.activeProbe, deviceID == nil || probe.key.deviceID == deviceID {
-                self.finishActiveProbe(verdict: .unknown, cacheResult: false)
+            let matchingKeys = self.activeProbes.keys.filter { deviceID == nil || $0.deviceID == deviceID }
+            for key in matchingKeys {
+                self.finishActiveProbe(forKey: key, verdict: .unknown, cacheResult: false, startQueued: false)
             }
+            self.startNextQueuedProbe()
         }
     }
 
@@ -142,29 +174,43 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
             guard let self else { return }
             let cancelledQueued = self.pendingQueue.removeMatching(bundleIdentifier: bundleIdentifier, deviceID: deviceID)
             for completion in cancelledQueued { completion(.unknown) }
-            if let probe = self.activeProbe,
-               probe.key.bundleIdentifier == bundleIdentifier,
-               deviceID == nil || probe.key.deviceID == deviceID {
-                self.finishActiveProbe(verdict: .unknown, cacheResult: false)
+            let matchingKeys = self.activeProbes.keys.filter {
+                $0.bundleIdentifier == bundleIdentifier && (deviceID == nil || $0.deviceID == deviceID)
             }
+            for key in matchingKeys {
+                self.finishActiveProbe(forKey: key, verdict: .unknown, cacheResult: false, startQueued: false)
+            }
+            self.startNextQueuedProbe()
         }
     }
 
     // MARK: - Probe Lifecycle (probeQueue)
 
+    private func pruneInvalidatedActiveProbes() {
+        let staleKeys = activeProbes.compactMap { key, probe in
+            isTokenCurrent(probe.token, for: probe.key) ? nil : key
+        }
+        for key in staleKeys {
+            finishActiveProbe(forKey: key, verdict: .unknown, cacheResult: false, startQueued: false)
+        }
+    }
+
     private func startProbe(
         key: SignalProbeKey,
         deviceUID: String,
         token: SignalProbeInvalidationToken,
+        mode: SignalProbeMode,
         completions: [(SignalProbeVerdict) -> Void],
-        now: Date
+        nowUptime: TimeInterval
     ) {
         let failUnknown: (Bool) -> Void = { shouldCache in
             if shouldCache {
                 _ = self.stateLock.withLock {
                     self.cacheStore.recordVerdict(
                         .unknown, for: key, token: token,
-                        ttlOverride: SignalProbeCacheStore.emptyMatchCooldown, now: now
+                        ttlOverride: SignalProbeCacheStore.emptyMatchCooldown,
+                        isCooldown: true,
+                        nowUptime: nowUptime
                     )
                 }
             }
@@ -197,7 +243,7 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         do {
             session = try ProcessTapSession(processObjectIDs: processObjectIDs, deviceUID: deviceUID, streamIndex: Self.defaultStreamIndex)
         } catch {
-            stateLock.withLock { cacheStore.recordTapFailure(now: now) }
+            stateLock.withLock { cacheStore.recordTapFailure(nowUptime: nowUptime) }
             RateSyncLog.switching.error("[ProcessTapProbe] failed to create tap for \(key.bundleIdentifier, privacy: .public) on device \(key.deviceID): \(error.localizedDescription, privacy: .public)")
             for completion in completions { completion(.unknown) }
             return
@@ -206,29 +252,45 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
         stateLock.withLock { cacheStore.clearTapFailure() }
         _ = session.takeReading()
 
+        let windowDuration: TimeInterval
+        let minimumRun: TimeInterval
+        switch mode {
+        case .sustained:
+            windowDuration = Self.probeWindowDuration
+            minimumRun = Self.sustainedRunMinimum
+        case .quickConfirmation:
+            windowDuration = Self.quickConfirmationWindowDuration
+            minimumRun = Self.quickConfirmationRunMinimum
+        }
+
         let startUptime = ProcessInfo.processInfo.systemUptime
         let timer = DispatchSource.makeTimerSource(queue: probeQueue)
         let probe = ActiveProbe(
-            key: key, processObjectIDs: processObjectIDs, token: token, session: session,
-            timer: timer, startUptime: startUptime, deadlineUptime: startUptime + Self.probeWindowDuration,
-            completions: completions
+            key: key, mode: mode, processObjectIDs: processObjectIDs, token: token, session: session,
+            timer: timer, startUptime: startUptime, deadlineUptime: startUptime + windowDuration,
+            minimumRun: minimumRun, completions: completions
         )
         let probeID = probe.id
-        activeProbe = probe
+        activeProbes[key] = probe
         timer.schedule(deadline: .now() + SustainedSignal.windowLength, repeating: SustainedSignal.windowLength)
-        timer.setEventHandler { [weak self] in self?.handleProbeTick(probeID: probeID) }
+        timer.setEventHandler { [weak self] in self?.handleProbeTick(forKey: key, probeID: probeID) }
         timer.resume()
     }
 
     private func startNextQueuedProbe() {
-        while activeProbe == nil, let next = pendingQueue.popFirst() {
-            let now = Date()
-            if let cached = cachedReading(
-                for: next.key.bundleIdentifier,
-                deviceID: next.key.deviceID,
-                activeProcessIDs: next.key.activeProcessIDs,
-                now: now
-            ) {
+        while activeProbes.count < Self.maxConcurrentProbes, let next = pendingQueue.popFirst() {
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            if let existing = activeProbes[next.key] {
+                if isTokenCurrent(next.token, for: next.key), isTokenCurrent(existing.token, for: existing.key) {
+                    existing.completions.append(contentsOf: next.completions)
+                } else {
+                    for completion in next.completions { completion(.unknown) }
+                }
+                continue
+            }
+            if let cached = stateLock.withLock({
+                cacheStore.cachedReading(for: next.key, nowUptime: nowUptime, mode: next.mode)
+            }) {
                 let verdict = isTokenCurrent(next.token, for: next.key) ? cached.verdict : .unknown
                 for completion in next.completions { completion(verdict) }
                 continue
@@ -237,14 +299,21 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
                 for completion in next.completions { completion(.unknown) }
                 continue
             }
-            startProbe(key: next.key, deviceUID: next.deviceUID, token: next.token, completions: next.completions, now: now)
+            startProbe(
+                key: next.key,
+                deviceUID: next.deviceUID,
+                token: next.token,
+                mode: next.mode,
+                completions: next.completions,
+                nowUptime: nowUptime
+            )
         }
     }
 
-    private func handleProbeTick(probeID: UUID) {
-        guard let probe = activeProbe, probe.id == probeID else { return }
+    private func handleProbeTick(forKey key: SignalProbeKey, probeID: UUID) {
+        guard let probe = activeProbes[key], probe.id == probeID else { return }
         guard isTokenCurrent(probe.token, for: probe.key) else {
-            finishActiveProbe(verdict: .unknown, cacheResult: false)
+            finishActiveProbe(forKey: key, verdict: .unknown, cacheResult: false)
             return
         }
 
@@ -254,42 +323,49 @@ final class ProcessTapSignalProbe: SignalActivityProbing {
 
         guard let reading = probe.session.takeReading() else {
             RateSyncLog.switching.info("[ProcessTapProbe] tap format changed or stopped for \(probe.key.bundleIdentifier, privacy: .public), invalidating probe")
-            finishActiveProbe(verdict: .unknown, cacheResult: false)
+            finishActiveProbe(forKey: key, verdict: .unknown, cacheResult: false)
             return
         }
 
         guard Self.resolveProcessObjectIDs(for: probe.key.activeProcessIDs, on: probe.key.deviceID) == probe.processObjectIDs else {
             RateSyncLog.switching.info("[ProcessTapProbe] process route changed mid-probe for \(probe.key.bundleIdentifier, privacy: .public)")
-            finishActiveProbe(verdict: .unknown, cacheResult: false)
+            finishActiveProbe(forKey: key, verdict: .unknown, cacheResult: false)
             return
         }
 
         _ = probe.signal.observe(SignalWindow(observedFrames: reading.observedFrames, audibleFrames: reading.audibleFrames, elapsed: elapsed))
         if probe.signal.isSustained {
             RateSyncLog.switching.info("[ProcessTapProbe] sustained audible signal detected for \(probe.key.bundleIdentifier, privacy: .public) on device \(probe.key.deviceID)")
-            finishActiveProbe(verdict: .sustainedAudible, cacheResult: true)
+            finishActiveProbe(forKey: key, verdict: .sustainedAudible, cacheResult: true)
         } else if nowUptime >= probe.deadlineUptime {
-            let verdict: SignalProbeVerdict = (probe.signal.validWindows >= 4 && probe.signal.longestAudibleTime == 0) ? .silent : .unknown
+            let requiredValidWindows = probe.mode == .quickConfirmation ? 2 : 4
+            let verdict: SignalProbeVerdict = (probe.signal.validWindows >= requiredValidWindows && probe.signal.longestAudibleTime == 0) ? .silent : .unknown
             RateSyncLog.switching.info("[ProcessTapProbe] window completed for \(probe.key.bundleIdentifier, privacy: .public) validWindows=\(probe.signal.validWindows) longest=\(probe.signal.longestAudibleTime, privacy: .public) verdict=\(String(describing: verdict), privacy: .public)")
-            finishActiveProbe(verdict: verdict, cacheResult: true)
+            finishActiveProbe(forKey: key, verdict: verdict, cacheResult: true)
         }
     }
 
-    private func finishActiveProbe(verdict: SignalProbeVerdict, cacheResult: Bool) {
-        guard let probe = activeProbe else { return }
-        activeProbe = nil
+    private func finishActiveProbe(
+        forKey key: SignalProbeKey,
+        verdict: SignalProbeVerdict,
+        cacheResult: Bool,
+        startQueued: Bool = true
+    ) {
+        guard let probe = activeProbes.removeValue(forKey: key) else { return }
         probe.timer.cancel()
         probe.session.stop()
 
-        let now = Date()
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         if cacheResult {
             _ = stateLock.withLock {
-                cacheStore.recordVerdict(verdict, for: probe.key, token: probe.token, now: now)
+                cacheStore.recordVerdict(verdict, for: probe.key, token: probe.token, nowUptime: nowUptime)
             }
         }
         let finalVerdict = isTokenCurrent(probe.token, for: probe.key) ? verdict : .unknown
         for completion in probe.completions { completion(finalVerdict) }
-        startNextQueuedProbe()
+        if startQueued {
+            startNextQueuedProbe()
+        }
     }
 
     // MARK: - Lock Helpers

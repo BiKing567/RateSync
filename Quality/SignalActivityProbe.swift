@@ -6,6 +6,11 @@
 import CoreAudio
 import Foundation
 
+enum SignalProbeMode: Equatable {
+    case sustained
+    case quickConfirmation
+}
+
 enum SignalProbeVerdict: Equatable {
     case sustainedAudible
     case silent
@@ -14,7 +19,7 @@ enum SignalProbeVerdict: Equatable {
 
 struct SignalProbeReading: Equatable {
     let verdict: SignalProbeVerdict
-    let observedAt: Date
+    let observedUptime: TimeInterval
 }
 
 protocol SignalActivityProbing: AnyObject {
@@ -22,7 +27,7 @@ protocol SignalActivityProbing: AnyObject {
         for bundleIdentifier: String,
         deviceID: AudioObjectID,
         activeProcessIDs: Set<pid_t>,
-        now: Date
+        nowUptime: TimeInterval
     ) -> SignalProbeReading?
 
     func probeIfNeeded(
@@ -30,6 +35,7 @@ protocol SignalActivityProbing: AnyObject {
         deviceID: AudioObjectID,
         deviceUID: String,
         activeProcessIDs: Set<pid_t>,
+        mode: SignalProbeMode,
         completion: @escaping (SignalProbeVerdict) -> Void
     )
 
@@ -42,9 +48,26 @@ extension SignalActivityProbing {
         for bundleIdentifier: String,
         deviceID: AudioObjectID,
         activeProcessIDs: Set<pid_t>,
-        now: Date
+        nowUptime: TimeInterval
     ) -> SignalProbeVerdict? {
-        cachedReading(for: bundleIdentifier, deviceID: deviceID, activeProcessIDs: activeProcessIDs, now: now)?.verdict
+        cachedReading(for: bundleIdentifier, deviceID: deviceID, activeProcessIDs: activeProcessIDs, nowUptime: nowUptime)?.verdict
+    }
+
+    func probeIfNeeded(
+        for bundleIdentifier: String,
+        deviceID: AudioObjectID,
+        deviceUID: String,
+        activeProcessIDs: Set<pid_t>,
+        completion: @escaping (SignalProbeVerdict) -> Void
+    ) {
+        probeIfNeeded(
+            for: bundleIdentifier,
+            deviceID: deviceID,
+            deviceUID: deviceUID,
+            activeProcessIDs: activeProcessIDs,
+            mode: .sustained,
+            completion: completion
+        )
     }
 }
 
@@ -78,13 +101,14 @@ struct SignalProbeCacheStore {
 
     private struct CachedEntry {
         let reading: SignalProbeReading
-        let expiresAt: Date
+        let expiresAtUptime: TimeInterval
+        let isCooldown: Bool
     }
 
     private var cache: [SignalProbeKey: CachedEntry] = [:]
     private var consecutiveSilentCounts: [SignalProbeKey: Int] = [:]
-    private var tapFailureCooldownUntil: Date?
-    private var tapFailureObservedAt: Date?
+    private var tapFailureCooldownUntilUptime: TimeInterval?
+    private var tapFailureObservedUptime: TimeInterval?
     private var consecutiveTapFailures = 0
     private var globalInvalidationGeneration: UInt64 = 0
     private var deviceInvalidationGeneration: [AudioObjectID: UInt64] = [:]
@@ -111,17 +135,24 @@ struct SignalProbeCacheStore {
             ] ?? 0) == token.bundleDeviceGeneration
     }
 
-    mutating func cachedReading(for key: SignalProbeKey, now: Date) -> SignalProbeReading? {
-        if let cooldownUntil = tapFailureCooldownUntil {
-            if now < cooldownUntil {
-                return SignalProbeReading(verdict: .unknown, observedAt: tapFailureObservedAt ?? now)
+    mutating func cachedReading(
+        for key: SignalProbeKey,
+        nowUptime: TimeInterval,
+        mode: SignalProbeMode = .sustained
+    ) -> SignalProbeReading? {
+        if let cooldownUntil = tapFailureCooldownUntilUptime {
+            if nowUptime < cooldownUntil {
+                return SignalProbeReading(verdict: .unknown, observedUptime: tapFailureObservedUptime ?? nowUptime)
             }
-            tapFailureCooldownUntil = nil
-            tapFailureObservedAt = nil
+            tapFailureCooldownUntilUptime = nil
+            tapFailureObservedUptime = nil
         }
         guard let entry = cache[key] else { return nil }
-        guard now < entry.expiresAt else {
+        guard nowUptime < entry.expiresAtUptime else {
             cache.removeValue(forKey: key)
+            return nil
+        }
+        if mode == .quickConfirmation && !entry.isCooldown {
             return nil
         }
         return entry.reading
@@ -133,7 +164,8 @@ struct SignalProbeCacheStore {
         for key: SignalProbeKey,
         token: SignalProbeInvalidationToken,
         ttlOverride: TimeInterval? = nil,
-        now: Date
+        isCooldown: Bool = false,
+        nowUptime: TimeInterval
     ) -> TimeInterval? {
         guard isTokenCurrent(token, for: key) else { return nil }
         let ttl: TimeInterval
@@ -149,26 +181,27 @@ struct SignalProbeCacheStore {
             ttl = Self.normalVerdictTTL
         }
         cache[key] = CachedEntry(
-            reading: SignalProbeReading(verdict: verdict, observedAt: now),
-            expiresAt: now.addingTimeInterval(ttl)
+            reading: SignalProbeReading(verdict: verdict, observedUptime: nowUptime),
+            expiresAtUptime: nowUptime + ttl,
+            isCooldown: isCooldown || (ttlOverride == Self.emptyMatchCooldown)
         )
         return ttl
     }
 
-    mutating func recordTapFailure(now: Date) {
+    mutating func recordTapFailure(nowUptime: TimeInterval) {
         consecutiveTapFailures += 1
         let cooldown = min(
             Self.maxTapFailureCooldown,
             Self.baseTapFailureCooldown * pow(2.0, Double(max(0, consecutiveTapFailures - 1)))
         )
-        tapFailureObservedAt = now
-        tapFailureCooldownUntil = now.addingTimeInterval(cooldown)
+        tapFailureObservedUptime = nowUptime
+        tapFailureCooldownUntilUptime = nowUptime + cooldown
     }
 
     mutating func clearTapFailure() {
         consecutiveTapFailures = 0
-        tapFailureCooldownUntil = nil
-        tapFailureObservedAt = nil
+        tapFailureCooldownUntilUptime = nil
+        tapFailureObservedUptime = nil
     }
 
     mutating func invalidate(deviceID: AudioObjectID?) {
@@ -204,12 +237,13 @@ struct SignalProbeCacheStore {
 }
 
 /// Coalesced FIFO queue for pending signal-probe requests that must wait
-/// behind a single running process tap instead of cancelling it.
+/// behind running process taps instead of cancelling them.
 struct SignalProbePendingQueue {
     struct Entry {
         let key: SignalProbeKey
         let deviceUID: String
         let token: SignalProbeInvalidationToken
+        let mode: SignalProbeMode
         var completions: [(SignalProbeVerdict) -> Void]
     }
 
@@ -221,13 +255,14 @@ struct SignalProbePendingQueue {
         key: SignalProbeKey,
         deviceUID: String,
         token: SignalProbeInvalidationToken,
+        mode: SignalProbeMode = .sustained,
         completion: @escaping (SignalProbeVerdict) -> Void
     ) {
-        if let index = entries.firstIndex(where: { $0.key == key && $0.token == token }) {
+        if let index = entries.firstIndex(where: { $0.key == key && $0.token == token && $0.mode == mode }) {
             entries[index].completions.append(completion)
             return
         }
-        entries.append(Entry(key: key, deviceUID: deviceUID, token: token, completions: [completion]))
+        entries.append(Entry(key: key, deviceUID: deviceUID, token: token, mode: mode, completions: [completion]))
     }
 
     mutating func popFirst() -> Entry? {
@@ -261,24 +296,22 @@ struct SignalProbePendingQueue {
 }
 
 enum SignalProbeReadingPolicy {
-    /// Returns the real confirmation timestamp (`answeredAt - age`) only when a
-    /// cached `.sustainedAudible` verdict for an `.audioQueueLogs` player is still
-    /// within `maxLiveAnswerAge`.
+    /// Returns `reading.observedUptime` only when a cached `.sustainedAudible` verdict
+    /// for an `.audioQueueLogs` player is still within `maxLiveAnswerAge`.
     static func confirmedPlayingTimestamp(
         for bundleIdentifier: String,
         reading: SignalProbeReading?,
-        answeredAt: TimeInterval,
-        now: Date,
+        nowUptime: TimeInterval,
         maxLiveAnswerAge: TimeInterval = PlaybackWriteAuthorityPolicy.maxLiveAnswerAge
     ) -> TimeInterval? {
         guard PlayerProfile.profile(for: bundleIdentifier)?.formatDetection == .audioQueueLogs,
               let reading,
-              SignalProbeArbitrationPolicy.effectiveStatus(baseStatus: .unknown, signalVerdict: reading.verdict) == .playing else {
+              SignalProbeArbitrationPolicy.effectiveStatus(baseStatus: .unknown, signalVerdict: reading.verdict) == .playing,
+              nowUptime >= reading.observedUptime,
+              nowUptime - reading.observedUptime <= maxLiveAnswerAge else {
             return nil
         }
-        let age = max(0, now.timeIntervalSince(reading.observedAt))
-        guard age <= maxLiveAnswerAge else { return nil }
-        return answeredAt - age
+        return reading.observedUptime
     }
 }
 
