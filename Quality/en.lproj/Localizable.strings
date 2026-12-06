@@ -7,6 +7,7 @@
 "Prefer Closest Sample Rate Multiple" = "Prefer Closest Sample Rate Multiple";
 "Auto EQ by Genre (Apple Music)" = "Auto EQ by Genre (Apple Music)";
 "Experimental Features" = "Experimental Features";
+"Conflict Signal Probe (Experimental)" = "Conflict Signal Probe (Experimental)";
 "Pause Before Switching (External DAC)" = "Pause Before Switching and Restart Track (External DAC)";
 "DAC Settle Delay" = "DAC Settle Delay";
 "%.1f s" = "%.1f s";
@@ -48,12 +49,8 @@
 /* Sample rate label fallback */
 "Unknown" = "Unknown";
 
-/* Alert titles */
-"Requires Privileges" = "Requires Privileges";
-
-/* Alert messages */
-"RateSync requires Administrator privileges in order to detect each song's lossless sample rate in the Music app." = "RateSync requires Administrator privileges in order to detect each song's lossless sample rate in the Music app.";
-"RateSync could not check if your account has Administrator privileges. If your account lacks Administrator privileges, sample rate detection will not work." = "RateSync could not check if your account has Administrator privileges. If your account lacks Administrator privileges, sample rate detection will not work.";
+/* System access degraded mode */
+"Limited mode: OSLog detection requires Administrator privileges" = "Limited mode: OSLog detection requires Administrator privileges";
 
 /* Script validation */
 "Invalid Script" = "Invalid Script";

@@ -7,6 +7,7 @@
 "Prefer Closest Sample Rate Multiple" = "设备不支持时自适应采样倍率";
 "Auto EQ by Genre (Apple Music)" = "按流派自动切换均衡器（仅 Apple Music）";
 "Experimental Features" = "试验性功能";
+"Conflict Signal Probe (Experimental)" = "冲突音频流信号探针（实验性）";
 
 /* Device selection */
 "Default Device" = "默认设备";
@@ -47,12 +48,8 @@
 /* Sample rate label fallback */
 "Unknown" = "未知";
 
-/* Alert titles */
-"Requires Privileges" = "需要管理员权限";
-
-/* Alert messages */
-"RateSync requires Administrator privileges in order to detect each song's lossless sample rate in the Music app." = "RateSync 需要管理员权限以在音乐 App 中检测每首歌曲的无损采样率。";
-"RateSync could not check if your account has Administrator privileges. If your account lacks Administrator privileges, sample rate detection will not work." = "RateSync 无法检查您的账户是否具有管理员权限。若缺少管理员权限，采样率检测将无法工作。";
+/* System access degraded mode */
+"Limited mode: OSLog detection requires Administrator privileges" = "受限模式：OSLog 采样率检测需要管理员权限";
 
 /* Script validation */
 "Invalid Script" = "脚本无效";

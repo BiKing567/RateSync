@@ -17,6 +17,7 @@ class Defaults: ObservableObject {
     private let kAutoEQEnabled = "com.biking.RateSync-Key-AutoEQEnabled"
     private let kPauseBeforeSampleRateSwitch = "PauseBeforeSampleRateSwitch"
     private let kDACSettleDelay = "DACSettleDelay"
+    private let kEnableProcessTapConflictProbe = "KeyEnableProcessTapConflictProbe"
     static let dacSettleDelays: [TimeInterval] = [0.3, 0.5, 0.8, 1.0]
     
     private init() {
@@ -26,7 +27,8 @@ class Defaults: ObservableObject {
             kUserPreferSampleRateMultiples : false,
             kAutoEQEnabled : false,
             kPauseBeforeSampleRateSwitch : false,
-            kDACSettleDelay : 0.5
+            kDACSettleDelay : 0.5,
+            kEnableProcessTapConflictProbe : false
         ])
 
         if let path = UserDefaults.standard.string(forKey: kShellScriptPath),
@@ -52,6 +54,7 @@ class Defaults: ObservableObject {
         self.pauseBeforeSampleRateSwitch = UserDefaults.standard.bool(forKey: kPauseBeforeSampleRateSwitch)
         let delay = UserDefaults.standard.double(forKey: kDACSettleDelay)
         self.dacSettleDelay = Self.dacSettleDelays.contains(delay) ? delay : 0.5
+        self.enableProcessTapConflictProbe = UserDefaults.standard.bool(forKey: kEnableProcessTapConflictProbe)
         self.updateChannel = UpdateChannelPolicy.resolvedChannel()
     }
 
@@ -108,6 +111,12 @@ class Defaults: ObservableObject {
     @Published var autoEQEnabled: Bool {
         willSet {
             UserDefaults.standard.set(newValue, forKey: kAutoEQEnabled)
+        }
+    }
+
+    @Published var enableProcessTapConflictProbe: Bool {
+        willSet {
+            UserDefaults.standard.set(newValue, forKey: kEnableProcessTapConflictProbe)
         }
     }
 

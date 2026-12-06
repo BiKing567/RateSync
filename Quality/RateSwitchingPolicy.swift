@@ -2400,3 +2400,61 @@ enum UserScriptValidator {
     }
 }
 
+// MARK: - System Access & Signal Probe Policies
+
+enum SystemAccessStatus: Equatable {
+    case full
+    case standardUser(canReadOSLog: Bool)
+    case unknown(canReadOSLog: Bool)
+
+    var isOSLogAvailable: Bool {
+        switch self {
+        case .full:
+            return true
+        case .standardUser(let canRead), .unknown(let canRead):
+            return canRead
+        }
+    }
+
+    var isDegraded: Bool {
+        !isOSLogAvailable
+    }
+}
+
+enum SystemAccessPolicy {
+    static func resolve(
+        isAdminResult: Result<Bool, Error>,
+        canOpenLocalLogStore: Bool
+    ) -> SystemAccessStatus {
+        switch isAdminResult {
+        case .success(true):
+            return canOpenLocalLogStore ? .full : .unknown(canReadOSLog: false)
+        case .success(false):
+            return .standardUser(canReadOSLog: canOpenLocalLogStore)
+        case .failure:
+            return .unknown(canReadOSLog: canOpenLocalLogStore)
+        }
+    }
+
+    static func shouldQueryOSLog(
+        isOSLogAvailable: Bool,
+        consecutiveStoreFailures: Int,
+        maxConsecutiveFailures: Int = 2
+    ) -> Bool {
+        isOSLogAvailable && consecutiveStoreFailures < maxConsecutiveFailures
+    }
+}
+
+enum SignalProbeArbitrationPolicy {
+    static func effectiveStatus(
+        baseStatus: PlayerPlaybackStatus,
+        signalVerdict: SignalProbeVerdict?
+    ) -> PlayerPlaybackStatus {
+        guard baseStatus == .unknown, signalVerdict == .sustainedAudible else {
+            return baseStatus
+        }
+        return .playing
+    }
+}
+
+

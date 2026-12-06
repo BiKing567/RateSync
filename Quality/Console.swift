@@ -40,6 +40,15 @@ class Console {
         storeLock.unlock()
     }
 
+    static func canAccessLocalStore() -> Bool {
+        do {
+            _ = try localStore()
+            return true
+        } catch {
+            return false
+        }
+    }
+
     static func getRecentEntries(type: EntryType, process: String = PlayerProfile.appleMusic.processName, durationSeconds: TimeInterval = 5.0) throws -> [SimpleConsole] {
         try getRecentEntries(types: [type], process: process, durationSeconds: durationSeconds)
     }

@@ -3591,4 +3591,48 @@ final class SwitchingSupportTests: XCTestCase {
         XCTAssertFalse(rawBackedTrack.matchesArtwork(base64: Data([0x01]).base64EncodedString()))
     }
 
+    func testSystemAccessPolicyResolvesAccessAndDegradedStatus() {
+        enum StubError: Error { case lookupFailed }
+
+        let full = SystemAccessPolicy.resolve(isAdminResult: .success(true), canOpenLocalLogStore: true)
+        XCTAssertEqual(full, .full)
+        XCTAssertTrue(full.isOSLogAvailable)
+        XCTAssertFalse(full.isDegraded)
+
+        let adminWithoutStore = SystemAccessPolicy.resolve(isAdminResult: .success(true), canOpenLocalLogStore: false)
+        XCTAssertEqual(adminWithoutStore, .unknown(canReadOSLog: false))
+        XCTAssertFalse(adminWithoutStore.isOSLogAvailable)
+        XCTAssertTrue(adminWithoutStore.isDegraded)
+
+        let standardDegraded = SystemAccessPolicy.resolve(isAdminResult: .success(false), canOpenLocalLogStore: false)
+        XCTAssertEqual(standardDegraded, .standardUser(canReadOSLog: false))
+        XCTAssertFalse(standardDegraded.isOSLogAvailable)
+        XCTAssertTrue(standardDegraded.isDegraded)
+
+        let standardReadable = SystemAccessPolicy.resolve(isAdminResult: .success(false), canOpenLocalLogStore: true)
+        XCTAssertEqual(standardReadable, .standardUser(canReadOSLog: true))
+        XCTAssertTrue(standardReadable.isOSLogAvailable)
+        XCTAssertFalse(standardReadable.isDegraded)
+
+        let errorDegraded = SystemAccessPolicy.resolve(isAdminResult: .failure(StubError.lookupFailed), canOpenLocalLogStore: false)
+        XCTAssertEqual(errorDegraded, .unknown(canReadOSLog: false))
+        XCTAssertFalse(errorDegraded.isOSLogAvailable)
+        XCTAssertTrue(errorDegraded.isDegraded)
+
+        let errorReadable = SystemAccessPolicy.resolve(isAdminResult: .failure(StubError.lookupFailed), canOpenLocalLogStore: true)
+        XCTAssertEqual(errorReadable, .unknown(canReadOSLog: true))
+        XCTAssertTrue(errorReadable.isOSLogAvailable)
+        XCTAssertFalse(errorReadable.isDegraded)
+    }
+
+    func testSystemAccessPolicyLatchesOSLogAfterConsecutiveFailures() {
+        XCTAssertTrue(SystemAccessPolicy.shouldQueryOSLog(isOSLogAvailable: true, consecutiveStoreFailures: 0))
+        XCTAssertTrue(SystemAccessPolicy.shouldQueryOSLog(isOSLogAvailable: true, consecutiveStoreFailures: 1))
+        XCTAssertFalse(SystemAccessPolicy.shouldQueryOSLog(isOSLogAvailable: true, consecutiveStoreFailures: 2))
+        XCTAssertFalse(SystemAccessPolicy.shouldQueryOSLog(isOSLogAvailable: true, consecutiveStoreFailures: 5))
+        XCTAssertFalse(SystemAccessPolicy.shouldQueryOSLog(isOSLogAvailable: false, consecutiveStoreFailures: 0))
+        XCTAssertTrue(SystemAccessPolicy.shouldQueryOSLog(isOSLogAvailable: true, consecutiveStoreFailures: 2, maxConsecutiveFailures: 3))
+        XCTAssertFalse(SystemAccessPolicy.shouldQueryOSLog(isOSLogAvailable: true, consecutiveStoreFailures: 3, maxConsecutiveFailures: 3))
+    }
+
 }

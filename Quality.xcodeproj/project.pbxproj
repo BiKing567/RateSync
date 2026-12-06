@@ -46,6 +46,9 @@
 		E71000112E10000100320001 /* DACPlaybackControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = E71000012E10000100320001 /* DACPlaybackControl.swift */; };
 		BFA000122E10000100320001 /* AppleMusicService.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFA000022E10000100320001 /* AppleMusicService.swift */; };
 		BFB000022E10000100320001 /* AudioProcessMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFB000012E10000100320001 /* AudioProcessMonitor.swift */; };
+		A1B2C3D42E20000200320001 /* SignalActivityProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42E20000100320001 /* SignalActivityProbe.swift */; };
+		A1B2C3D42E20000300320001 /* SignalActivityProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42E20000100320001 /* SignalActivityProbe.swift */; };
+		A1B2C3D42E20000500320001 /* ProcessTapSignalProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42E20000400320001 /* ProcessTapSignalProbe.swift */; };
 		BFC000022E10000100320001 /* MultiPlayerArbitrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFC000012E10000100320001 /* MultiPlayerArbitrationTests.swift */; };
 		BFC000042E10000100320001 /* DACSwitchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFC000032E10000100320001 /* DACSwitchTests.swift */; };
 		BFE000022E10000100320001 /* PlaybackWriteConfirmationCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFE000012E10000100320001 /* PlaybackWriteConfirmationCoordinator.swift */; };
@@ -160,6 +163,8 @@
 		E71000012E10000100320001 /* DACPlaybackControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DACPlaybackControl.swift; sourceTree = "<group>"; };
 		BFA000022E10000100320001 /* AppleMusicService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleMusicService.swift; sourceTree = "<group>"; };
 		BFB000012E10000100320001 /* AudioProcessMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioProcessMonitor.swift; sourceTree = "<group>"; };
+		A1B2C3D42E20000100320001 /* SignalActivityProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignalActivityProbe.swift; sourceTree = "<group>"; };
+		A1B2C3D42E20000400320001 /* ProcessTapSignalProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessTapSignalProbe.swift; sourceTree = "<group>"; };
 		BFC000012E10000100320001 /* MultiPlayerArbitrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultiPlayerArbitrationTests.swift; sourceTree = "<group>"; };
 		BFC000032E10000100320001 /* DACSwitchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DACSwitchTests.swift; sourceTree = "<group>"; };
 		BFE000012E10000100320001 /* PlaybackWriteConfirmationCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackWriteConfirmationCoordinator.swift; sourceTree = "<group>"; };
@@ -280,6 +285,8 @@
 				E71000012E10000100320001 /* DACPlaybackControl.swift */,
 				BFA000022E10000100320001 /* AppleMusicService.swift */,
 				BFB000012E10000100320001 /* AudioProcessMonitor.swift */,
+				A1B2C3D42E20000100320001 /* SignalActivityProbe.swift */,
+				A1B2C3D42E20000400320001 /* ProcessTapSignalProbe.swift */,
 				BFA000032E10000100320001 /* UserScriptRunner.swift */,
 				BFA000192E10000100320001 /* PlayerProfile.swift */,
 				BFA0001C2E10000100320001 /* OneShotCompletion.swift */,
@@ -511,6 +518,8 @@
 				E71000112E10000100320001 /* DACPlaybackControl.swift in Sources */,
 				BFA000122E10000100320001 /* AppleMusicService.swift in Sources */,
 				BFB000022E10000100320001 /* AudioProcessMonitor.swift in Sources */,
+				A1B2C3D42E20000200320001 /* SignalActivityProbe.swift in Sources */,
+				A1B2C3D42E20000500320001 /* ProcessTapSignalProbe.swift in Sources */,
 				BFA000132E10000100320001 /* UserScriptRunner.swift in Sources */,
 				BFA0001A2E10000100320001 /* PlayerProfile.swift in Sources */,
 				BFA0001D2E10000100320001 /* OneShotCompletion.swift in Sources */,
@@ -533,6 +542,7 @@
 				BFA0001B2E10000100320001 /* PlayerProfile.swift in Sources */,
 				BFA0001E2E10000100320001 /* OneShotCompletion.swift in Sources */,
 				BFA000152E10000100320001 /* RateSwitchingPolicy.swift in Sources */,
+				A1B2C3D42E20000300320001 /* SignalActivityProbe.swift in Sources */,
 				BF7E0D0A296336DA009FFEEC /* AudioStreamBasicDescription+Equatable.swift in Sources */,
 				E70000152E10000100320001 /* DACNativePlayer.swift in Sources */,
 				E71000152E10000100320001 /* DACPlaybackControl.swift in Sources */,

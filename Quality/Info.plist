@@ -19,6 +19,8 @@
 	<string>RateSync</string>
 	<key>NSAppleScriptEnabled</key>
 	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>RateSync optionally detects whether active music players are producing audible audio on the selected output device to resolve multi-player playback conflicts. Audio is analyzed only in memory and is never saved or shared.</string>
 	<key>OSAScriptingDefinition</key>
 	<string>RateSync.sdef</string>
 </dict>
