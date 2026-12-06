@@ -39,6 +39,7 @@
 		BF5A87BA2E01D746002033D6 /* MenuBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF5A87B92E01D746002033D6 /* MenuBarController.swift */; };
 		BF5A88A12E0F00000032F001 /* MediaRemoteSampleRateProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF5A88A02E0F00000032F001 /* MediaRemoteSampleRateProbe.swift */; };
 		BF7E0D09296336DA009FFEEC /* AudioStreamBasicDescription+Equatable.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF7E0D08296336DA009FFEEC /* AudioStreamBasicDescription+Equatable.swift */; };
+		BF7E0D0A296336DA009FFEEC /* AudioStreamBasicDescription+Equatable.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF7E0D08296336DA009FFEEC /* AudioStreamBasicDescription+Equatable.swift */; };
 		BF9900022E0999990032F001 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = BF9900032E0999990032F001 /* Localizable.strings */; };
 		BFA000112E10000100320001 /* RateSwitchingPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFA000012E10000100320001 /* RateSwitchingPolicy.swift */; };
 		E70000112E10000100320001 /* DACNativePlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000012E10000100320001 /* DACNativePlayer.swift */; };
@@ -507,6 +508,7 @@
 				BFA0001B2E10000100320001 /* PlayerProfile.swift in Sources */,
 				BFA0001E2E10000100320001 /* OneShotCompletion.swift in Sources */,
 				BFA000152E10000100320001 /* RateSwitchingPolicy.swift in Sources */,
+				BF7E0D0A296336DA009FFEEC /* AudioStreamBasicDescription+Equatable.swift in Sources */,
 				E70000152E10000100320001 /* DACNativePlayer.swift in Sources */,
 				E71000152E10000100320001 /* DACPlaybackControl.swift in Sources */,
 				BFA000212E10000100320001 /* SharedAudioFormat.swift in Sources */,

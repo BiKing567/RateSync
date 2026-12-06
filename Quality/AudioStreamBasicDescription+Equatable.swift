@@ -9,6 +9,13 @@ import CoreAudioTypes
 
 extension AudioStreamBasicDescription: @retroactive Equatable {
     public static func == (lhs: AudioStreamBasicDescription, rhs: AudioStreamBasicDescription) -> Bool {
-        return lhs.mSampleRate == rhs.mSampleRate && lhs.mBitsPerChannel == rhs.mBitsPerChannel
+        lhs.mSampleRate == rhs.mSampleRate
+            && lhs.mBitsPerChannel == rhs.mBitsPerChannel
+            && lhs.mFormatID == rhs.mFormatID
+            && lhs.mFormatFlags == rhs.mFormatFlags
+            && lhs.mChannelsPerFrame == rhs.mChannelsPerFrame
+            && lhs.mBytesPerPacket == rhs.mBytesPerPacket
+            && lhs.mFramesPerPacket == rhs.mFramesPerPacket
+            && lhs.mBytesPerFrame == rhs.mBytesPerFrame
     }
 }

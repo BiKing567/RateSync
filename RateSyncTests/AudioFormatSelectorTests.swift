@@ -41,34 +41,6 @@ final class AudioFormatSelectorTests: XCTestCase {
         XCTAssertNil(selectedFormat)
     }
 
-    func testDoesNotPrioritizeAppleMusicForExplicitMonitoringSource() {
-        let shouldPrioritize = AppleMusicPriorityPolicy.shouldPrioritize(
-            monitoredBundleIdentifier: "com.spotify.client",
-            sourceBundleIdentifier: "com.spotify.client"
-        )
-
-        XCTAssertFalse(shouldPrioritize)
-    }
-
-    func testPrioritizesAppleMusicWhenMonitoringAllApps() {
-        let shouldPrioritize = AppleMusicPriorityPolicy.shouldPrioritize(
-            monitoredBundleIdentifier: nil,
-            sourceBundleIdentifier: "com.spotify.client"
-        )
-
-        XCTAssertTrue(shouldPrioritize)
-    }
-
-    func testDoesNotPrioritizeAppleMusicWhileTemporarySourceIsLocked() {
-        let shouldPrioritize = AppleMusicPriorityPolicy.shouldPrioritize(
-            monitoredBundleIdentifier: nil,
-            sourceBundleIdentifier: PlayerProfile.spotify.bundleIdentifier,
-            temporarySourceLockBundleIdentifier: PlayerProfile.neteaseMusic.bundleIdentifier
-        )
-
-        XCTAssertFalse(shouldPrioritize)
-    }
-
     func testSelectBestBitDepthPrefersSmallestAccommodatingDepth() {
         // Target is 24-bit:
         // Has exact match 24-bit -> picks 24
@@ -161,10 +133,172 @@ final class AudioFormatSelectorTests: XCTestCase {
         XCTAssertEqual(depthWhenEnabled, 24)
     }
 
-    private func format(sampleRate: Float64, bitDepth: UInt32) -> AudioStreamBasicDescription {
+    func testNearestFormatFiltersOutNonLPCMFormats() {
+        let ac3Format = format(
+            sampleRate: 48_000,
+            bitDepth: 24,
+            formatID: kAudioFormat60958AC3,
+            channels: 2
+        )
+        let lpcmFormat = format(
+            sampleRate: 48_000,
+            bitDepth: 24,
+            formatID: kAudioFormatLinearPCM,
+            channels: 2
+        )
+
+        let selected = AudioFormatSelector.nearestFormat(
+            sampleRate: 48_000,
+            bitDepth: 24,
+            supportedSampleRates: [48_000],
+            formats: [ac3Format, lpcmFormat],
+            preferSampleRateMultiples: false
+        )
+        XCTAssertEqual(selected, lpcmFormat)
+
+        let onlyNonLPCM = AudioFormatSelector.nearestFormat(
+            sampleRate: 48_000,
+            bitDepth: 24,
+            supportedSampleRates: [48_000],
+            formats: [ac3Format],
+            preferSampleRateMultiples: false
+        )
+        XCTAssertNil(onlyNonLPCM, "Non-LPCM formats must never be selected.")
+    }
+
+    func testExpandRangedFormatsSkipsNonLPCMDescriptors() {
+        var ac3Ranged = AudioStreamRangedDescription()
+        ac3Ranged.mFormat = format(
+            sampleRate: 48_000,
+            bitDepth: 24,
+            formatID: kAudioFormat60958AC3,
+            channels: 2
+        )
+        ac3Ranged.mSampleRateRange = AudioValueRange(mMinimum: 44_100, mMaximum: 96_000)
+
+        var lpcmRanged = AudioStreamRangedDescription()
+        lpcmRanged.mFormat = format(
+            sampleRate: 44_100,
+            bitDepth: 24,
+            formatID: kAudioFormatLinearPCM,
+            channels: 2
+        )
+        lpcmRanged.mSampleRateRange = AudioValueRange(mMinimum: 44_100, mMaximum: 96_000)
+
+        let expanded = AudioFormatSelector.expandRangedFormats(
+            [ac3Ranged, lpcmRanged],
+            supportedSampleRates: [44_100, 48_000, 96_000]
+        )
+
+        XCTAssertEqual(expanded.count, 3)
+        XCTAssertTrue(expanded.allSatisfy { $0.mFormatID == kAudioFormatLinearPCM })
+    }
+
+    func testNearestFormatHonorsPreferredChannelsAndFallsBackToStereo() {
+        let eightChannel = format(
+            sampleRate: 48_000,
+            bitDepth: 24,
+            formatID: kAudioFormatLinearPCM,
+            channels: 8
+        )
+        let stereo = format(
+            sampleRate: 48_000,
+            bitDepth: 24,
+            formatID: kAudioFormatLinearPCM,
+            channels: 2
+        )
+
+        // Default nil preferredChannels prefers 2ch stereo when multiple channel layouts exist
+        let defaultSelected = AudioFormatSelector.nearestFormat(
+            sampleRate: 48_000,
+            bitDepth: 24,
+            supportedSampleRates: [48_000],
+            formats: [eightChannel, stereo],
+            preferSampleRateMultiples: false
+        )
+        XCTAssertEqual(defaultSelected, stereo)
+
+        // Explicit preferredChannels selects matching layout when available
+        let explicitEight = AudioFormatSelector.nearestFormat(
+            sampleRate: 48_000,
+            bitDepth: 24,
+            supportedSampleRates: [48_000],
+            formats: [eightChannel, stereo],
+            preferSampleRateMultiples: false,
+            preferredChannels: 8
+        )
+        XCTAssertEqual(explicitEight, eightChannel)
+
+        // Unavailable preferredChannels falls back to 2ch stereo
+        let unavailableSix = AudioFormatSelector.nearestFormat(
+            sampleRate: 48_000,
+            bitDepth: 24,
+            supportedSampleRates: [48_000],
+            formats: [eightChannel, stereo],
+            preferSampleRateMultiples: false,
+            preferredChannels: 6
+        )
+        XCTAssertEqual(unavailableSix, stereo)
+    }
+
+    func testAudioStreamBasicDescriptionEquatableComparesAllRelevantFields() {
+        let base = format(
+            sampleRate: 48_000,
+            bitDepth: 24,
+            formatID: kAudioFormatLinearPCM,
+            formatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            channels: 2,
+            bytesPerPacket: 6,
+            framesPerPacket: 1,
+            bytesPerFrame: 6
+        )
+        XCTAssertEqual(base, base)
+
+        XCTAssertNotEqual(base, format(
+            sampleRate: 48_000, bitDepth: 24, formatID: kAudioFormat60958AC3,
+            formatFlags: base.mFormatFlags, channels: 2, bytesPerPacket: 6, framesPerPacket: 1, bytesPerFrame: 6
+        ))
+        XCTAssertNotEqual(base, format(
+            sampleRate: 48_000, bitDepth: 24, formatID: kAudioFormatLinearPCM,
+            formatFlags: kAudioFormatFlagIsFloat, channels: 2, bytesPerPacket: 6, framesPerPacket: 1, bytesPerFrame: 6
+        ))
+        XCTAssertNotEqual(base, format(
+            sampleRate: 48_000, bitDepth: 24, formatID: kAudioFormatLinearPCM,
+            formatFlags: base.mFormatFlags, channels: 8, bytesPerPacket: 6, framesPerPacket: 1, bytesPerFrame: 6
+        ))
+        XCTAssertNotEqual(base, format(
+            sampleRate: 48_000, bitDepth: 24, formatID: kAudioFormatLinearPCM,
+            formatFlags: base.mFormatFlags, channels: 2, bytesPerPacket: 8, framesPerPacket: 1, bytesPerFrame: 6
+        ))
+        XCTAssertNotEqual(base, format(
+            sampleRate: 48_000, bitDepth: 24, formatID: kAudioFormatLinearPCM,
+            formatFlags: base.mFormatFlags, channels: 2, bytesPerPacket: 6, framesPerPacket: 2, bytesPerFrame: 6
+        ))
+        XCTAssertNotEqual(base, format(
+            sampleRate: 48_000, bitDepth: 24, formatID: kAudioFormatLinearPCM,
+            formatFlags: base.mFormatFlags, channels: 2, bytesPerPacket: 6, framesPerPacket: 1, bytesPerFrame: 8
+        ))
+    }
+
+    private func format(
+        sampleRate: Float64,
+        bitDepth: UInt32,
+        formatID: AudioFormatID = 0,
+        formatFlags: AudioFormatFlags = 0,
+        channels: UInt32 = 0,
+        bytesPerPacket: UInt32 = 0,
+        framesPerPacket: UInt32 = 0,
+        bytesPerFrame: UInt32 = 0
+    ) -> AudioStreamBasicDescription {
         var format = AudioStreamBasicDescription()
         format.mSampleRate = sampleRate
         format.mBitsPerChannel = bitDepth
+        format.mFormatID = formatID
+        format.mFormatFlags = formatFlags
+        format.mChannelsPerFrame = channels
+        format.mBytesPerPacket = bytesPerPacket
+        format.mFramesPerPacket = framesPerPacket
+        format.mBytesPerFrame = bytesPerFrame
         return format
     }
 }

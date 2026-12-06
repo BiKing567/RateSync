@@ -7,16 +7,6 @@
 
 import Foundation
 
-struct PlayerSourceLock: Equatable {
-    let bundleIdentifier: String
-    let expiresAt: Date?
-
-    var isActive: Bool {
-        guard let expiresAt else { return true }
-        return expiresAt > Date()
-    }
-}
-
 class Defaults: ObservableObject {
     static let shared = Defaults()
     private let kUserPreferIconStatusBarItem = "com.biking.RateSync-Key-UserPreferIconStatusBarItem"
@@ -24,10 +14,6 @@ class Defaults: ObservableObject {
     private let kUserPreferBitDepthDetection = "com.biking.RateSync-Key-BitDepthDetection"
     private let kShellScriptPath = "KeyShellScriptPath"
     private let kUserPreferSampleRateMultiples = "PreferSampleRateMultiples"
-    private let kMonitoredBundleIdentifier = "com.biking.RateSync-Key-MonitoredBundleIdentifier"
-    private let kPlayerPriorityBundleIdentifiers = "com.biking.RateSync-Key-PlayerPriorityBundleIdentifiers"
-    private let kTemporarySourceLockBundleIdentifier = "com.biking.RateSync-Key-TemporarySourceLockBundleIdentifier"
-    private let kTemporarySourceLockExpiresAt = "com.biking.RateSync-Key-TemporarySourceLockExpiresAt"
     private let kAutoEQEnabled = "com.biking.RateSync-Key-AutoEQEnabled"
     private let kPauseBeforeSampleRateSwitch = "PauseBeforeSampleRateSwitch"
     private let kDACSettleDelay = "DACSettleDelay"
@@ -38,7 +24,6 @@ class Defaults: ObservableObject {
             kUserPreferIconStatusBarItem : true,
             kUserPreferBitDepthDetection : false,
             kUserPreferSampleRateMultiples : false,
-            kMonitoredBundleIdentifier : PlayerProfile.appleMusic.bundleIdentifier,
             kAutoEQEnabled : false,
             kPauseBeforeSampleRateSwitch : false,
             kDACSettleDelay : 0.5
@@ -55,13 +40,14 @@ class Defaults: ObservableObject {
         self.userPreferBitDepthDetection = UserDefaults.standard.bool(forKey: kUserPreferBitDepthDetection)
         self.userPreferSampleRateMultiples = UserDefaults.standard.bool(forKey: kUserPreferSampleRateMultiples)
         // Clear deprecated source monitoring and priority settings so old values no longer persist.
-        UserDefaults.standard.removeObject(forKey: kMonitoredBundleIdentifier)
-        UserDefaults.standard.removeObject(forKey: kPlayerPriorityBundleIdentifiers)
-        UserDefaults.standard.removeObject(forKey: kTemporarySourceLockBundleIdentifier)
-        UserDefaults.standard.removeObject(forKey: kTemporarySourceLockExpiresAt)
-        self.monitoredBundleIdentifier = nil
-        self.playerPriorityBundleIdentifiers = PlayerProfile.defaultPriorityBundleIdentifiers
-        self.temporarySourceLock = nil
+        for deprecatedKey in [
+            "com.biking.RateSync-Key-MonitoredBundleIdentifier",
+            "com.biking.RateSync-Key-PlayerPriorityBundleIdentifiers",
+            "com.biking.RateSync-Key-TemporarySourceLockBundleIdentifier",
+            "com.biking.RateSync-Key-TemporarySourceLockExpiresAt"
+        ] {
+            UserDefaults.standard.removeObject(forKey: deprecatedKey)
+        }
         self.autoEQEnabled = UserDefaults.standard.bool(forKey: kAutoEQEnabled)
         self.pauseBeforeSampleRateSwitch = UserDefaults.standard.bool(forKey: kPauseBeforeSampleRateSwitch)
         let delay = UserDefaults.standard.double(forKey: kDACSettleDelay)
@@ -114,43 +100,6 @@ class Defaults: ObservableObject {
         willSet {
             UserDefaults.standard.set(newValue, forKey: kUserPreferBitDepthDetection)
         }
-    }
-
-    /// Deprecated: Source monitoring is now automatic for all registered players.
-    @Published var monitoredBundleIdentifier: String? = nil
-
-    /// Deprecated: Priority order is no longer used; multi-player arbitration rules apply.
-    @Published var playerPriorityBundleIdentifiers: [String] = PlayerProfile.defaultPriorityBundleIdentifiers
-
-    /// Deprecated: Temporary source lock is no longer used.
-    @Published var temporarySourceLock: PlayerSourceLock? = nil
-
-    var activeTemporarySourceLock: PlayerSourceLock? {
-        guard let temporarySourceLock, temporarySourceLock.isActive else { return nil }
-        return temporarySourceLock
-    }
-
-    func lockSource(_ bundleIdentifier: String, duration: TimeInterval?) {
-        let expiresAt = duration.map { Date().addingTimeInterval($0) }
-        temporarySourceLock = PlayerSourceLock(bundleIdentifier: bundleIdentifier, expiresAt: expiresAt)
-    }
-
-    func clearTemporarySourceLock() {
-        temporarySourceLock = nil
-    }
-
-    func movePlayerUp(_ bundleIdentifier: String) {
-        var priority = PlayerProfile.normalizedPriority(playerPriorityBundleIdentifiers)
-        guard let index = priority.firstIndex(of: bundleIdentifier), index > 0 else { return }
-        priority.swapAt(index, index - 1)
-        playerPriorityBundleIdentifiers = priority
-    }
-
-    func movePlayerDown(_ bundleIdentifier: String) {
-        var priority = PlayerProfile.normalizedPriority(playerPriorityBundleIdentifiers)
-        guard let index = priority.firstIndex(of: bundleIdentifier), index + 1 < priority.count else { return }
-        priority.swapAt(index, index + 1)
-        playerPriorityBundleIdentifiers = priority
     }
 
     /// Auto-switch Apple Music's built-in EQ preset to match the genre of

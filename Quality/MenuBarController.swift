@@ -18,7 +18,10 @@ class MenuBarController {
     
     @ObservationIgnored
     private var mrController: MediaRemoteController!
-    
+
+    @ObservationIgnored
+    private var hasStarted = false
+
     @ObservationIgnored
     private lazy var updaterDelegate = SparkleUpdaterDelegate()
 
@@ -32,8 +35,15 @@ class MenuBarController {
     )
     
     init() {
-        let outputDevices = OutputDevices()
-        self.outputDevices = outputDevices
+        self.outputDevices = OutputDevices(startImmediately: false)
+    }
+
+    func start() {
+        guard !hasStarted else { return }
+        hasStarted = true
+
+        let outputDevices = self.outputDevices!
+        outputDevices.start()
         self.mrController = MediaRemoteController(
             outputDevices: outputDevices,
             directTrackVerifier: { [weak outputDevices] bundleIdentifier, expectedPID, completion in

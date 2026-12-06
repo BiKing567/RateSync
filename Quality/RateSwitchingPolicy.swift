@@ -12,7 +12,6 @@ import OSLog
 /// before changing the output device.
 enum RateSource {
     case mediaRemoteProbe
-    case appleMusicPriority
     case appleMusicCurrentTrack
     case appleMusicFormatLog
     case decoderLog
@@ -253,7 +252,7 @@ enum RateSwitchingPolicy {
             return .audioQueue
         case .appleMusicFormatLog:
             return .appleMusicFormat
-        case .staleAudioQueueLog, .mediaRemoteProbe, .appleMusicPriority, .appleMusicCurrentTrack, .decoderLog, .preset:
+        case .staleAudioQueueLog, .mediaRemoteProbe, .appleMusicCurrentTrack, .decoderLog, .preset:
             return .standard
         }
     }
@@ -956,93 +955,7 @@ final class PendingTrackEventCoalescer<Event> {
     }
 }
 
-enum PlayerTakeoverPolicy {
-    static let defaultActivityWindow: TimeInterval = 15
-
-    enum ActivePlayerRelation {
-        case candidate
-        case current
-        case unknown
-    }
-
-    static func priorityIndex(
-        for bundleIdentifier: String?,
-        priority: [String]
-    ) -> Int {
-        guard let bundleIdentifier,
-              let index = priority.firstIndex(of: bundleIdentifier) else {
-            return priority.count
-        }
-        return index
-    }
-
-    /// Determines whether a newly observed source may replace the current
-    /// source when the user selected automatic monitoring. A higher-priority
-    /// source may take over immediately; a lower-priority source must wait
-    /// until the current source has gone quiet long enough.
-    static func shouldAccept(
-        candidateBundleIdentifier: String?,
-        currentBundleIdentifier: String?,
-        currentLastSeenAt: Date?,
-        now: Date,
-        priority: [String],
-        activityWindow: TimeInterval = defaultActivityWindow
-    ) -> Bool {
-        guard candidateBundleIdentifier != currentBundleIdentifier else { return true }
-        guard currentBundleIdentifier != nil else { return true }
-
-        let candidateIndex = priorityIndex(for: candidateBundleIdentifier, priority: priority)
-        let currentIndex = priorityIndex(for: currentBundleIdentifier, priority: priority)
-        if candidateIndex < currentIndex {
-            return true
-        }
-
-        guard let currentLastSeenAt else { return true }
-        return now.timeIntervalSince(currentLastSeenAt) > activityWindow
-    }
-
-    static func shouldAcceptAfterActivePlayerCheck(
-        activePlayerRelation: ActivePlayerRelation,
-        candidateBundleIdentifier: String?,
-        currentBundleIdentifier: String?,
-        currentLastSeenAt: Date?,
-        now: Date,
-        priority: [String],
-        activityWindow: TimeInterval = defaultActivityWindow
-    ) -> Bool {
-        switch activePlayerRelation {
-        case .candidate:
-            return shouldAccept(
-                candidateBundleIdentifier: candidateBundleIdentifier,
-                currentBundleIdentifier: currentBundleIdentifier,
-                currentLastSeenAt: currentLastSeenAt,
-                now: now,
-                priority: priority,
-                activityWindow: activityWindow
-            )
-        case .current:
-            return false
-        case .unknown:
-            return shouldAccept(
-                candidateBundleIdentifier: candidateBundleIdentifier,
-                currentBundleIdentifier: currentBundleIdentifier,
-                currentLastSeenAt: currentLastSeenAt,
-                now: now,
-                priority: priority,
-                activityWindow: activityWindow
-            )
-        }
-    }
-}
-
 enum MenuSelectionState {
-    static func effectiveSelectedIdentifier(
-        selectedIdentifier: String?,
-        temporaryLockIdentifier: String?
-    ) -> String? {
-        temporaryLockIdentifier ?? selectedIdentifier
-    }
-
     static func isSelected(
         selectedIdentifier: String?,
         optionIdentifier: String?
@@ -1051,91 +964,7 @@ enum MenuSelectionState {
     }
 }
 
-enum MonitoredSourceDecision: Equatable {
-    case deliver
-    case ignore
-
-    static func decide(
-        monitoredBundleIdentifier: String?,
-        incomingBundleIdentifier: String?
-    ) -> Self {
-        guard let monitoredBundleIdentifier else { return .deliver }
-        return incomingBundleIdentifier == monitoredBundleIdentifier ? .deliver : .ignore
-    }
-}
-
-enum SourceIdentityPolicy {
-    static func effectiveBundleIdentifier(
-        reportedBundleIdentifier: String?,
-        resolvedBundleIdentifier: String?,
-        preferredBundleIdentifier: String?
-    ) -> String? {
-        if let preferredBundleIdentifier,
-           reportedBundleIdentifier.map(PlayerProfile.registeredBundleIdentifiers.contains) == true,
-           reportedBundleIdentifier != preferredBundleIdentifier,
-           resolvedBundleIdentifier == preferredBundleIdentifier {
-            return resolvedBundleIdentifier
-        }
-        if let reportedBundleIdentifier, let resolvedBundleIdentifier,
-           reportedBundleIdentifier != resolvedBundleIdentifier { return nil }
-        return reportedBundleIdentifier ?? resolvedBundleIdentifier
-    }
-}
-
-enum MenuLabelPolicy {
-    static func playerPriorityTitle(index: Int, localizedName: String) -> String {
-        "\(index). \(localizedName)"
-    }
-}
-
-enum AppleMusicPriorityPolicy {
-    static func shouldPrioritize(
-        monitoredBundleIdentifier: String?,
-        sourceBundleIdentifier: String?,
-        priority: [String] = PlayerProfile.defaultPriorityBundleIdentifiers,
-        temporarySourceLockBundleIdentifier: String? = nil
-    ) -> Bool {
-        monitoredBundleIdentifier == nil
-            && temporarySourceLockBundleIdentifier == nil
-            && sourceBundleIdentifier != PlayerProfile.appleMusic.bundleIdentifier
-            && priority.first == PlayerProfile.appleMusic.bundleIdentifier
-    }
-}
-
 enum AppleMusicFormatPolicy {
-    enum Resolution: Equatable {
-        case logEvidence
-        case cachedFallback
-        case requestAppleScript
-        case noFormat
-    }
-
-    static func shouldUseAppleScriptFallback(
-        hasKnownFormat: Bool,
-        hasAttemptedFallback: Bool = false
-    ) -> Bool {
-        !hasKnownFormat && !hasAttemptedFallback
-    }
-
-    static func resolution(
-        hasLogEvidence: Bool,
-        hasLogStats: Bool,
-        hasCachedFallback: Bool,
-        hasAttemptedFallback: Bool,
-        isPlaying: Bool
-    ) -> Resolution {
-        if hasLogEvidence {
-            return .logEvidence
-        }
-        if hasCachedFallback {
-            return .cachedFallback
-        }
-        if !hasLogStats, isPlaying, !hasAttemptedFallback {
-            return .requestAppleScript
-        }
-        return .noFormat
-    }
-
     static func shouldReplaceCachedFormat(
         currentIsPriorityFormat: Bool,
         incomingIsPriorityFormat: Bool,
@@ -1447,7 +1276,7 @@ enum AppleMusicFormatPolicy {
 
     static func bitDepthEvidence(
         formatEvidence: CMPlayerStats?,
-        fallbackEvidence: CMPlayerStats?,
+        fallbackEvidence: CMPlayerStats? = nil,
         decoderEvidence: CMPlayerStats? = nil,
         targetSampleRate: Double? = nil,
         expectedTrackID: String? = nil,
@@ -1500,7 +1329,8 @@ enum AudioFormatSelector {
         bitDepth: Int32,
         supportedSampleRates: [Float64],
         formats: [AudioStreamBasicDescription],
-        preferSampleRateMultiples: Bool
+        preferSampleRateMultiples: Bool,
+        preferredChannels: UInt32? = nil
     ) -> AudioStreamBasicDescription? {
         guard let closestRate = supportedSampleRates.min(by: {
             abs($0 - sampleRate) < abs($1 - sampleRate)
@@ -1515,15 +1345,29 @@ enum AudioFormatSelector {
             targetRate = sampleRate / 2
         }
 
-        let formatsAtTargetRate = formats.filter { $0.mSampleRate == targetRate }
+        let eligibleFormats = formats.contains(where: { $0.mFormatID != 0 })
+            ? formats.filter { $0.mFormatID == kAudioFormatLinearPCM }
+            : formats
+        let formatsAtTargetRate = eligibleFormats.filter { $0.mSampleRate == targetRate }
+        let channelMatchedFormats: [AudioStreamBasicDescription] = {
+            if let preferredChannels, preferredChannels > 0 {
+                let exact = formatsAtTargetRate.filter { $0.mChannelsPerFrame == preferredChannels }
+                if !exact.isEmpty {
+                    return exact
+                }
+            }
+            let stereo = formatsAtTargetRate.filter { $0.mChannelsPerFrame == 2 }
+            return stereo.isEmpty ? formatsAtTargetRate : stereo
+        }()
+
         guard let bestBitDepth = selectBestBitDepth(
-            from: formatsAtTargetRate.map(\.mBitsPerChannel),
+            from: channelMatchedFormats.map(\.mBitsPerChannel),
             targetDepth: bitDepth
         ) else {
             return nil
         }
 
-        return formatsAtTargetRate.first {
+        return channelMatchedFormats.first {
             $0.mSampleRate == targetRate && $0.mBitsPerChannel == bestBitDepth
         }
     }
@@ -1539,6 +1383,9 @@ enum AudioFormatSelector {
     ) -> [AudioStreamBasicDescription] {
         var results = [AudioStreamBasicDescription]()
         for ranged in rangedFormats {
+            guard ranged.mFormat.mFormatID == 0 || ranged.mFormat.mFormatID == kAudioFormatLinearPCM else {
+                continue
+            }
             var coveredRates = Set<Double>()
             if ranged.mFormat.mSampleRate > 0 {
                 results.append(ranged.mFormat)

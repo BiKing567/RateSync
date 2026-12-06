@@ -868,15 +868,7 @@ final class SwitchingSupportTests: XCTestCase {
         XCTAssertTrue(stat?.isDolbyAtmos == true)
     }
 
-    func testAppleMusicKnownFormatBlocksScriptFallbackAndKeepsAtmosEvidence() {
-        XCTAssertFalse(AppleMusicFormatPolicy.shouldUseAppleScriptFallback(hasKnownFormat: true))
-        XCTAssertTrue(AppleMusicFormatPolicy.shouldUseAppleScriptFallback(hasKnownFormat: false))
-        XCTAssertFalse(
-            AppleMusicFormatPolicy.shouldUseAppleScriptFallback(
-                hasKnownFormat: false,
-                hasAttemptedFallback: true
-            )
-        )
+    func testAppleMusicCachedFormatReplacementKeepsAtmosEvidence() {
         XCTAssertFalse(
             AppleMusicFormatPolicy.shouldReplaceCachedFormat(
                 currentIsPriorityFormat: true,
@@ -1527,35 +1519,6 @@ final class SwitchingSupportTests: XCTestCase {
         )
     }
 
-    func testAppleMusicStaleLogsDoNotBlockAppleScriptFallback() {
-        let trackStart = Date(timeIntervalSince1970: 100.0)
-        let staleLog = CMPlayerStats(
-            sampleRate: 48_000,
-            bitDepth: 24,
-            date: Date(timeIntervalSince1970: 99.7),
-            isAppleMusicFormat: true,
-            isDolbyAtmos: true
-        )
-        let rawLogs = [staleLog]
-        let validLogs = rawLogs.filter { $0.date >= trackStart }
-
-        XCTAssertTrue(validLogs.isEmpty, "Pre-track logs must be filtered out for current track.")
-
-        // When validLogs is empty, hasLogStats is false: resolution should request AppleScript query
-        let resolution = AppleMusicFormatPolicy.resolution(
-            hasLogEvidence: false,
-            hasLogStats: !validLogs.isEmpty,
-            hasCachedFallback: false,
-            hasAttemptedFallback: false,
-            isPlaying: true
-        )
-        XCTAssertEqual(
-            resolution,
-            .requestAppleScript,
-            "Filtered out pre-track logs must not block AppleScript playback state fallback."
-        )
-    }
-
     func testAppleMusicFallbackWithBothStaleDecoderAndStaleAtmosReturnsNil() {
         let trackStart = Date(timeIntervalSince1970: 100.0)
         let staleAtmos = CMPlayerStats(
@@ -1710,129 +1673,6 @@ final class SwitchingSupportTests: XCTestCase {
 
         // Then
         XCTAssertEqual(profile?.fallbackSampleRate, 44_100)
-    }
-
-    func testPlayerPriorityNormalizationKeepsCustomOrderAndAddsMissingPlayers() {
-        let priority = PlayerProfile.normalizedPriority([
-            PlayerProfile.qqMusic.bundleIdentifier,
-            PlayerProfile.qqMusic.bundleIdentifier,
-            PlayerProfile.appleMusic.bundleIdentifier,
-            "com.example.unknown-player"
-        ])
-
-        XCTAssertEqual(
-            priority,
-            [
-                PlayerProfile.qqMusic.bundleIdentifier,
-                PlayerProfile.appleMusic.bundleIdentifier,
-                PlayerProfile.spotify.bundleIdentifier,
-                PlayerProfile.neteaseMusic.bundleIdentifier
-            ]
-        )
-    }
-
-    func testHigherPriorityPlayerCanTakeOverImmediately() {
-        let now = Date(timeIntervalSince1970: 100)
-
-        XCTAssertTrue(
-            PlayerTakeoverPolicy.shouldAccept(
-                candidateBundleIdentifier: PlayerProfile.appleMusic.bundleIdentifier,
-                currentBundleIdentifier: PlayerProfile.neteaseMusic.bundleIdentifier,
-                currentLastSeenAt: now,
-                now: now.addingTimeInterval(1),
-                priority: PlayerProfile.defaultPriorityBundleIdentifiers
-            )
-        )
-    }
-
-    func testLowerPriorityPlayerWaitsWhileCurrentSourceIsFresh() {
-        let now = Date(timeIntervalSince1970: 100)
-
-        XCTAssertFalse(
-            PlayerTakeoverPolicy.shouldAccept(
-                candidateBundleIdentifier: PlayerProfile.neteaseMusic.bundleIdentifier,
-                currentBundleIdentifier: PlayerProfile.appleMusic.bundleIdentifier,
-                currentLastSeenAt: now,
-                now: now.addingTimeInterval(1),
-                priority: PlayerProfile.defaultPriorityBundleIdentifiers
-            )
-        )
-    }
-
-    func testLowerPriorityPlayerCanTakeOverAfterCurrentSourceGoesQuiet() {
-        let now = Date(timeIntervalSince1970: 100)
-
-        XCTAssertTrue(
-            PlayerTakeoverPolicy.shouldAccept(
-                candidateBundleIdentifier: PlayerProfile.neteaseMusic.bundleIdentifier,
-                currentBundleIdentifier: PlayerProfile.appleMusic.bundleIdentifier,
-                currentLastSeenAt: now,
-                now: now.addingTimeInterval(PlayerTakeoverPolicy.defaultActivityWindow + 1),
-                priority: PlayerProfile.defaultPriorityBundleIdentifiers
-            )
-        )
-    }
-
-    func testActiveLowerPriorityPlayerStillWaitsWhileCurrentSourceIsFresh() {
-        let now = Date(timeIntervalSince1970: 100)
-
-        XCTAssertFalse(
-            PlayerTakeoverPolicy.shouldAcceptAfterActivePlayerCheck(
-                activePlayerRelation: .candidate,
-                candidateBundleIdentifier: PlayerProfile.neteaseMusic.bundleIdentifier,
-                currentBundleIdentifier: PlayerProfile.appleMusic.bundleIdentifier,
-                currentLastSeenAt: now,
-                now: now.addingTimeInterval(1),
-                priority: PlayerProfile.defaultPriorityBundleIdentifiers
-            ),
-            "an active lower-priority candidate must not bypass the freshness window"
-        )
-    }
-
-    func testMismatchedMonitoredSourceIsIgnored() {
-        XCTAssertEqual(
-            MonitoredSourceDecision.decide(
-                monitoredBundleIdentifier: PlayerProfile.appleMusic.bundleIdentifier,
-                incomingBundleIdentifier: PlayerProfile.neteaseMusic.bundleIdentifier
-            ),
-            .ignore,
-            "an event from outside the monitored source must not clear the selected source"
-        )
-    }
-
-    func testStaleReportedSourceUsesResolvedPreferredSource() {
-        XCTAssertEqual(
-            SourceIdentityPolicy.effectiveBundleIdentifier(
-                reportedBundleIdentifier: PlayerProfile.neteaseMusic.bundleIdentifier,
-                resolvedBundleIdentifier: PlayerProfile.appleMusic.bundleIdentifier,
-                preferredBundleIdentifier: PlayerProfile.appleMusic.bundleIdentifier
-            ),
-            PlayerProfile.appleMusic.bundleIdentifier,
-            "a stale MediaRemote source id must not hide the monitored process identity"
-        )
-    }
-
-    func testNotificationCannotRelabelAnotherPlayersMetadata() {
-        let spotify = PlayerProfile.spotify.bundleIdentifier
-        let video = "com.bilibili.bilibiliPC"
-        for (reported, resolved) in [(spotify, video), (video, spotify)] {
-            for preferred in [nil, spotify] as [String?] {
-                XCTAssertNil(SourceIdentityPolicy.effectiveBundleIdentifier(
-                    reportedBundleIdentifier: reported, resolvedBundleIdentifier: resolved, preferredBundleIdentifier: preferred
-                ))
-            }
-        }
-    }
-
-    func testTemporaryLockBecomesTheEffectiveMonitorSelection() {
-        XCTAssertEqual(
-            MenuSelectionState.effectiveSelectedIdentifier(
-                selectedIdentifier: PlayerProfile.appleMusic.bundleIdentifier,
-                temporaryLockIdentifier: PlayerProfile.neteaseMusic.bundleIdentifier
-            ),
-            PlayerProfile.neteaseMusic.bundleIdentifier,
-            "the temporary lock must be the source shown as effective in the menu"
-        )
     }
 
     func testResolvesBundleIdentifierForKnownProcessName() {
@@ -2047,29 +1887,6 @@ final class SwitchingSupportTests: XCTestCase {
         )
     }
 
-    func testAppleMusicFallbackKeepsPollingForLaterLogEvidence() {
-        XCTAssertEqual(
-            AppleMusicFormatPolicy.resolution(
-                hasLogEvidence: false,
-                hasLogStats: false,
-                hasCachedFallback: true,
-                hasAttemptedFallback: true,
-                isPlaying: true
-            ),
-            .cachedFallback
-        )
-        XCTAssertEqual(
-            AppleMusicFormatPolicy.resolution(
-                hasLogEvidence: true,
-                hasLogStats: true,
-                hasCachedFallback: true,
-                hasAttemptedFallback: true,
-                isPlaying: true
-            ),
-            .logEvidence
-        )
-    }
-
     func testWidgetStateMergesLatestIndependentFormatAndTrackSnapshots() {
         let older = RateSyncWidgetConfiguration.WidgetState(
             sampleRate: 44_100,
@@ -2228,14 +2045,6 @@ final class SwitchingSupportTests: XCTestCase {
         XCTAssertEqual(
             RateSyncWidgetConfiguration.widgetAudioFormat(persisted: persisted),
             persisted
-        )
-    }
-
-    func testPlayerPriorityMenuTitleIncludesPlayerNameAfterOrderNumber() {
-        XCTAssertEqual(
-            MenuLabelPolicy.playerPriorityTitle(index: 1, localizedName: "Apple Music"),
-            "1. Apple Music",
-            "Player priority rows must show the player name instead of only the order number."
         )
     }
 
@@ -2737,39 +2546,6 @@ final class SwitchingSupportTests: XCTestCase {
         XCTAssertTrue(canScheduleNext, "Queue must be open for new events after drain.")
     }
 
-    func testMediaRemoteControllerPreFiltersUnmonitoredSourceToPreventOverwritingMonitoredSource() {
-        struct MockTrackEvent {
-            let title: String
-            let bundleIdentifier: String
-        }
-
-        let coalescer = PendingTrackEventCoalescer<MockTrackEvent>()
-        let monitoredBundleID = PlayerProfile.appleMusic.bundleIdentifier
-
-        func enqueueIfMonitored(_ event: MockTrackEvent) -> Bool {
-            let decision = MonitoredSourceDecision.decide(
-                monitoredBundleIdentifier: monitoredBundleID,
-                incomingBundleIdentifier: event.bundleIdentifier
-            )
-            guard decision == .deliver else { return false }
-            return coalescer.enqueue(event)
-        }
-
-        // When queue is busy, Music arrives first, then unmonitored Spotify arrives
-        let musicEvent = MockTrackEvent(title: "Music Track", bundleIdentifier: monitoredBundleID)
-        let spotifyEvent = MockTrackEvent(title: "Spotify Track", bundleIdentifier: "com.spotify.client")
-
-        let scheduledMusic = enqueueIfMonitored(musicEvent)
-        XCTAssertTrue(scheduledMusic, "Monitored Music track must be enqueued.")
-
-        let acceptedSpotify = enqueueIfMonitored(spotifyEvent)
-        XCTAssertFalse(acceptedSpotify, "Unmonitored Spotify track must be rejected before enqueue.")
-
-        // Verify that the queue retains Music Track and was not overwritten by Spotify Track
-        let pending = coalescer.takeNext()
-        XCTAssertEqual(pending?.title, "Music Track", "Monitored track must not be overwritten by unmonitored source.")
-    }
-
     func testFallbackFormatReadbackPreservesPendingCandidateForRetry() {
         let targetRate: Float64 = 44_100
         let targetBitDepth = 24
@@ -2813,57 +2589,6 @@ final class SwitchingSupportTests: XCTestCase {
             now: Date(timeIntervalSince1970: 30_030)
         )
         XCTAssertTrue(shouldPoll, "Steady state polling must retry when pending candidate is preserved.")
-    }
-
-    func testAutomaticModePendingEventCoalescerProtectsHighPriorityEventUnderLock() {
-        struct MockTakeoverEvent {
-            let title: String
-            let bundleIdentifier: String
-        }
-
-        let coalescer = PendingTrackEventCoalescer<MockTakeoverEvent>()
-        let priority = PlayerProfile.normalizedPriority([PlayerProfile.appleMusic.bundleIdentifier, "com.spotify.client"])
-
-        let musicEvent = MockTakeoverEvent(title: "Music Track", bundleIdentifier: PlayerProfile.appleMusic.bundleIdentifier)
-        let spotifyEvent = MockTakeoverEvent(title: "Spotify Track", bundleIdentifier: "com.spotify.client")
-
-        // 1. Music (higher priority) enqueues
-        let scheduledMusic = coalescer.enqueue(musicEvent, shouldOverwrite: { existing, new in
-            let existingPriority = PlayerTakeoverPolicy.priorityIndex(for: existing.bundleIdentifier, priority: priority)
-            let newPriority = PlayerTakeoverPolicy.priorityIndex(for: new.bundleIdentifier, priority: priority)
-            return newPriority <= existingPriority
-        })
-        XCTAssertTrue(scheduledMusic, "Music event must enqueue.")
-
-        // 2. Spotify (lower priority) arrives while Music is pending
-        let scheduledSpotify = coalescer.enqueue(spotifyEvent, shouldOverwrite: { existing, new in
-            let existingPriority = PlayerTakeoverPolicy.priorityIndex(for: existing.bundleIdentifier, priority: priority)
-            let newPriority = PlayerTakeoverPolicy.priorityIndex(for: new.bundleIdentifier, priority: priority)
-            return newPriority <= existingPriority
-        })
-        XCTAssertFalse(scheduledSpotify, "Lower priority Spotify must be rejected under lock and not overwrite pending Music.")
-
-        // 3. Queue must preserve Music Track
-        let drained = coalescer.takeNext()
-        XCTAssertEqual(drained?.title, "Music Track", "Music event must survive and be consumed.")
-    }
-
-    func testTemporaryLockDecisionRejectsMismatchAndClearsPreviousTrack() {
-        let lockBundleID = PlayerProfile.appleMusic.bundleIdentifier
-        let incomingSpotifyBundleID = "com.spotify.client"
-
-        var clearedNowPlaying = false
-        func checkAcceptance(incomingBundleID: String) -> Bool {
-            if incomingBundleID != lockBundleID {
-                clearedNowPlaying = true
-                return false
-            }
-            return true
-        }
-
-        let accepted = checkAcceptance(incomingBundleID: incomingSpotifyBundleID)
-        XCTAssertFalse(accepted, "Incoming Spotify must be rejected when Music is temporarily locked.")
-        XCTAssertTrue(clearedNowPlaying, "Temporary lock mismatch must clear now playing track.")
     }
 
     func testRapidEventsDuringActiveDrainDoNotScheduleRedundantWorkItems() {

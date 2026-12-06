@@ -12,8 +12,6 @@ struct PlayerProfile: Equatable, Identifiable {
     let formatDetection: FormatDetection
     let fallbackSampleRate: Double?
 
-    var displayName: String { localizationKey }
-
     var id: String { bundleIdentifier }
 
     static let appleMusic = PlayerProfile(
@@ -47,27 +45,6 @@ struct PlayerProfile: Equatable, Identifiable {
 
     static let monitoringSources = [appleMusic, spotify, neteaseMusic, qqMusic]
     static let registeredBundleIdentifiers: Set<String> = Set(monitoringSources.map(\.bundleIdentifier))
-
-    /// Default takeover order used when the user selects "All Apps".
-    /// Keeping Apple Music first preserves the behaviour users already had
-    /// before multi-player arbitration was introduced.
-    static let defaultPriorityBundleIdentifiers = monitoringSources.map(\.bundleIdentifier)
-
-    static func normalizedPriority(_ bundleIdentifiers: [String]) -> [String] {
-        var result: [String] = []
-        for identifier in bundleIdentifiers {
-            guard monitoringSources.contains(where: { $0.bundleIdentifier == identifier }),
-                  !result.contains(identifier) else {
-                continue
-            }
-            result.append(identifier)
-        }
-
-        for identifier in defaultPriorityBundleIdentifiers where !result.contains(identifier) {
-            result.append(identifier)
-        }
-        return result
-    }
 
     static func profile(for bundleIdentifier: String?) -> PlayerProfile? {
         monitoringSources.first { $0.bundleIdentifier == bundleIdentifier }

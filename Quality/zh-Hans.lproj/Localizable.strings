@@ -13,8 +13,6 @@
 "Selected Device" = "已选设备";
 
 /* Monitoring source */
-"Monitor Source" = "监听来源";
-"All Apps" = "全部 App";
 "Apple Music" = "Apple Music";
 "Spotify" = "Spotify";
 "NetEase Music" = "网易云音乐";
@@ -22,21 +20,6 @@
 
 /* 多播放器冲突 */
 "Multiple players active, output 48 kHz" = "多个播放器同时播放，输出 48 kHz";
-
-/* 多播放器接管 */
-"Player Priority" = "播放器优先级";
-"Temporary Source Lock" = "临时锁定来源";
-"Priority applies when All Apps is selected." = "选择“全部 App”时生效";
-"Move Up" = "上移";
-"Move Down" = "下移";
-"15 Minutes" = "15 分钟";
-"30 Minutes" = "30 分钟";
-"1 Hour" = "1 小时";
-"Until Unlocked" = "直到解除锁定";
-"Unlock Source" = "解除来源锁定";
-"Locked: %@" = "已锁定：%@";
-"Locked: %@ — until %@" = "已锁定：%@ — 截止 %@";
-"Locked: %@ — until unlocked" = "已锁定：%@ — 直到解除锁定";
 
 /* About menu */
 "About" = "关于";
@@ -70,9 +53,6 @@
 /* Alert messages */
 "RateSync requires Administrator privileges in order to detect each song's lossless sample rate in the Music app." = "RateSync 需要管理员权限以在音乐 App 中检测每首歌曲的无损采样率。";
 "RateSync could not check if your account has Administrator privileges. If your account lacks Administrator privileges, sample rate detection will not work." = "RateSync 无法检查您的账户是否具有管理员权限。若缺少管理员权限，采样率检测将无法工作。";
-
-/* Initial status item text */
-"Loading..." = "加载中...";
 
 /* Script validation */
 "Invalid Script" = "脚本无效";

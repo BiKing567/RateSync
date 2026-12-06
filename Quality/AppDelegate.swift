@@ -14,7 +14,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     static private(set) var instance: AppDelegate! = nil
     var outputDevices: OutputDevices!
     
-    func checkPermissions() {
+    @discardableResult
+    func checkPermissions() -> Bool {
         do {
             if try !User.current.isAdmin() {
                 let alert = NSAlert()
@@ -23,6 +24,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 alert.alertStyle = .critical
                 alert.runModal()
                 NSApp.terminate(self)
+                return false
             }
         }
         catch {
@@ -32,6 +34,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             alert.alertStyle = .warning
             alert.runModal()
         }
+        return true
     }
     
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -39,9 +42,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if RateSyncDiagnosticLogging.localFileEnabled {
             _ = LocalDiagnosticLog.shared
         }
+        guard checkPermissions() else { return }
+
         outputDevices = MenuBarController.shared.outputDevices
-        
-        checkPermissions()
+        MenuBarController.shared.start()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

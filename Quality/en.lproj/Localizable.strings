@@ -16,8 +16,6 @@
 "Selected Device" = "Selected Device";
 
 /* Monitoring source */
-"Monitor Source" = "Monitor Source";
-"All Apps" = "All Apps";
 "Apple Music" = "Apple Music";
 "Spotify" = "Spotify";
 "NetEase Music" = "NetEase Music";
@@ -25,21 +23,6 @@
 
 /* Multi-player conflict */
 "Multiple players active, output 48 kHz" = "Multiple players active, output 48 kHz";
-
-/* Multi-player takeover */
-"Player Priority" = "Player Priority";
-"Temporary Source Lock" = "Temporary Source Lock";
-"Priority applies when All Apps is selected." = "Priority applies when All Apps is selected.";
-"Move Up" = "Move Up";
-"Move Down" = "Move Down";
-"15 Minutes" = "15 Minutes";
-"30 Minutes" = "30 Minutes";
-"1 Hour" = "1 Hour";
-"Until Unlocked" = "Until Unlocked";
-"Unlock Source" = "Unlock Source";
-"Locked: %@" = "Locked: %@";
-"Locked: %@ — until %@" = "Locked: %@ — until %@";
-"Locked: %@ — until unlocked" = "Locked: %@ — until unlocked";
 
 /* About menu */
 "About" = "About";
@@ -71,9 +54,6 @@
 /* Alert messages */
 "RateSync requires Administrator privileges in order to detect each song's lossless sample rate in the Music app." = "RateSync requires Administrator privileges in order to detect each song's lossless sample rate in the Music app.";
 "RateSync could not check if your account has Administrator privileges. If your account lacks Administrator privileges, sample rate detection will not work." = "RateSync could not check if your account has Administrator privileges. If your account lacks Administrator privileges, sample rate detection will not work.";
-
-/* Initial status item text */
-"Loading..." = "Loading...";
 
 /* Script validation */
 "Invalid Script" = "Invalid Script";

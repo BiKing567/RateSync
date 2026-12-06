@@ -11,8 +11,8 @@ import SwiftUI
 struct QualityApp: App {
     
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-    
-    @State private var controller = MenuBarController.shared
+
+    private var controller: MenuBarController { MenuBarController.shared }
     
     var body: some Scene {
         MenuBarExtra {
