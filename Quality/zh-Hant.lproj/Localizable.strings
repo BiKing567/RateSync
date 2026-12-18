@@ -1,0 +1,57 @@
+/* Status bar item toggle */
+"Show Sample Rate" = "顯示取樣率";
+"Show Icon" = "顯示圖示";
+
+/* Menu toggles */
+"Bit Depth Switching" = "位元深度切換";
+"Prefer Closest Sample Rate Multiple" = "裝置不支援時自動調整取樣倍率";
+"Auto EQ by Genre (Apple Music)" = "依曲風自動切換等化器（僅 Apple Music）";
+"Experimental Features" = "實驗性功能";
+"Conflict Signal Probe (Experimental)" = "多軟體混播精準識別（需音訊權限）";
+"Pause Before Switching (External DAC)" = "切換時暫停防爆音（外接解碼器）";
+"DAC Settle Delay" = "DAC 穩定等待時間";
+"%.1f s" = "%.1f 秒";
+
+/* Device selection */
+"Default Device" = "預設裝置";
+"Selected Device" = "已選裝置";
+
+/* Monitoring source */
+"Apple Music" = "Apple Music";
+"Spotify" = "Spotify";
+"NetEase Music" = "網易雲音樂";
+"QQ Music" = "QQ 音樂";
+
+/* Multi-player conflict */
+"Multiple players active, output 48 kHz" = "多個播放器同時播放，輸出 48 kHz";
+
+/* About menu */
+"About" = "關於";
+"Version - %@" = "版本 - %@";
+"Build - %@" = "組建 - %@";
+"Update Channel" = "更新通道";
+"Stable Channel" = "穩定版";
+"Beta Channel" = "測試版（含穩定版）";
+"Check for Updates..." = "檢查更新...";
+
+/* Scripting menu */
+"Scripting" = "腳本";
+"Select Script..." = "選擇腳本...";
+"Clear Selection" = "清除選擇";
+"No selection" = "未選擇";
+
+/* Script selection panel */
+"Select a script that should be invoked when sample rate changes." = "選擇在取樣率變更時應執行的腳本。";
+
+/* Quit */
+"Quit RateSync" = "結束 RateSync";
+
+/* Sample rate label fallback */
+"Unknown" = "未知";
+
+/* System access degraded mode */
+"Limited mode: OSLog detection requires Administrator privileges" = "受限模式：OSLog 取樣率偵測需要管理員權限";
+
+/* Script validation */
+"Invalid Script" = "腳本無效";
+"The selected file is not executable, is a symlink, or is not owned by you. Please select a valid executable script." = "所選檔案無法執行、是符號連結，或不屬於您。請選擇有效的可執行腳本。";

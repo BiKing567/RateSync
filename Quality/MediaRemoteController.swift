@@ -77,39 +77,66 @@ class MediaRemoteController {
             // re-read when it matches; otherwise ask the target player directly
             // when a verifier is configured instead of trusting the notification.
             // Skip fetching artwork again when the notification already brought it.
+            let deliverVerified: (TrackInfo) -> Void = { [weak self] verifiedSnapshot in
+                guard let self else { return }
+                let enriched = Self.mergingArtwork(
+                    artworkDataBase64: notificationArtwork,
+                    artworkMimeType: notificationArtworkMimeType,
+                    matchingTitle: notificationTitle,
+                    artist: notificationArtist,
+                    album: notificationAlbum,
+                    into: verifiedSnapshot
+                )
+                self.stateQueue.async { [weak self] in
+                    guard let self, self.latestGenerationByBundleID[bundleID] == generation else { return }
+                    self.deliver(enriched, bundleID: bundleID, receivedAt: receivedAt)
+                }
+            }
+
+            let runDirectFallback: () -> Void = { [weak self] in
+                guard let self, let directTrackVerifier = self.directTrackVerifier else { return }
+                directTrackVerifier(bundleID, pid) { directSnapshot in
+                    guard let directSnapshot,
+                          directSnapshot.payload.PID == pid,
+                          directSnapshot.payload.bundleIdentifier == bundleID,
+                          let title = directSnapshot.payload.title, !title.isEmpty else { return }
+                    deliverVerified(directSnapshot)
+                }
+            }
+
             MediaRemoteSampleRateProbe.fetchNowPlayingInfo(includeArtwork: notificationArtwork == nil) { [weak self] snapshot in
                 guard let self else { return }
                 if let snapshot,
                    snapshot.payload.PID == pid,
                    snapshot.payload.bundleIdentifier == bundleID,
                    let title = snapshot.payload.title, !title.isEmpty {
-                    let enriched = Self.mergingArtwork(
-                        artworkDataBase64: notificationArtwork,
-                        artworkMimeType: notificationArtworkMimeType,
-                        matchingTitle: notificationTitle,
-                        artist: notificationArtist,
-                        album: notificationAlbum,
-                        into: snapshot
-                    )
-                    self.stateQueue.async { [weak self] in
-                        guard let self, self.latestGenerationByBundleID[bundleID] == generation else { return }
-                        self.deliver(enriched, bundleID: bundleID, receivedAt: receivedAt)
+                    deliverVerified(snapshot)
+                    return
+                }
+                if snapshot == nil {
+                    self.controller.getTrackInfo { adapterSnapshot in
+                        if let adapterSnapshot,
+                           adapterSnapshot.payload.PID == pid,
+                           adapterSnapshot.payload.bundleIdentifier == bundleID,
+                           let title = adapterSnapshot.payload.title, !title.isEmpty {
+                            deliverVerified(adapterSnapshot)
+                            return
+                        }
+                        runDirectFallback()
                     }
                     return
                 }
-                guard let directTrackVerifier = self.directTrackVerifier else { return }
-                directTrackVerifier(bundleID, pid) { [weak self] directSnapshot in
-                    guard let self, let directSnapshot,
-                          directSnapshot.payload.PID == pid,
-                          directSnapshot.payload.bundleIdentifier == bundleID,
-                          let title = directSnapshot.payload.title, !title.isEmpty else { return }
-                    self.stateQueue.async { [weak self] in
-                        guard let self, self.latestGenerationByBundleID[bundleID] == generation else { return }
-                        self.deliver(directSnapshot, bundleID: bundleID, receivedAt: receivedAt)
-                    }
-                }
+                runDirectFallback()
             }
         }
+    }
+
+    private static func normalizedMetadataField(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     private static func mergingArtwork(
@@ -123,9 +150,9 @@ class MediaRemoteController {
         let payload = trackInfo.payload
         guard payload.artworkDataBase64 == nil,
               let artworkDataBase64,
-              payload.title == matchingTitle,
-              payload.artist == artist,
-              payload.album == album else {
+              normalizedMetadataField(payload.title) == normalizedMetadataField(matchingTitle),
+              normalizedMetadataField(payload.artist) == normalizedMetadataField(artist),
+              normalizedMetadataField(payload.album) == normalizedMetadataField(album) else {
             return trackInfo
         }
         return TrackInfo(

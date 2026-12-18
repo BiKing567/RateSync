@@ -1,0 +1,57 @@
+/* Status bar item toggle */
+"Show Sample Rate" = "サンプルレートを表示";
+"Show Icon" = "アイコンを表示";
+
+/* Menu toggles */
+"Bit Depth Switching" = "ビット深度の切り替え";
+"Prefer Closest Sample Rate Multiple" = "最も近いサンプルレート倍率を優先";
+"Auto EQ by Genre (Apple Music)" = "ジャンル別に自動EQ（Apple Music）";
+"Experimental Features" = "実験的な機能";
+"Conflict Signal Probe (Experimental)" = "複数アプリの同時再生を高精度に検出（オーディオ権限が必要）";
+"Pause Before Switching (External DAC)" = "切り替え時のポップ音を防ぐため一時停止（外部DAC）";
+"DAC Settle Delay" = "DAC安定待機時間";
+"%.1f s" = "%.1f秒";
+
+/* Device selection */
+"Default Device" = "デフォルトデバイス";
+"Selected Device" = "選択されたデバイス";
+
+/* Monitoring source */
+"Apple Music" = "Apple Music";
+"Spotify" = "Spotify";
+"NetEase Music" = "NetEase Music";
+"QQ Music" = "QQ Music";
+
+/* Multi-player conflict */
+"Multiple players active, output 48 kHz" = "複数のプレーヤーが再生中、48 kHzで出力";
+
+/* About menu */
+"About" = "このアプリについて";
+"Version - %@" = "バージョン - %@";
+"Build - %@" = "ビルド - %@";
+"Update Channel" = "アップデートチャンネル";
+"Stable Channel" = "安定版";
+"Beta Channel" = "ベータ版（安定版を含む）";
+"Check for Updates..." = "アップデートを確認...";
+
+/* Scripting menu */
+"Scripting" = "スクリプト";
+"Select Script..." = "スクリプトを選択...";
+"Clear Selection" = "選択を解除";
+"No selection" = "未選択";
+
+/* Script selection panel */
+"Select a script that should be invoked when sample rate changes." = "サンプルレート変更時に実行するスクリプトを選択してください。";
+
+/* Quit */
+"Quit RateSync" = "RateSyncを終了";
+
+/* Sample rate label fallback */
+"Unknown" = "不明";
+
+/* System access degraded mode */
+"Limited mode: OSLog detection requires Administrator privileges" = "制限モード：OSLog検出には管理者権限が必要です";
+
+/* Script validation */
+"Invalid Script" = "無効なスクリプト";
+"The selected file is not executable, is a symlink, or is not owned by you. Please select a valid executable script." = "選択したファイルは実行可能でないか、シンボリックリンクであるか、所有権がありません。有効な実行可能スクリプトを選択してください。";

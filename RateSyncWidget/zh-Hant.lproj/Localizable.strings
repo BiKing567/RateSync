@@ -1,0 +1,5 @@
+/* Widget metadata */
+"Not Playing" = "未播放";
+"No Artist" = "未知藝術家";
+"widget.configurationDisplayName" = "RateSync 音訊格式";
+"widget.configurationDescription" = "顯示目前歌曲和輸出音訊格式。";

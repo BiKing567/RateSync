@@ -1,0 +1,57 @@
+/* Status bar item toggle */
+"Show Sample Rate" = "샘플 레이트 표시";
+"Show Icon" = "아이콘 표시";
+
+/* Menu toggles */
+"Bit Depth Switching" = "비트 심도 전환";
+"Prefer Closest Sample Rate Multiple" = "가장 가까운 샘플 레이트 배수 우선";
+"Auto EQ by Genre (Apple Music)" = "장르별 자동 EQ (Apple Music)";
+"Experimental Features" = "실험적 기능";
+"Conflict Signal Probe (Experimental)" = "다중 앱 동시 재생 정밀 감지 (오디오 권한 필요)";
+"Pause Before Switching (External DAC)" = "전환 시 팝 노이즈 방지 일시 정지 (외부 DAC)";
+"DAC Settle Delay" = "DAC 안정화 대기 시간";
+"%.1f s" = "%.1f초";
+
+/* Device selection */
+"Default Device" = "기본 기기";
+"Selected Device" = "선택한 기기";
+
+/* Monitoring source */
+"Apple Music" = "Apple Music";
+"Spotify" = "Spotify";
+"NetEase Music" = "NetEase Music";
+"QQ Music" = "QQ Music";
+
+/* Multi-player conflict */
+"Multiple players active, output 48 kHz" = "여러 플레이어 활성화됨, 48 kHz 출력";
+
+/* About menu */
+"About" = "정보";
+"Version - %@" = "버전 - %@";
+"Build - %@" = "빌드 - %@";
+"Update Channel" = "업데이트 채널";
+"Stable Channel" = "안정 버전";
+"Beta Channel" = "베타 버전(안정 버전 포함)";
+"Check for Updates..." = "업데이트 확인...";
+
+/* Scripting menu */
+"Scripting" = "스크립트";
+"Select Script..." = "스크립트 선택...";
+"Clear Selection" = "선택 해제";
+"No selection" = "선택 없음";
+
+/* Script selection panel */
+"Select a script that should be invoked when sample rate changes." = "샘플 레이트 변경 시 실행할 스크립트를 선택하십시오.";
+
+/* Quit */
+"Quit RateSync" = "RateSync 종료";
+
+/* Sample rate label fallback */
+"Unknown" = "알 수 없음";
+
+/* System access degraded mode */
+"Limited mode: OSLog detection requires Administrator privileges" = "제한 모드: OSLog 감지에는 관리자 권한이 필요합니다";
+
+/* Script validation */
+"Invalid Script" = "잘못된 스크립트";
+"The selected file is not executable, is a symlink, or is not owned by you. Please select a valid executable script." = "선택한 파일이 실행 가능하지 않거나, 심볼릭 링크이거나, 소유자가 아닙니다. 유효한 실행 가능 스크립트를 선택하십시오.";

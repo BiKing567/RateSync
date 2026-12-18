@@ -387,15 +387,18 @@ class OutputDevices: ObservableObject {
 
     func updateWidgetNowPlayingIfNeeded(_ trackInfo: TrackInfo, eventDate: Date?, reason: String, force: Bool = false) {
         let payload = trackInfo.payload
-        let artwork = RateSyncWidgetConfiguration.sanitizedArtworkDataBase64(payload.artworkDataBase64)
         let shared = RateSyncWidgetConfiguration.loadNowPlayingTrack()
-        let changed = shared?.title != payload.title
-            || shared?.artist != payload.artist
-            || !(shared?.matchesArtwork(base64: artwork) ?? (artwork == nil))
-        guard force || changed else { return }
+        let decision = RateSyncWidgetConfiguration.resolvedTrackUpdate(
+            existing: shared,
+            incomingTitle: payload.title,
+            incomingArtist: payload.artist,
+            incomingArtworkBase64: payload.artworkDataBase64,
+            force: force
+        )
+        guard decision.shouldPersist else { return }
         RateSyncWidgetConfiguration.saveNowPlayingTrack(
             title: payload.title, artist: payload.artist,
-            artworkDataBase64: payload.artworkDataBase64, updatedAt: eventDate ?? Date()
+            artworkDataBase64: decision.artworkBase64, updatedAt: eventDate ?? Date()
         )
         reloadWidgetTimeline(reason: reason)
     }

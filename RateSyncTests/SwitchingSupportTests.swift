@@ -3769,4 +3769,45 @@ final class SwitchingSupportTests: XCTestCase {
         )
     }
 
+    func testWidgetTrackUpdatePreservesExistingArtworkForSameTrackWithoutArtwork() {
+        let existingBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x01, 0x02])
+        let existingBase64 = existingBytes.base64EncodedString()
+        let existing = SharedNowPlayingTrack(
+            title: "找自己",
+            artist: "David Tao",
+            artworkDataBase64: nil,
+            artworkData: existingBytes,
+            updatedAt: Date()
+        )
+
+        let skipped = RateSyncWidgetConfiguration.resolvedTrackUpdate(
+            existing: existing,
+            incomingTitle: " 找自己 ",
+            incomingArtist: "David Tao",
+            incomingArtworkBase64: nil,
+            force: false
+        )
+        XCTAssertFalse(skipped.shouldPersist)
+
+        let preserved = RateSyncWidgetConfiguration.resolvedTrackUpdate(
+            existing: existing,
+            incomingTitle: "找自己",
+            incomingArtist: "David Tao",
+            incomingArtworkBase64: nil,
+            force: true
+        )
+        XCTAssertTrue(preserved.shouldPersist)
+        XCTAssertEqual(preserved.artworkBase64, existingBase64)
+
+        let newTrack = RateSyncWidgetConfiguration.resolvedTrackUpdate(
+            existing: existing,
+            incomingTitle: "普通朋友",
+            incomingArtist: "David Tao",
+            incomingArtworkBase64: nil,
+            force: false
+        )
+        XCTAssertTrue(newTrack.shouldPersist)
+        XCTAssertNil(newTrack.artworkBase64)
+    }
+
 }

@@ -226,6 +226,33 @@ enum RateSyncWidgetConfiguration {
         }
     }
 
+    static func normalizedMetadataField(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    static func resolvedTrackUpdate(
+        existing: SharedNowPlayingTrack?,
+        incomingTitle: String?,
+        incomingArtist: String?,
+        incomingArtworkBase64: String?,
+        force: Bool
+    ) -> (shouldPersist: Bool, artworkBase64: String?) {
+        let artwork = sanitizedArtworkDataBase64(incomingArtworkBase64)
+        let sameTitleAndArtist = existing != nil
+            && normalizedMetadataField(existing?.title) == normalizedMetadataField(incomingTitle)
+            && normalizedMetadataField(existing?.artist) == normalizedMetadataField(incomingArtist)
+        if sameTitleAndArtist, artwork == nil {
+            guard force else { return (false, nil) }
+            let preserved = existing?.artworkDataBase64 ?? existing?.artworkData?.base64EncodedString()
+            return (true, preserved)
+        }
+        let changed = !sameTitleAndArtist
+            || !(existing?.matchesArtwork(base64: artwork) ?? (artwork == nil))
+        return (force || changed, artwork)
+    }
+
     static func sanitizedArtworkData(_ value: String?) -> Data? {
         guard let value,
               value.utf8.count <= maxArtworkBase64Length,

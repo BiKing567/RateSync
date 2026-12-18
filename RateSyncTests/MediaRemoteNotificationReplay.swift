@@ -15,8 +15,12 @@ public final class MediaController {
 
     public func startListening() { Self.listener = self }
     public func stopListening() {}
+    public func getTrackInfo(_ onReceive: @escaping (TrackInfo?) -> Void) {
+        onReceive(Self.nextTrackInfo?() ?? nil)
+    }
 
     private static weak var listener: MediaController?
+    public static var nextTrackInfo: (() -> TrackInfo?)?
 
     public static func emit(_ track: TrackInfo?) {
         guard let callback = listener?.onTrackInfoReceived else {
@@ -65,12 +69,14 @@ enum MediaRemoteSampleRateProbe {
 
 final class OutputDevices {
     fileprivate let events = Mailbox<String>()
+    fileprivate var lastDeliveredArtwork: String?
 
     func clearNowPlayingTrack() { events.put("clear") }
     func evaluateMultiPlayerActivity() {}
     func externalPlaybackDidBecomeActive() {}
 
     func playerTrackInfoDidChange(_ track: TrackInfo, bundleIdentifier: String?, eventDate: Date?) {
+        lastDeliveredArtwork = track.payload.artworkDataBase64
         events.put("\(bundleIdentifier ?? "?"):\(track.payload.title ?? "?"):\(String(describing: track.payload.isPlaying))")
     }
 }
@@ -79,10 +85,17 @@ final class OutputDevices {
 enum MediaRemoteNotificationReplay {
     private static let spotify = PlayerProfile.spotify.bundleIdentifier
     private static let music = PlayerProfile.appleMusic.bundleIdentifier
+    private static let netease = PlayerProfile.neteaseMusic.bundleIdentifier
     private static let bilibili = "com.bilibili.bilibiliPC"
 
-    private static func track(_ title: String, _ bundle: String, _ pid: pid_t?, playing: Bool = true) -> TrackInfo {
-        TrackInfo(payload: .init(title: title, isPlaying: playing, bundleIdentifier: bundle, PID: pid))
+    private static func track(
+        _ title: String, _ bundle: String, _ pid: pid_t?, playing: Bool = true,
+        artist: String? = nil, album: String? = nil, artwork: String? = nil
+    ) -> TrackInfo {
+        TrackInfo(payload: .init(
+            title: title, artist: artist, album: album, isPlaying: playing,
+            bundleIdentifier: bundle, artworkDataBase64: artwork, PID: pid
+        ))
     }
 
     private static func notify(_ track: TrackInfo) -> (TrackInfo?) -> Void {
@@ -161,6 +174,37 @@ enum MediaRemoteNotificationReplay {
             notify(track("Direct Music First", music, 300))(track("Video on second output", bilibili, 200))
             expect(directOutput, "\(music):Direct Music First:Optional(true)")
             print("PASS direct player verification delivers first target track even when Bilibili owns global Now Playing")
+
+            MediaController.nextTrackInfo = {
+                track("NetEase Paused", netease, 400, playing: false, artist: "Artist", artwork: "NETEASE-ART")
+            }
+            notify(track("NetEase Paused", netease, 400, playing: false, artist: "Artist", artwork: "NETEASE-ART"))(nil)
+            expect(directOutput, "\(netease):NetEase Paused:Optional(false)")
+            guard directOutput.lastDeliveredArtwork == "NETEASE-ART" else {
+                fatalError("Expected artwork via getTrackInfo fallback")
+            }
+            MediaController.nextTrackInfo = nil
+            print("PASS getTrackInfo fallback delivers paused NetEase notification with artwork when in-process probe returns nil")
+        }
+
+        let artworkOutput = OutputDevices()
+        let artworkController = MediaRemoteController(
+            outputDevices: artworkOutput,
+            directTrackVerifier: { bundleID, expectedPID, completion in
+                if bundleID == music && expectedPID == 300 {
+                    completion(track("Find Myself", music, 300, artist: "David Tao", album: ""))
+                } else {
+                    completion(nil)
+                }
+            }
+        )
+        withExtendedLifetime(artworkController) {
+            notify(track("Find Myself", music, 300, artist: "David Tao", album: nil, artwork: "COVER-BASE64"))(nil)
+            expect(artworkOutput, "\(music):Find Myself:Optional(true)")
+            guard artworkOutput.lastDeliveredArtwork == "COVER-BASE64" else {
+                fatalError("Expected notification artwork to be merged into directTrackVerifier snapshot")
+            }
+            print("PASS directTrackVerifier merges notification artwork across nil vs empty album field")
         }
     }
 }

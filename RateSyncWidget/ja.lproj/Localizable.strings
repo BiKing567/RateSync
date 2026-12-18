@@ -1,0 +1,5 @@
+/* Widget metadata */
+"Not Playing" = "再生していません";
+"No Artist" = "アーティスト不明";
+"widget.configurationDisplayName" = "RateSync オーディオ形式";
+"widget.configurationDescription" = "現在の曲と出力形式を表示します。";
