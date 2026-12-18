@@ -6,6 +6,46 @@
         <description>RateSync 更新清单</description>
         <language>zh-cn</language>
         <item>
+            <title>RateSync 3.3.0 Beta 4（预发布测试版）</title>
+            <pubDate>Fri, 18 Dec 2026 15:48:30 +0000</pubDate>
+            <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
+            <description xml:lang="zh-Hans" sparkle:format="markdown"><![CDATA[
+RateSync 3.3.0 Beta 4（构建 52）修复 macOS 15.4+ 桌面小组件封面丢失与跨播放器通知兜底问题，新增日语、韩语与繁体中文完整本地化，并优化实验性功能菜单文案（暂不分流，面向测试版与稳定版用户统一推送）：
+
+#### 新功能与体验改进
+
+- **新增日语、韩语与繁体中文支持**：为主程序与桌面小组件完整补齐日语（`ja`）、韩语（`ko`）和繁体中文（`zh-Hant`）界面文案，覆盖全部 34 项主程序词条与 4 项小组件词条。
+- **优化实验性功能菜单文案**：调整为“切换时暂停防爆音（外接解码器）”与“多软件混播精准识别（需音频权限）”，五种语言（英、简中、日、韩、繁中）同步更新。
+
+#### 修复与加固
+
+- **修复桌面小组件封面丢失（macOS 15.4+）**：进程内 `MediaRemote` 受限返回空值时改由苹果签名子进程执行 `MediaRemoteAdapter get` 获取实时状态与封面；统一所有已校验分支的封面合并与字段空值比对，同时恢复网易云音乐、QQ 音乐及暂停态通知投递。
+- **同曲目无封面保留保护**：新增 `RateSyncWidgetConfiguration.resolvedTrackUpdate` 保护，避免同一首歌的无封面更新抹除既有封面。
+
+这是预发布测试版，暂不分流推送；欢迎通过 GitHub Issues 反馈使用体验！
+
+[查看 GitHub 完整说明](https://github.com/BiKing567/RateSync/releases/tag/v3.3.0-beta.4)
+]]></description>
+            <description xml:lang="en" sparkle:format="markdown"><![CDATA[
+RateSync 3.3.0 Beta 4 (build 52) fixes missing desktop widget artwork and notification fallback on macOS 15.4+, adds full Japanese, Korean, and Traditional Chinese localizations, and clarifies experimental menu labels (delivered to all channels without channel splitting for this beta):
+
+#### What's New & Improvements
+
+- **Japanese, Korean, and Traditional Chinese Localizations**: Added complete `ja`, `ko`, and `zh-Hant` localizations for both the main RateSync app (34 keys) and the desktop widget extension (4 keys).
+- **Clearer Experimental Menu Labels**: Updated two toggles across all five languages (`en`, `zh-Hans`, `ja`, `ko`, `zh-Hant`): **Pause to Prevent Pops (External DAC)** and **Smart Multi-App Audio Detection (Needs Permission)**.
+
+#### Fixes & Hardening
+
+- **Fixed Missing Widget Artwork on macOS 15.4+**: Falls back to `MediaRemoteAdapter get` via the Apple-signed helper when in-process private `MediaRemote` access returns `nil`, unifies artwork merging and empty-string vs. `nil` field matching across all verified paths, and restores NetEase Music, QQ Music, and paused-state notifications.
+- **Same-Track Artwork Preservation**: Preserves already persisted widget artwork when a duplicate same-track update arrives without cover data.
+
+This is a pre-release beta delivered across all channels for this release. Please report any issues via GitHub Issues!
+
+[View full release notes on GitHub](https://github.com/BiKing567/RateSync/releases/tag/v3.3.0-beta.4)
+]]></description>
+            <enclosure url="https://github.com/BiKing567/RateSync/releases/download/v3.3.0-beta.4/RateSync-3.3.0-beta.4.dmg" sparkle:version="52" sparkle:shortVersionString="3.3.0" sparkle:edSignature="FKgzra/+5JtRGCOVs7pCCGpDXsPg2BGFIxefPAVidmA9ALB+h3ICIo5lnMPxHbdIkCer/QsZlLh3KWR5U+22Bg==" length="5531795" type="application/octet-stream"/>
+        </item>
+        <item>
             <title>RateSync 3.3.0 Beta 3（预发布测试版）</title>
             <pubDate>Sun, 06 Dec 2026 10:57:52 +0000</pubDate>
             <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
