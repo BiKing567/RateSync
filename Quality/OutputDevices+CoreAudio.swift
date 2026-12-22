@@ -103,7 +103,8 @@ extension OutputDevices {
 
     func recordFormatWrite(
         _ applySucceeded: Bool, change: DeviceFormatChange, sourceRate: Double,
-        sourceBitDepth: Int?, currentOutputBitDepth: Int?, generation: UInt64
+        sourceBitDepth: Int?, currentOutputBitDepth: Int?, generation: UInt64,
+        sourceLogDate: Date? = nil, bundleID: String? = nil
     ) {
         let defaultDevice = change.device
         let suitableFormat = change.format
@@ -134,6 +135,12 @@ extension OutputDevices {
         )
         updateSampleRate(suitableFormat.mSampleRate, bitDepth: finalAppliedBitDepth, runUserScript: true)
         cancelRetryTimer()
+        if let sourceLogDate {
+            recordAudioQueueLogConsumption(
+                for: bundleID ?? currentTrack.flatMap { Self.resolveBundleIdentifier(track: $0) },
+                logDate: sourceLogDate
+            )
+        }
         if let currentTrack {
             recordConfirmedMatch(
                 track: currentTrack, deviceUID: defaultDevice.uid, sampleRate: suitableFormat.mSampleRate,

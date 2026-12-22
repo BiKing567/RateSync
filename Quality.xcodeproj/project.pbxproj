@@ -90,6 +90,10 @@
 		D1A700000000000000000001 /* RateSyncLoggingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1A700000000000000000002 /* RateSyncLoggingTests.swift */; };
 		ED4BD2FD8D97481D96BD2EA3 /* CMPlayerStuff.swift in RateSyncTests Sources */ = {isa = PBXBuildFile; fileRef = 1272AAAD280DC68A00FD72BA /* CMPlayerStuff.swift */; };
 		1C67B097713440E085C7506B /* Sweep in RateSyncTests Frameworks */ = {isa = PBXBuildFile; productRef = 692721F23B034ACBBAF01A3A /* Sweep */; };
+		BFA000502E10000100320001 /* AudioProcessMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFB000012E10000100320001 /* AudioProcessMonitor.swift */; };
+		BFA000512E10000100320001 /* AppleMusicService.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFA000022E10000100320001 /* AppleMusicService.swift */; };
+		BFA000522E10000100320001 /* MediaRemoteSampleRateProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF5A88A02E0F00000032F001 /* MediaRemoteSampleRateProbe.swift */; };
+		BFA000532E10000100320001 /* MediaRemoteAdapter in RateSyncTests Frameworks */ = {isa = PBXBuildFile; productRef = BFA000542E10000100320001 /* MediaRemoteAdapter */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -220,6 +224,7 @@
 			files = (
 				BFA000162E10000100320001 /* XCTest.framework in Frameworks */,
 				1C67B097713440E085C7506B /* Sweep in RateSyncTests Frameworks */,
+				BFA000532E10000100320001 /* MediaRemoteAdapter in RateSyncTests Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -403,6 +408,7 @@
 			name = RateSyncTests;
 			packageProductDependencies = (
 				692721F23B034ACBBAF01A3A /* Sweep */,
+				BFA000542E10000100320001 /* MediaRemoteAdapter */,
 			);
 			productName = RateSyncTests;
 			productReference = BFA000052E10000100320001 /* RateSyncTests.xctest */;
@@ -577,6 +583,9 @@
 				BFF000062E10000100320001 /* TrackFormatCache.swift in Sources */,
 				BFF000082E10000100320001 /* AppleMusicSessionState.swift in Sources */,
 				BFF0000A2E10000100320001 /* OutputDeviceStateTests.swift in Sources */,
+				BFA000502E10000100320001 /* AudioProcessMonitor.swift in Sources */,
+				BFA000512E10000100320001 /* AppleMusicService.swift in Sources */,
+				BFA000522E10000100320001 /* MediaRemoteSampleRateProbe.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -750,7 +759,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 52;
+				CURRENT_PROJECT_VERSION = 53;
 				DEVELOPMENT_ASSET_PATHS = "\"Quality/Preview Content\"";
 				DEVELOPMENT_TEAM = 797KR7FB2M;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -785,7 +794,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 52;
+				CURRENT_PROJECT_VERSION = 53;
 				DEVELOPMENT_ASSET_PATHS = "\"Quality/Preview Content\"";
 				DEVELOPMENT_TEAM = 797KR7FB2M;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -843,7 +852,7 @@
 				CODE_SIGN_ENTITLEMENTS = RateSyncWidget/RateSyncWidget.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 52;
+				CURRENT_PROJECT_VERSION = 53;
 				DEVELOPMENT_TEAM = 797KR7FB2M;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = RateSyncWidget/Info.plist;
@@ -864,7 +873,7 @@
 				CODE_SIGN_ENTITLEMENTS = RateSyncWidget/RateSyncWidget.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 52;
+				CURRENT_PROJECT_VERSION = 53;
 				DEVELOPMENT_TEAM = 797KR7FB2M;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = RateSyncWidget/Info.plist;
@@ -979,6 +988,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 1272AAAF280DC71B00FD72BA /* XCRemoteSwiftPackageReference "Sweep" */;
 			productName = Sweep;
+		};
+		BFA000542E10000100320001 /* MediaRemoteAdapter */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = BF342D7A2E0935980032F398 /* XCRemoteSwiftPackageReference "mediaremote-adapter" */;
+			productName = MediaRemoteAdapter;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

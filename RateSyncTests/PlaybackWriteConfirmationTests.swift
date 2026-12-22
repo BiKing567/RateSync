@@ -559,4 +559,21 @@ final class PlaybackWriteConfirmationTests: XCTestCase {
         XCTAssertEqual(harness.discoveredTrackIdentifiers, ["ID-B"])
         XCTAssertFalse(harness.coordinator.isCheckPending)
     }
+
+    func testTimeoutRejectsOnceAndIgnoresLateBatchReplies() {
+        let harness = makeMixedHarness()
+        harness.resolver.peerDelay = 3.0
+        harness.confirm(sampleRate: 96_000, bitDepth: 24, expectedTrackIdentifier: "track-1")
+        harness.clock.run()
+
+        XCTAssertTrue(harness.rateWrites.isEmpty)
+        XCTAssertTrue(harness.depthWrites.isEmpty)
+        XCTAssertEqual(harness.rate, 44_100)
+        XCTAssertEqual(harness.depth, 32)
+        XCTAssertFalse(harness.coordinator.isCheckPending)
+        XCTAssertEqual(harness.rejections.count, 1)
+        XCTAssertEqual(harness.rejections.first?.bundleID, target)
+        XCTAssertEqual(harness.rejections.first?.status, .unknown)
+        XCTAssertEqual(harness.rejections.first?.hasOtherAudioSource, true)
+    }
 }

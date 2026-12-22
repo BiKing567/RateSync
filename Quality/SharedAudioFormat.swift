@@ -13,13 +13,22 @@ struct SharedAudioFormat: Equatable {
 struct SharedNowPlayingTrack: Equatable {
     let title: String?
     let artist: String?
+    let album: String?
     let artworkDataBase64: String?
     let artworkData: Data?
     let updatedAt: Date
 
-    init(title: String?, artist: String?, artworkDataBase64: String?, artworkData: Data? = nil, updatedAt: Date) {
+    init(
+        title: String?,
+        artist: String?,
+        album: String? = nil,
+        artworkDataBase64: String?,
+        artworkData: Data? = nil,
+        updatedAt: Date
+    ) {
         self.title = title
         self.artist = artist
+        self.album = album
         self.artworkDataBase64 = artworkDataBase64
         self.artworkData = artworkData
         self.updatedAt = updatedAt
@@ -60,6 +69,7 @@ enum RateSyncWidgetConfiguration {
         var formatUpdatedAt: Date? = nil
         var title: String? = nil
         var artist: String? = nil
+        var album: String? = nil
         var artworkDataBase64: String? = nil
         var trackUpdatedAt: Date? = nil
         var formatClearedAt: Date? = nil
@@ -75,6 +85,7 @@ enum RateSyncWidgetConfiguration {
     private static let formatUpdatedAtKey = "widgetUpdatedAt"
     private static let titleKey = "nowPlaying.title"
     private static let artistKey = "nowPlaying.artist"
+    private static let albumKey = "nowPlaying.album"
     private static let artworkKey = "nowPlaying.artworkDataBase64"
     private static let updatedAtKey = "nowPlaying.updatedAt"
     private static let formatClearedAtKey = "widgetFormatClearedAt"
@@ -145,6 +156,7 @@ enum RateSyncWidgetConfiguration {
         return SharedNowPlayingTrack(
             title: state.title,
             artist: state.artist,
+            album: state.album,
             artworkDataBase64: artworkBase64,
             artworkData: artworkData,
             updatedAt: updatedAt
@@ -204,12 +216,19 @@ enum RateSyncWidgetConfiguration {
         }
     }
 
-    static func saveNowPlayingTrack(title: String?, artist: String?, artworkDataBase64: String?, updatedAt: Date = Date()) {
+    static func saveNowPlayingTrack(
+        title: String?,
+        artist: String?,
+        album: String? = nil,
+        artworkDataBase64: String?,
+        updatedAt: Date = Date()
+    ) {
         let artworkData = sanitizedArtworkData(artworkDataBase64)
         let sanitizedBase64 = artworkData != nil ? artworkDataBase64 : nil
         updateState(artworkDataOverride: (artworkData, sanitizedBase64)) {
             $0.title = title
             $0.artist = artist
+            $0.album = album
             $0.artworkDataBase64 = sanitizedBase64
             $0.trackUpdatedAt = updatedAt
             $0.trackClearedAt = nil
@@ -220,6 +239,7 @@ enum RateSyncWidgetConfiguration {
         updateState(artworkDataOverride: (nil, nil)) {
             $0.title = nil
             $0.artist = nil
+            $0.album = nil
             $0.artworkDataBase64 = nil
             $0.trackUpdatedAt = nil
             $0.trackClearedAt = clearedAt
@@ -236,16 +256,24 @@ enum RateSyncWidgetConfiguration {
         existing: SharedNowPlayingTrack?,
         incomingTitle: String?,
         incomingArtist: String?,
+        incomingAlbum: String? = nil,
         incomingArtworkBase64: String?,
         force: Bool
     ) -> (shouldPersist: Bool, artworkBase64: String?) {
         let artwork = sanitizedArtworkDataBase64(incomingArtworkBase64)
+        let existingAlbum = normalizedMetadataField(existing?.album)
+        let normalizedIncomingAlbum = normalizedMetadataField(incomingAlbum)
+        let albumsConflict = existingAlbum != nil
+            && normalizedIncomingAlbum != nil
+            && existingAlbum != normalizedIncomingAlbum
         let sameTitleAndArtist = existing != nil
             && normalizedMetadataField(existing?.title) == normalizedMetadataField(incomingTitle)
             && normalizedMetadataField(existing?.artist) == normalizedMetadataField(incomingArtist)
+            && !albumsConflict
         if sameTitleAndArtist, artwork == nil {
             guard force else { return (false, nil) }
-            let preserved = existing?.artworkDataBase64 ?? existing?.artworkData?.base64EncodedString()
+            let preserved = sanitizedArtworkDataBase64(existing?.artworkDataBase64)
+                ?? existing?.artworkData?.base64EncodedString()
             return (true, preserved)
         }
         let changed = !sameTitleAndArtist
@@ -331,6 +359,7 @@ enum RateSyncWidgetConfiguration {
             formatUpdatedAt: effectiveFormat?.formatUpdatedAt,
             title: effectiveTrack?.title,
             artist: effectiveTrack?.artist,
+            album: effectiveTrack?.album,
             artworkDataBase64: effectiveTrack?.artworkDataBase64,
             trackUpdatedAt: effectiveTrack?.trackUpdatedAt,
             formatClearedAt: effectiveFormatClearedAt,
@@ -454,6 +483,7 @@ enum RateSyncWidgetConfiguration {
             formatUpdatedAt: values[formatUpdatedAtKey] as? Date,
             title: values[titleKey] as? String,
             artist: values[artistKey] as? String,
+            album: values[albumKey] as? String,
             artworkDataBase64: sanitizedArtworkDataBase64(values[artworkKey] as? String),
             trackUpdatedAt: values[updatedAtKey] as? Date,
             formatClearedAt: values[formatClearedAtKey] as? Date,

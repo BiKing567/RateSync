@@ -52,6 +52,25 @@ enum MediaRemoteSampleRateProbe {
     private static let pidBundleCacheLock = NSLock()
     private static var pidBundleCache: [pid_t: (bundleID: String, expiresAt: TimeInterval)] = [:]
 
+    private static let adapterController = MediaController()
+    private static let adapterFetchLock = NSLock()
+    private static let adapterCoalescingMaxAge: TimeInterval = 0.2
+    private static var adapterFetchSession: AdapterFetchSession?
+
+    private final class AdapterFetchSession {
+        let startedAt: TimeInterval
+        var waiters: [(includeArtwork: Bool, completion: (NowPlayingSnapshot?) -> Void)]
+
+        init(
+            startedAt: TimeInterval,
+            includeArtwork: Bool,
+            completion: @escaping (NowPlayingSnapshot?) -> Void
+        ) {
+            self.startedAt = startedAt
+            self.waiters = [(includeArtwork, completion)]
+        }
+    }
+
     struct NowPlayingSnapshot {
         let trackInfo: TrackInfo
         let trackIdentifier: String?
@@ -142,6 +161,107 @@ enum MediaRemoteSampleRateProbe {
 
     static func fetchNowPlayingInfo(includeArtwork: Bool = true, completion: @escaping (TrackInfo?) -> Void) {
         fetchNowPlayingSnapshot(includeArtwork: includeArtwork) { completion($0?.trackInfo) }
+    }
+
+    static func fetchLiveNowPlayingInfo(includeArtwork: Bool = true, completion: @escaping (TrackInfo?) -> Void) {
+        fetchLiveNowPlayingSnapshot(includeArtwork: includeArtwork) { completion($0?.trackInfo) }
+    }
+
+    /// Uses the cheap in-process MediaRemote probe first, then falls back to the
+    /// MediaRemoteAdapter subprocess on macOS versions where the in-process probe
+    /// returns nil, malformed metadata, or times out.
+    static func fetchLiveNowPlayingSnapshot(includeArtwork: Bool = true, completion: @escaping (NowPlayingSnapshot?) -> Void) {
+        let probe = OneShotCompletion<NowPlayingSnapshot?> { snapshot in
+            if let validSnapshot = validatedLiveSnapshot(snapshot) {
+                completion(validSnapshot)
+            } else {
+                fetchAdapterNowPlayingSnapshot(includeArtwork: includeArtwork, completion: completion)
+            }
+        }
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        queue.asyncAfter(deadline: .now() + 0.3) { probe.complete(nil) }
+        fetchNowPlayingSnapshot(includeArtwork: includeArtwork) { snapshot in
+            probe.complete(snapshot)
+        }
+    }
+
+    static func validatedLiveSnapshot(_ snapshot: NowPlayingSnapshot?) -> NowPlayingSnapshot? {
+        guard let snapshot else { return nil }
+        let payload = snapshot.trackInfo.payload
+        guard (payload.PID ?? 0) > 0,
+              let bundleIdentifier = payload.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleIdentifier.isEmpty,
+              let title = payload.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !title.isEmpty else { return nil }
+        return snapshot
+    }
+
+    static func canCoalesceAdapterFetch(startedAt: TimeInterval, now: TimeInterval) -> Bool {
+        let age = now - startedAt
+        return age >= 0 && age <= adapterCoalescingMaxAge
+    }
+
+    private static func fetchAdapterNowPlayingSnapshot(includeArtwork: Bool, completion: @escaping (NowPlayingSnapshot?) -> Void) {
+        let now = ProcessInfo.processInfo.systemUptime
+        adapterFetchLock.lock()
+        if let session = adapterFetchSession,
+           canCoalesceAdapterFetch(startedAt: session.startedAt, now: now) {
+            session.waiters.append((includeArtwork, completion))
+            adapterFetchLock.unlock()
+            return
+        }
+        let session = AdapterFetchSession(
+            startedAt: now, includeArtwork: includeArtwork, completion: completion
+        )
+        adapterFetchSession = session
+        adapterFetchLock.unlock()
+
+        let finish = OneShotCompletion<TrackInfo?> { trackInfo in
+            adapterFetchLock.lock()
+            let waiters = session.waiters
+            session.waiters.removeAll()
+            if adapterFetchSession === session {
+                adapterFetchSession = nil
+            }
+            adapterFetchLock.unlock()
+            for waiter in waiters {
+                let snapshot = trackInfo.map {
+                    NowPlayingSnapshot(
+                        trackInfo: sanitizedArtwork($0, includeArtwork: waiter.includeArtwork),
+                        trackIdentifier: nil
+                    )
+                }
+                waiter.completion(snapshot)
+            }
+        }
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        queue.asyncAfter(deadline: .now() + 1.5) { finish.complete(nil) }
+        adapterController.getTrackInfo { trackInfo in
+            finish.complete(trackInfo)
+        }
+    }
+
+    private static func sanitizedArtwork(_ trackInfo: TrackInfo, includeArtwork: Bool) -> TrackInfo {
+        guard !includeArtwork else { return trackInfo }
+        let payload = trackInfo.payload
+        return TrackInfo(payload: TrackInfo.Payload(
+            title: payload.title,
+            artist: payload.artist,
+            album: payload.album,
+            isPlaying: payload.isPlaying,
+            durationMicros: payload.durationMicros,
+            elapsedTimeMicros: payload.elapsedTimeMicros,
+            applicationName: payload.applicationName,
+            bundleIdentifier: payload.bundleIdentifier,
+            artworkDataBase64: nil,
+            artworkMimeType: payload.artworkMimeType,
+            timestampEpochMicros: payload.timestampEpochMicros,
+            PID: payload.PID,
+            shuffleMode: payload.shuffleMode,
+            repeatMode: payload.repeatMode,
+            playbackRate: payload.playbackRate,
+            artwork: nil
+        ))
     }
 
     static func fetchNowPlayingSnapshot(includeArtwork: Bool = true, completion: @escaping (NowPlayingSnapshot?) -> Void) {

@@ -147,7 +147,9 @@ class OutputDevices: ObservableObject {
     /// mid-track format change creates a new AudioQueue and therefore a new
     /// line - is still picked up on the next poll.
     static let logStatsTTL: TimeInterval = 1.5
-    static let emptyLogStatsTTL: TimeInterval = 0.45
+    /// Shorter negative cache for empty scans: coalesces back-to-back calls
+    /// within 250 ms without blocking the 500 ms retry interval.
+    static let emptyLogStatsTTL: TimeInterval = 0.25
     let logStatsCacheLock = NSLock()
     private var logStatsCacheEpoch: UInt64 = 0
     /// Caches parsed OSLog stats keyed by `(process, generation, since)`.
@@ -208,6 +210,9 @@ class OutputDevices: ObservableObject {
     var confirmedPlayerFormats = [String: ConfirmedPlayerSourceFormat]()
     var lastTrackChangeDatesByPlayer = [String: Date]()
     var trackStartedAtByPlayer = [String: Date]()
+    var currentTrackAudioQueueLogDateByPlayer = [String: Date]()
+    var previousTrackAudioQueueLogDateByPlayer = [String: Date]()
+    var previousTrackStartedAtByPlayer = [String: Date]()
     var previousTrack: MediaTrack?
     var currentTrack: MediaTrack?
     private var pendingNowPlayingClear: DispatchWorkItem?
@@ -392,12 +397,13 @@ class OutputDevices: ObservableObject {
             existing: shared,
             incomingTitle: payload.title,
             incomingArtist: payload.artist,
+            incomingAlbum: payload.album,
             incomingArtworkBase64: payload.artworkDataBase64,
             force: force
         )
         guard decision.shouldPersist else { return }
         RateSyncWidgetConfiguration.saveNowPlayingTrack(
-            title: payload.title, artist: payload.artist,
+            title: payload.title, artist: payload.artist, album: payload.album,
             artworkDataBase64: decision.artworkBase64, updatedAt: eventDate ?? Date()
         )
         reloadWidgetTimeline(reason: reason)
@@ -618,7 +624,7 @@ class OutputDevices: ObservableObject {
     }
 
     func reevaluateNowPlaying() {
-        MediaRemoteSampleRateProbe.fetchNowPlayingInfo { [weak self] trackInfo in
+        MediaRemoteSampleRateProbe.fetchLiveNowPlayingInfo { [weak self] trackInfo in
             guard let self, let trackInfo else {
                 RateSyncLog.switching.info("[Reevaluate] now playing snapshot unavailable, preserving current widget track")
                 return
@@ -699,7 +705,25 @@ class OutputDevices: ObservableObject {
         if trackChanged {
             if let currentTrack { trackFormatCache.remove(currentTrack) }
             if let previousTrack { trackFormatCache.remove(previousTrack) }
-            resetTrackWindow(trackStartedAt: eventDate ?? Date(), clearTrackIdentifiers: true, updatePlayerMaps: true)
+            let newTrackStartedAt = eventDate ?? Date()
+            if let bundleID = Self.resolveBundleIdentifier(track: incomingTrack) {
+                if let consumedDate = currentTrackAudioQueueLogDateByPlayer[bundleID] {
+                    if let previousDate = previousTrackAudioQueueLogDateByPlayer[bundleID] {
+                        previousTrackAudioQueueLogDateByPlayer[bundleID] = max(previousDate, consumedDate)
+                    } else {
+                        previousTrackAudioQueueLogDateByPlayer[bundleID] = consumedDate
+                    }
+                }
+                currentTrackAudioQueueLogDateByPlayer.removeValue(forKey: bundleID)
+                if let previousStartedAt = trackStartedAtByPlayer[bundleID], previousStartedAt < newTrackStartedAt {
+                    if let existing = previousTrackStartedAtByPlayer[bundleID] {
+                        previousTrackStartedAtByPlayer[bundleID] = max(existing, previousStartedAt)
+                    } else {
+                        previousTrackStartedAtByPlayer[bundleID] = previousStartedAt
+                    }
+                }
+            }
+            resetTrackWindow(trackStartedAt: newTrackStartedAt, clearTrackIdentifiers: true, updatePlayerMaps: true)
             scheduleAppleMusicEQUpdate()
         } else if isAppleMusicSource {
             appleMusic.invalidatePlaybackStateCache()
@@ -741,12 +765,28 @@ class OutputDevices: ObservableObject {
         }
 
         if trackChanged && !isAppleMusicSource && newTrack.payload.isPlaying == false {
-            formatProbeBudget.setPaused(true)
-            return
+            if !hasActiveCoreAudioOutput(for: incomingTrack, on: controlledOutputDevice) {
+                formatProbeBudget.setPaused(true)
+                return
+            }
+            RateSyncLog.switching.info("[Probe] ignoring transient paused track transition while CoreAudio output remains active")
         }
         if !isMultiPlayerConflictActiveOnProcessQueue {
             switchLatestSampleRate(for: incomingTrack, generation: currentTrackGeneration)
         }
+    }
+
+    func hasActiveCoreAudioOutput(
+        for track: MediaTrack,
+        on device: AudioDevice?,
+        in processes: [AudioProcessSnapshot]? = nil
+    ) -> Bool {
+        ActiveCoreAudioOutputPolicy.hasActiveOutput(
+            in: processes ?? audioProcessMonitor.currentAudioProcesses(),
+            on: device?.id,
+            pid: track.pid,
+            bundleIdentifier: Self.resolveBundleIdentifier(track: track)
+        )
     }
 
     func resumeFormatProbing(at resumedAt: Date) {

@@ -1,5 +1,7 @@
+import CoreAudio
 import CoreAudioTypes
 import Foundation
+import MediaRemoteAdapter
 import XCTest
 
 final class SwitchingSupportTests: XCTestCase {
@@ -340,6 +342,180 @@ final class SwitchingSupportTests: XCTestCase {
         // 3. Contrast: if someone erroneously passed a widened threshold (998.0) to parseAudioQueueConsoleLogs:
         let widenedParsed = CMPlayerParser.parseAudioQueueConsoleLogs(entries, since: Date(timeIntervalSince1970: 998.0))
         XCTAssertEqual(widenedParsed.first?.sampleRate, 96_000, "Demonstrates that widening to 2s re-introduces the stale 96 kHz converter, confirming why AudioQueue boundary must stay consistent.")
+    }
+
+    func testAudioQueueLogBoundaryPolicyUsesPrebufferedLookbackWithoutPreviousConsumption() {
+        let boundary = Date(timeIntervalSince1970: 1_000)
+
+        XCTAssertNil(
+            AudioQueueLogBoundaryPolicy.prebufferedFallbackSince(
+                trackChangeBoundary: nil,
+                previousTrackConsumedLogDate: nil
+            )
+        )
+        XCTAssertEqual(
+            AudioQueueLogBoundaryPolicy.prebufferedFallbackSince(
+                trackChangeBoundary: boundary,
+                previousTrackConsumedLogDate: nil
+            ),
+            boundary.addingTimeInterval(-AudioQueueLogBoundaryPolicy.prebufferedLookbackWindow)
+        )
+    }
+
+    func testAudioQueueLogBoundaryPolicyClampsAfterPreviousTrackAndRejectsPastBoundary() {
+        let boundary = Date(timeIntervalSince1970: 1_000)
+
+        let previous = boundary.addingTimeInterval(-4.0)
+        XCTAssertEqual(
+            AudioQueueLogBoundaryPolicy.prebufferedFallbackSince(
+                trackChangeBoundary: boundary,
+                previousTrackConsumedLogDate: previous
+            ),
+            previous.addingTimeInterval(0.001)
+        )
+
+        // Older consumption dates below the lookback floor still use the floor.
+        XCTAssertEqual(
+            AudioQueueLogBoundaryPolicy.prebufferedFallbackSince(
+                trackChangeBoundary: boundary,
+                previousTrackConsumedLogDate: boundary.addingTimeInterval(-30.0)
+            ),
+            boundary.addingTimeInterval(-AudioQueueLogBoundaryPolicy.prebufferedLookbackWindow)
+        )
+
+        XCTAssertNil(
+            AudioQueueLogBoundaryPolicy.prebufferedFallbackSince(
+                trackChangeBoundary: boundary,
+                previousTrackConsumedLogDate: boundary
+            )
+        )
+        XCTAssertNil(
+            AudioQueueLogBoundaryPolicy.prebufferedFallbackSince(
+                trackChangeBoundary: boundary,
+                previousTrackConsumedLogDate: boundary.addingTimeInterval(1.0)
+            )
+        )
+    }
+
+    func testAudioQueueLogBoundaryPolicyRetainsPrebufferedConverterAndExcludesPreviousTrackLog() {
+        let eventDate = Date(timeIntervalSince1970: 1_000)
+        let trackChangeBoundary = eventDate.addingTimeInterval(-0.5)
+        let previousTrackLogDate = eventDate.addingTimeInterval(-4.0)
+        let prebufferedConverterDate = eventDate.addingTimeInterval(-1.2)
+        let entries = [
+            SimpleConsole(
+                date: prebufferedConverterDate,
+                message: "AudioConverter from 2 ch, 96000 Hz, lpcm (0x00000016) 24-bit big-endian signed integer to 2 ch, 48000 Hz, Float32"
+            ),
+            SimpleConsole(
+                date: previousTrackLogDate,
+                message: "AudioConverter from 2 ch, 44100 Hz, lpcm (0x00000016) 16-bit big-endian signed integer to 2 ch, 48000 Hz, Float32"
+            )
+        ]
+
+        let fallbackSince = AudioQueueLogBoundaryPolicy.prebufferedFallbackSince(
+            trackChangeBoundary: trackChangeBoundary,
+            previousTrackConsumedLogDate: previousTrackLogDate
+        )
+        XCTAssertEqual(fallbackSince, previousTrackLogDate.addingTimeInterval(0.001))
+
+        let stats = fallbackSince.map { since in
+            CMPlayerParser.parseAudioQueueConsoleLogs(entries, since: since).filter { $0.date >= since }
+        } ?? []
+        XCTAssertEqual(stats.count, 1)
+        XCTAssertEqual(stats.first?.sampleRate, 96_000)
+        XCTAssertEqual(stats.first?.bitDepth, 24)
+        XCTAssertTrue(stats.allSatisfy { $0.date > previousTrackLogDate })
+    }
+
+    func testPlayerPlaybackStatusResolverUsesInjectedLiveSnapshotForNetEase() {
+        let netEase = PlayerProfile.neteaseMusic.bundleIdentifier
+        let pid: pid_t = 4242
+        let launchDate = Date(timeIntervalSince1970: 500)
+        var liveSnapshot: MediaRemoteSampleRateProbe.NowPlayingSnapshot?
+        let resolver = PlayerPlaybackStatusResolver(
+            appleMusic: AppleMusicService(),
+            liveSnapshotProvider: { completion in
+                completion(liveSnapshot)
+            },
+            runningAppLookup: { bundleID in
+                bundleID == netEase
+                    ? PlayerRunningApplication(processIdentifier: pid, launchDate: launchDate)
+                    : nil
+            },
+            runningAppByPIDLookup: { lookupPID, bundleID in
+                lookupPID == pid && bundleID == netEase
+                    ? PlayerRunningApplication(processIdentifier: pid, launchDate: launchDate)
+                    : nil
+            }
+        )
+
+        let record = netEaseTrackRecord(pid: pid)
+        let testCases: [(snapshot: MediaRemoteSampleRateProbe.NowPlayingSnapshot?, expected: PlayerPlaybackStatus)] = [
+            (netEaseSnapshot(pid: pid, isPlaying: true), .playing),
+            (netEaseSnapshot(pid: pid, isPlaying: false), .paused),
+            (nil, .unknown)
+        ]
+
+        for testCase in testCases {
+            liveSnapshot = testCase.snapshot
+            let liveStatus = awaitPlaybackStatus { completion in
+                resolver.resolvePlaybackStatus(
+                    for: netEase,
+                    activeProcessIDs: [pid],
+                    latestRecord: record,
+                    hasOtherAudioSource: false,
+                    requiresLiveEvidence: true,
+                    completion: completion
+                )
+            }
+            XCTAssertEqual(liveStatus, testCase.expected)
+
+            let directStatus = awaitPlaybackStatus { completion in
+                resolver.resolveDirectTrackPlaybackStatus(
+                    for: netEase,
+                    activeProcessIDs: [pid],
+                    latestRecord: record,
+                    completion: completion
+                )
+            }
+            XCTAssertEqual(directStatus, testCase.expected)
+        }
+    }
+
+    private func netEaseTrackRecord(pid: pid_t) -> PlayerTrackRecord {
+        let bundleID = PlayerProfile.neteaseMusic.bundleIdentifier
+        let trackInfo = TrackInfo(payload: TrackInfo.Payload(
+            title: "Track", artist: "Artist", album: "Album",
+            isPlaying: true, bundleIdentifier: bundleID, PID: pid
+        ))
+        return PlayerTrackRecord(
+            trackInfo: trackInfo, bundleIdentifier: bundleID,
+            processID: pid, recordedAt: Date()
+        )
+    }
+
+    private func netEaseSnapshot(
+        pid: pid_t, isPlaying: Bool
+    ) -> MediaRemoteSampleRateProbe.NowPlayingSnapshot {
+        let trackInfo = TrackInfo(payload: TrackInfo.Payload(
+            title: "Track", artist: "Artist", album: "Album",
+            isPlaying: isPlaying, bundleIdentifier: PlayerProfile.neteaseMusic.bundleIdentifier, PID: pid
+        ))
+        return MediaRemoteSampleRateProbe.NowPlayingSnapshot(trackInfo: trackInfo, trackIdentifier: nil)
+    }
+
+    private func awaitPlaybackStatus(
+        _ operation: (@escaping (PlayerPlaybackStatus) -> Void) -> Void
+    ) -> PlayerPlaybackStatus {
+        let completed = expectation(description: "playback status resolved")
+        var resolved: PlayerPlaybackStatus?
+        operation { status in
+            resolved = status
+            completed.fulfill()
+        }
+        wait(for: [completed], timeout: 2.0)
+        return resolved ?? .unknown
     }
 
     func testLogStatsCachePolicyAudioQueueKeyDifferentiatesSinceAndGeneration() {
@@ -2064,7 +2240,7 @@ final class SwitchingSupportTests: XCTestCase {
         for index in 0..<48 {
             autoreleasepool {
                 let payload = HeavyPayload(id: index)
-                weak var weakPayload = payload
+                weak let weakPayload = payload
                 weakRefs.append({ weakPayload })
                 let shouldSchedule = coalescer.enqueue(payload)
                 if index == 0 {
@@ -2407,7 +2583,6 @@ final class SwitchingSupportTests: XCTestCase {
         // Device rejected format change and remained at 16-bit.
         let deviceUID = "DAC-1"
         let rate: Float64 = 44_100
-        let targetBitDepth = 24
         let currentDeviceBitDepth = 16
 
         // Old state before failure:
@@ -2487,7 +2662,7 @@ final class SwitchingSupportTests: XCTestCase {
         for index in 0..<32 {
             autoreleasepool {
                 let payload = HeavyArtworkPayload(id: index)
-                weak var weakPayload = payload
+                weak let weakPayload = payload
                 weakRefs.append({ weakPayload })
                 let isDrainScheduled = coalescer.enqueue(payload)
                 if index == 0 {
@@ -2548,13 +2723,10 @@ final class SwitchingSupportTests: XCTestCase {
 
     func testFallbackFormatReadbackPreservesPendingCandidateForRetry() {
         let targetRate: Float64 = 44_100
-        let targetBitDepth = 24
         let fallbackRate: Float64 = 44_100
         let fallbackBitDepth = 16
 
         // Simulate state updates after format failure
-        var previousSampleRate: Float64? = nil
-        var previousBitDepth: Int? = nil
         var pendingCandidate: RateGateDecisionPolicy.CandidateTracking? = RateGateDecisionPolicy.CandidateTracking(
             rate: targetRate,
             generation: 1,
@@ -2566,11 +2738,11 @@ final class SwitchingSupportTests: XCTestCase {
             bitDepth: Int?,
             preserveCandidate: Bool = false
         ) {
-            previousSampleRate = sampleRate
+            _ = sampleRate
+            _ = bitDepth
             if !preserveCandidate {
                 pendingCandidate = nil
             }
-            previousBitDepth = bitDepth
         }
 
         // The actual bug: when reading back fallback device rate, calling updateSampleRate wiped pendingCandidate.
@@ -3767,6 +3939,260 @@ final class SwitchingSupportTests: XCTestCase {
                 now: recoveredAt.addingTimeInterval(1.0)
             )
         )
+    }
+
+    func testTransientTrackTransitionPauseContinuesProbingWhileSameTrackPausePausesIt() {
+        let deviceID: AudioObjectID = 128
+        let spotify = PlayerProfile.spotify.bundleIdentifier
+        let processes = [
+            AudioProcessSnapshot(
+                pid: 42,
+                bundleIdentifier: spotify,
+                isRunningOutput: true,
+                outputDeviceIDs: [deviceID]
+            )
+        ]
+        let hasActiveOutput = ActiveCoreAudioOutputPolicy.hasActiveOutput(
+            in: processes,
+            on: deviceID,
+            pid: 42,
+            bundleIdentifier: spotify
+        )
+        XCTAssertTrue(hasActiveOutput)
+        XCTAssertFalse(
+            ActiveCoreAudioOutputPolicy.hasActiveOutput(
+                in: processes,
+                on: 99,
+                pid: 42,
+                bundleIdentifier: spotify
+            )
+        )
+
+        // Track switch with a transient paused notification while CoreAudio output
+        // remains active must advance the track without pausing probing.
+        let transient = PlayerTrackInfoPolicy.isTransientTransitionPause(
+            isPlaying: false,
+            isSameSong: false,
+            shouldAccept: true,
+            bundleIdentifier: spotify,
+            hasActiveCoreAudioOutput: hasActiveOutput
+        )
+        XCTAssertTrue(transient)
+        let transientPauses = PlayerTrackInfoPolicy.shouldPauseForStopEvent(
+            isPlaying: false,
+            isTransientTransitionPause: transient
+        )
+        XCTAssertFalse(transientPauses)
+        var transientProbingPaused = false
+        var transientTrackAdvanced = false
+        if transientPauses {
+            transientProbingPaused = true
+        } else {
+            transientTrackAdvanced = true
+        }
+        XCTAssertFalse(transientProbingPaused)
+        XCTAssertTrue(transientTrackAdvanced)
+
+        // Genuine same-track pause takes the pause branch and pauses probing.
+        let sameTrackPause = PlayerTrackInfoPolicy.isTransientTransitionPause(
+            isPlaying: false,
+            isSameSong: true,
+            shouldAccept: true,
+            bundleIdentifier: spotify,
+            hasActiveCoreAudioOutput: hasActiveOutput
+        )
+        XCTAssertFalse(sameTrackPause)
+        let sameTrackPauses = PlayerTrackInfoPolicy.shouldPauseForStopEvent(
+            isPlaying: false,
+            isTransientTransitionPause: sameTrackPause
+        )
+        XCTAssertTrue(sameTrackPauses)
+        let sameTrackProbingPaused = sameTrackPauses
+        XCTAssertTrue(sameTrackProbingPaused)
+        XCTAssertFalse(!sameTrackPauses, "Same-track pause must keep probing paused")
+
+        // A track switch without active CoreAudio output is a genuine pause.
+        let inactiveOutputPause = PlayerTrackInfoPolicy.isTransientTransitionPause(
+            isPlaying: false,
+            isSameSong: false,
+            shouldAccept: true,
+            bundleIdentifier: spotify,
+            hasActiveCoreAudioOutput: false
+        )
+        XCTAssertFalse(inactiveOutputPause)
+
+        // Apple Music keeps its own pause handling path.
+        let appleMusicPause = PlayerTrackInfoPolicy.isTransientTransitionPause(
+            isPlaying: false,
+            isSameSong: false,
+            shouldAccept: true,
+            bundleIdentifier: PlayerProfile.appleMusic.bundleIdentifier,
+            hasActiveCoreAudioOutput: hasActiveOutput
+        )
+        XCTAssertFalse(appleMusicPause)
+    }
+
+    func testUnconsumedPreviousTrackLogsAndStartedAtFloorDoNotPolluteNextTrackLookback() {
+        let trackChangeBoundary = Date(timeIntervalSince1970: 999.5)
+        let previousTrackStartedAt = Date(timeIntervalSince1970: 990)
+        let previousTrackObservedLog = Date(timeIntervalSince1970: 995)
+        let olderTrackLog = Date(timeIntervalSince1970: 950)
+        let prebufferedConverterDate = Date(timeIntervalSince1970: 998.8)
+        let entries = [
+            SimpleConsole(
+                date: prebufferedConverterDate,
+                message: "AudioConverter from 2 ch, 96000 Hz, lpcm (0x00000016) 24-bit big-endian signed integer to 2 ch, 48000 Hz, Float32"
+            ),
+            SimpleConsole(
+                date: previousTrackObservedLog,
+                message: "AudioConverter from 2 ch, 192000 Hz, lpcm (0x00000016) 24-bit big-endian signed integer to 2 ch, 48000 Hz, Float32"
+            ),
+            SimpleConsole(
+                date: olderTrackLog,
+                message: "AudioConverter from 2 ch, 44100 Hz, lpcm (0x00000016) 16-bit big-endian signed integer to 2 ch, 48000 Hz, Float32"
+            )
+        ]
+
+        // With no consumed previous-track log observed, previousTrackStartedAt still
+        // excludes logs from even older tracks.
+        let startedAtFloor = AudioQueueLogBoundaryPolicy.prebufferedFallbackSince(
+            trackChangeBoundary: trackChangeBoundary,
+            previousTrackConsumedLogDate: nil,
+            previousTrackStartedAt: previousTrackStartedAt
+        )
+        XCTAssertEqual(startedAtFloor, previousTrackStartedAt)
+
+        let startedAtFiltered = startedAtFloor.map { since in
+            CMPlayerParser.parseAudioQueueConsoleLogs(entries, since: since).filter { $0.date >= since }
+        } ?? []
+        XCTAssertEqual(startedAtFiltered.count, 2)
+        XCTAssertEqual(startedAtFiltered.first?.sampleRate, 96_000)
+        XCTAssertFalse(startedAtFiltered.contains { $0.sampleRate == 44_100 })
+
+        // A previous-track log observed in statsFromLogs advances the floor and is
+        // excluded even when it was never consumed by a format write.
+        let observedFloor = AudioQueueLogBoundaryPolicy.prebufferedFallbackSince(
+            trackChangeBoundary: trackChangeBoundary,
+            previousTrackConsumedLogDate: previousTrackObservedLog,
+            previousTrackStartedAt: previousTrackStartedAt
+        )
+        XCTAssertEqual(observedFloor, previousTrackObservedLog.addingTimeInterval(0.001))
+
+        let observedFiltered = observedFloor.map { since in
+            CMPlayerParser.parseAudioQueueConsoleLogs(entries, since: since).filter { $0.date >= since }
+        } ?? []
+        XCTAssertEqual(observedFiltered.count, 1)
+        XCTAssertEqual(observedFiltered.first?.sampleRate, 96_000)
+        XCTAssertTrue(observedFiltered.allSatisfy { $0.date > previousTrackObservedLog })
+    }
+
+    func testMediaRemoteLiveSnapshotValidationAndAdapterCoalescingFreshness() {
+        let validTrack = TrackInfo(payload: TrackInfo.Payload(
+            title: "Song",
+            artist: "Artist",
+            album: "Album",
+            isPlaying: true,
+            bundleIdentifier: PlayerProfile.spotify.bundleIdentifier,
+            PID: 42
+        ))
+        let validSnapshot = MediaRemoteSampleRateProbe.NowPlayingSnapshot(
+            trackInfo: validTrack,
+            trackIdentifier: nil
+        )
+        XCTAssertEqual(
+            MediaRemoteSampleRateProbe.validatedLiveSnapshot(validSnapshot)?.trackInfo.payload.title,
+            "Song"
+        )
+        XCTAssertNil(MediaRemoteSampleRateProbe.validatedLiveSnapshot(nil))
+
+        let invalidSnapshots = [
+            TrackInfo(payload: TrackInfo.Payload(
+                title: "Song", isPlaying: true,
+                bundleIdentifier: PlayerProfile.spotify.bundleIdentifier, PID: 0
+            )),
+            TrackInfo(payload: TrackInfo.Payload(
+                title: "Song", isPlaying: true,
+                bundleIdentifier: "   ", PID: 42
+            )),
+            TrackInfo(payload: TrackInfo.Payload(
+                title: "   ", isPlaying: true,
+                bundleIdentifier: PlayerProfile.spotify.bundleIdentifier, PID: 42
+            ))
+        ]
+        for trackInfo in invalidSnapshots {
+            let snapshot = MediaRemoteSampleRateProbe.NowPlayingSnapshot(trackInfo: trackInfo, trackIdentifier: nil)
+            XCTAssertNil(MediaRemoteSampleRateProbe.validatedLiveSnapshot(snapshot))
+        }
+
+        XCTAssertTrue(MediaRemoteSampleRateProbe.canCoalesceAdapterFetch(startedAt: 0, now: 0))
+        XCTAssertTrue(MediaRemoteSampleRateProbe.canCoalesceAdapterFetch(startedAt: 0, now: 0.2))
+        XCTAssertTrue(MediaRemoteSampleRateProbe.canCoalesceAdapterFetch(startedAt: 100, now: 100.19))
+        XCTAssertFalse(MediaRemoteSampleRateProbe.canCoalesceAdapterFetch(startedAt: 100, now: 100.201))
+        XCTAssertFalse(MediaRemoteSampleRateProbe.canCoalesceAdapterFetch(startedAt: 100, now: 99.9))
+    }
+
+    func testWidgetTrackUpdatePreservesBinaryArtworkWhenInlineBase64IsCorrupted() {
+        let existingBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x01, 0x02])
+        let existingBase64 = existingBytes.base64EncodedString()
+        let existing = SharedNowPlayingTrack(
+            title: "Song",
+            artist: "Artist",
+            album: "Album",
+            artworkDataBase64: "not-valid-base64!!!",
+            artworkData: existingBytes,
+            updatedAt: Date()
+        )
+
+        let preserved = RateSyncWidgetConfiguration.resolvedTrackUpdate(
+            existing: existing,
+            incomingTitle: "Song",
+            incomingArtist: "Artist",
+            incomingAlbum: "Album",
+            incomingArtworkBase64: nil,
+            force: true
+        )
+        XCTAssertTrue(preserved.shouldPersist)
+        XCTAssertEqual(preserved.artworkBase64, existingBase64)
+    }
+
+    func testWidgetTrackUpdateDifferentiatesSameTitleAndArtistWithDifferentAlbums() {
+        let existing = SharedNowPlayingTrack(
+            title: "Song",
+            artist: "Artist",
+            album: "Album A",
+            artworkDataBase64: nil,
+            updatedAt: Date()
+        )
+
+        let differentAlbum = RateSyncWidgetConfiguration.resolvedTrackUpdate(
+            existing: existing,
+            incomingTitle: "Song",
+            incomingArtist: "Artist",
+            incomingAlbum: "Album B",
+            incomingArtworkBase64: nil,
+            force: false
+        )
+        XCTAssertTrue(differentAlbum.shouldPersist)
+
+        let sameAlbumWhitespace = RateSyncWidgetConfiguration.resolvedTrackUpdate(
+            existing: existing,
+            incomingTitle: " Song ",
+            incomingArtist: "Artist ",
+            incomingAlbum: " Album A ",
+            incomingArtworkBase64: nil,
+            force: false
+        )
+        XCTAssertFalse(sameAlbumWhitespace.shouldPersist)
+
+        let missingAlbum = RateSyncWidgetConfiguration.resolvedTrackUpdate(
+            existing: existing,
+            incomingTitle: "Song",
+            incomingArtist: "Artist",
+            incomingAlbum: nil,
+            incomingArtworkBase64: nil,
+            force: false
+        )
+        XCTAssertFalse(missingAlbum.shouldPersist)
     }
 
     func testWidgetTrackUpdatePreservesExistingArtworkForSameTrackWithoutArtwork() {

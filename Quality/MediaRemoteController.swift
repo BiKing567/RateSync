@@ -25,6 +25,37 @@ class MediaRemoteController {
     private var latestGenerationByBundleID: [String: Int] = [:]
     private var lastDeliveredIdentity: TrackEventIdentity?
     private var lastDeliveredAt: Date?
+    private static let trackInfoRequestTimeout: TimeInterval = 1.5
+    private static let trackInfoRequestMaxReuseAge: TimeInterval = 0.2
+
+    private final class AdapterTrackInfoRequest {
+        let startedAt: TimeInterval
+        var completions: [(TrackInfo?) -> Void]
+
+        init(startedAt: TimeInterval, completion: @escaping (TrackInfo?) -> Void) {
+            self.startedAt = startedAt
+            self.completions = [completion]
+        }
+    }
+
+    private final class TrackInfoOneShot {
+        private let lock = NSLock()
+        private var callback: ((TrackInfo?) -> Void)?
+
+        init(_ callback: @escaping (TrackInfo?) -> Void) {
+            self.callback = callback
+        }
+
+        func complete(_ value: TrackInfo?) {
+            lock.lock()
+            let callback = self.callback
+            self.callback = nil
+            lock.unlock()
+            callback?(value)
+        }
+    }
+
+    private var activeTrackInfoRequest: AdapterTrackInfoRequest?
 
     init(outputDevices: OutputDevices, directTrackVerifier: DirectTrackVerifier? = nil) {
         self.outputDevices = outputDevices
@@ -94,7 +125,8 @@ class MediaRemoteController {
             }
 
             let runDirectFallback: () -> Void = { [weak self] in
-                guard let self, let directTrackVerifier = self.directTrackVerifier else { return }
+                guard let self, self.latestGenerationByBundleID[bundleID] == generation else { return }
+                guard let directTrackVerifier = self.directTrackVerifier else { return }
                 directTrackVerifier(bundleID, pid) { directSnapshot in
                     guard let directSnapshot,
                           directSnapshot.payload.PID == pid,
@@ -106,29 +138,78 @@ class MediaRemoteController {
 
             MediaRemoteSampleRateProbe.fetchNowPlayingInfo(includeArtwork: notificationArtwork == nil) { [weak self] snapshot in
                 guard let self else { return }
-                if let snapshot,
-                   snapshot.payload.PID == pid,
-                   snapshot.payload.bundleIdentifier == bundleID,
-                   let title = snapshot.payload.title, !title.isEmpty {
-                    deliverVerified(snapshot)
-                    return
-                }
-                if snapshot == nil {
-                    self.controller.getTrackInfo { adapterSnapshot in
+                self.stateQueue.async { [weak self] in
+                    guard let self, self.latestGenerationByBundleID[bundleID] == generation else { return }
+                    if let snapshot, Self.isCompleteTrackInfo(snapshot) {
+                        if snapshot.payload.PID == pid,
+                           snapshot.payload.bundleIdentifier == bundleID {
+                            deliverVerified(snapshot)
+                        } else {
+                            runDirectFallback()
+                        }
+                        return
+                    }
+                    self.requestAdapterTrackInfo { [weak self] adapterSnapshot in
+                        guard let self, self.latestGenerationByBundleID[bundleID] == generation else { return }
                         if let adapterSnapshot,
                            adapterSnapshot.payload.PID == pid,
                            adapterSnapshot.payload.bundleIdentifier == bundleID,
                            let title = adapterSnapshot.payload.title, !title.isEmpty {
                             deliverVerified(adapterSnapshot)
-                            return
+                        } else {
+                            runDirectFallback()
                         }
-                        runDirectFallback()
                     }
-                    return
                 }
-                runDirectFallback()
             }
         }
+    }
+
+    private func requestAdapterTrackInfo(completion: @escaping (TrackInfo?) -> Void) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let active = activeTrackInfoRequest,
+           Self.canReuseTrackInfoRequest(startedAt: active.startedAt, now: now) {
+            active.completions.append(completion)
+            return
+        }
+        let request = AdapterTrackInfoRequest(startedAt: now, completion: completion)
+        activeTrackInfoRequest = request
+        let finish = TrackInfoOneShot { [weak self] trackInfo in
+            self?.stateQueue.async { [weak self] in
+                self?.finishAdapterTrackInfoRequest(request, trackInfo: trackInfo)
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + Self.trackInfoRequestTimeout) {
+            finish.complete(nil)
+        }
+        controller.getTrackInfo { trackInfo in
+            finish.complete(trackInfo)
+        }
+    }
+
+    private func finishAdapterTrackInfoRequest(_ request: AdapterTrackInfoRequest, trackInfo: TrackInfo?) {
+        if activeTrackInfoRequest === request {
+            activeTrackInfoRequest = nil
+        }
+        let completions = request.completions
+        request.completions.removeAll()
+        for completion in completions {
+            completion(trackInfo)
+        }
+    }
+
+    static func canReuseTrackInfoRequest(startedAt: TimeInterval, now: TimeInterval) -> Bool {
+        let age = now - startedAt
+        return age >= 0 && age <= trackInfoRequestMaxReuseAge
+    }
+
+    private static func isCompleteTrackInfo(_ trackInfo: TrackInfo) -> Bool {
+        guard let pid = trackInfo.payload.PID, pid > 0,
+              normalizedMetadataField(trackInfo.payload.bundleIdentifier) != nil,
+              normalizedMetadataField(trackInfo.payload.title) != nil else {
+            return false
+        }
+        return true
     }
 
     private static func normalizedMetadataField(_ value: String?) -> String? {

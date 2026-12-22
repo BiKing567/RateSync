@@ -233,7 +233,7 @@ final class MultiPlayerArbitrationTests: XCTestCase {
         let supportedRates: [Double] = [44_100, 48_000, 88_200, 96_000, 192_000]
 
         // 1. Apple Music plays 96 kHz
-        var step1Action = MultiPlayerArbitrationPolicy.evaluate(
+        let step1Action = MultiPlayerArbitrationPolicy.evaluate(
             activeOutputPlayers: ["com.apple.Music"],
             playbackStatuses: ["com.apple.Music": .playing],
             supportedSampleRates: supportedRates,
@@ -242,7 +242,7 @@ final class MultiPlayerArbitrationTests: XCTestCase {
         XCTAssertEqual(step1Action, .singlePlayer(bundleIdentifier: "com.apple.Music", isTransitionFromMultiPlayer: false))
 
         // 2. Spotify joins playing -> 2 players active -> output switches to 48 kHz
-        var step2Action = MultiPlayerArbitrationPolicy.evaluate(
+        let step2Action = MultiPlayerArbitrationPolicy.evaluate(
             activeOutputPlayers: ["com.apple.Music", "com.spotify.client"],
             playbackStatuses: [
                 "com.apple.Music": .playing,
@@ -254,7 +254,7 @@ final class MultiPlayerArbitrationTests: XCTestCase {
         XCTAssertEqual(step2Action, .multiPlayerConflict(targetRate: 48_000, isSupportedByDevice: true))
 
         // 3. Pause Spotify -> Apple Music remains -> immediate match back to 96 kHz without song change
-        var step3Action = MultiPlayerArbitrationPolicy.evaluate(
+        let step3Action = MultiPlayerArbitrationPolicy.evaluate(
             activeOutputPlayers: ["com.apple.Music", "com.spotify.client"],
             playbackStatuses: [
                 "com.apple.Music": .playing,
@@ -266,7 +266,7 @@ final class MultiPlayerArbitrationTests: XCTestCase {
         XCTAssertEqual(step3Action, .singlePlayer(bundleIdentifier: "com.apple.Music", isTransitionFromMultiPlayer: true))
 
         // 4. Both pause -> 0 players playing -> keep current format (96 kHz preserved, no extra switch)
-        var step4Action = MultiPlayerArbitrationPolicy.evaluate(
+        let step4Action = MultiPlayerArbitrationPolicy.evaluate(
             activeOutputPlayers: ["com.apple.Music", "com.spotify.client"],
             playbackStatuses: [
                 "com.apple.Music": .paused,

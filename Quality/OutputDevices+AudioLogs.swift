@@ -201,15 +201,59 @@ extension OutputDevices {
         }
         RateSyncLog.switching.info("log chain for process \(processName) via AudioQueue parser")
         // AudioQueue session pairing boundary must remain consistent across retries.
-        let aqBoundary = Self.resolveBundleIdentifier(track: target).flatMap { lastTrackChangeDatesByPlayer[$0] } ?? lastTrackChangeDate
-        let stats = cachedAudioQueueStats(process: processName, since: aqBoundary)
-        return aqBoundary.map { boundary in stats.filter { $0.date >= boundary } } ?? stats
+        let bundleID = Self.resolveBundleIdentifier(track: target)
+        let aqBoundary = bundleID.flatMap { lastTrackChangeDatesByPlayer[$0] } ?? lastTrackChangeDate
+        let fallbackSince: Date? = PlayerProfile.profile(for: bundleID)?.formatDetection == .audioQueueLogs
+            ? AudioQueueLogBoundaryPolicy.prebufferedFallbackSince(
+                trackChangeBoundary: aqBoundary,
+                previousTrackConsumedLogDate: bundleID.flatMap { previousTrackAudioQueueLogDateByPlayer[$0] },
+                previousTrackStartedAt: bundleID.flatMap { previousTrackStartedAtByPlayer[$0] }
+            )
+            : nil
+        let stats = cachedAudioQueueStats(process: processName, since: aqBoundary, fallbackSince: fallbackSince)
+        let effectiveBoundary = fallbackSince ?? aqBoundary
+        let filtered = effectiveBoundary.map { boundary in stats.filter { $0.date >= boundary } } ?? stats
+        if let maxObservedDate = stats.map(\.date).max() {
+            recordAudioQueueLogObservation(for: bundleID, logDate: maxObservedDate)
+        }
+        return filtered
     }
 
-    func cachedAudioQueueStats(process: String, since: Date? = nil) -> [CMPlayerStats] {
-        let key = LogStatsCachePolicy.audioQueueCacheKey(process: process, generation: currentTrackGeneration, since: since)
+    func recordAudioQueueLogObservation(for bundleIdentifier: String?, logDate: Date) {
+        guard let bundleIdentifier,
+              PlayerProfile.profile(for: bundleIdentifier)?.formatDetection == .audioQueueLogs else { return }
+        if let existing = currentTrackAudioQueueLogDateByPlayer[bundleIdentifier] {
+            currentTrackAudioQueueLogDateByPlayer[bundleIdentifier] = max(existing, logDate)
+        } else {
+            currentTrackAudioQueueLogDateByPlayer[bundleIdentifier] = logDate
+        }
+    }
+
+    func recordAudioQueueLogConsumption(for bundleIdentifier: String?, logDate: Date) {
+        recordAudioQueueLogObservation(for: bundleIdentifier, logDate: logDate)
+    }
+
+    func cachedAudioQueueStats(process: String, since: Date? = nil, fallbackSince: Date? = nil) -> [CMPlayerStats] {
+        let baseKey = LogStatsCachePolicy.audioQueueCacheKey(process: process, generation: currentTrackGeneration, since: since)
+        let key: String
+        if let fallbackSince {
+            let fallbackKey = Int64((fallbackSince.timeIntervalSince1970 * 1000).rounded())
+            key = "\(baseKey):fb:\(fallbackKey)"
+        } else {
+            key = baseKey
+        }
         return fetchCachedLogStats(key: key, generation: currentTrackGeneration) {
-            self.getAllStats(process: process, parser: { CMPlayerParser.parseAudioQueueConsoleLogs($0, since: since) }, durationSeconds: 60)
+            self.getAllStats(process: process, parser: { logs in
+                let primary = CMPlayerParser.parseAudioQueueConsoleLogs(logs, since: since)
+                if !primary.isEmpty || fallbackSince == nil {
+                    return primary
+                }
+                if let fallbackSince {
+                    RateSyncLog.switching.info("[AudioQueueFallback] querying prebuffered window since \(fallbackSince, privacy: .public)")
+                    return CMPlayerParser.parseAudioQueueConsoleLogs(logs, since: fallbackSince)
+                }
+                return primary
+            }, durationSeconds: 60)
         }
     }
 
@@ -366,6 +410,9 @@ extension OutputDevices {
             bitDepth: currentOutputBitDepth ?? locked.bitDepth, sourceSampleRate: sampleRate,
             sourceBitDepth: sourceFormat.bitDepth, lock: hasReportedDepth, recordPlayerFormat: hasReportedDepth
         )
+        recordAudioQueueLogConsumption(
+            for: Self.resolveBundleIdentifier(track: currentTrack), logDate: sourceFormat.date
+        )
         cancelRetryTimer()
         RateSyncLog.switching.info("same track, sample rate already applied, skip")
         return true
@@ -396,6 +443,7 @@ extension OutputDevices {
                     bitDepth: appliedBitDepth, sourceSampleRate: sampleRate, sourceBitDepth: sourceFormat.bitDepth
                 )
             }
+            recordAudioQueueLogConsumption(for: bundleID, logDate: sourceFormat.date)
             RateSyncLog.switching.info("already at target format target=\(suitableFormat.mSampleRate, privacy: .public)Hz/\(suitableFormat.mBitsPerChannel, privacy: .public)bit (device at \(currentDeviceSampleRate ?? -1, privacy: .public)Hz/\(appliedBitDepth ?? -1, privacy: .public)bit), nothing to apply (left uncached)")
             return
         }
@@ -408,7 +456,11 @@ extension OutputDevices {
         let expectedTrackIdentifier = boundID ?? confirmedPlayerTrackIdentifiers[bundleID] ?? latestPlayerRecords[bundleID]?.trackIdentifier
 
         let directWrite: () -> Void = { [weak self] in
-            self?.applyConfirmedFormat(suitableFormat, to: device, sourceRate: sampleRate, sourceBitDepth: sourceFormat.bitDepth, expectedTrack: targetTrack, generation: generation)
+            self?.applyConfirmedFormat(
+                suitableFormat, to: device, sourceRate: sampleRate, sourceBitDepth: sourceFormat.bitDepth,
+                sourceFormatDate: sourceFormat.date, bundleID: bundleID,
+                expectedTrack: targetTrack, generation: generation
+            )
         }
         let confirmWrite: (@escaping () -> Void) -> Void = { [weak self] writeAction in
             self?.confirmPlaybackBeforeFormatWrite(
@@ -434,12 +486,20 @@ extension OutputDevices {
                     expectedTrackIdentifier: expectedTrackIdentifier, sampleRateMatchMode: sampleRateMatchMode,
                     onSkippedToDirectFallback: directWrite
                 ) { [weak self] success in
-                    self?.recordFormatWrite(success, change: change, sourceRate: sampleRate, sourceBitDepth: sourceFormat.bitDepth, currentOutputBitDepth: currentOutputBitDepth, generation: generation)
+                    self?.recordFormatWrite(
+                        success, change: change, sourceRate: sampleRate, sourceBitDepth: sourceFormat.bitDepth,
+                        currentOutputBitDepth: currentOutputBitDepth, generation: generation,
+                        sourceLogDate: sourceFormat.date, bundleID: bundleID
+                    )
                 }
             }
             if authorizingDACProbe != nil { beginPauseSwitch() } else { confirmWrite(beginPauseSwitch) }
         } else if change.isApplied() {
-            recordFormatWrite(true, change: change, sourceRate: sampleRate, sourceBitDepth: sourceFormat.bitDepth, currentOutputBitDepth: currentOutputBitDepth, generation: generation)
+            recordFormatWrite(
+                true, change: change, sourceRate: sampleRate, sourceBitDepth: sourceFormat.bitDepth,
+                currentOutputBitDepth: currentOutputBitDepth, generation: generation,
+                sourceLogDate: sourceFormat.date, bundleID: bundleID
+            )
         } else {
             confirmWrite(directWrite)
         }
@@ -463,7 +523,7 @@ extension OutputDevices {
             bundleID: bundleID, deviceID: deviceID, generation: generation,
             sourceSampleRate: sourceFormat.sampleRate, sourceBitDepth: sourceFormat.bitDepth,
             expectedTrackIdentifier: expectedTrackIdentifier, sampleRateMatchMode: coordMode,
-            maxLiveAnswerAge: PlaybackWriteAuthorityPolicy.maxLiveAnswerAge, timeout: 2
+            maxLiveAnswerAge: PlaybackWriteAuthorityPolicy.maxLiveAnswerAge, timeout: 4.5
         )
         let environment = PlaybackWriteConfirmationCoordinator.Environment(
             now: { ProcessInfo.processInfo.systemUptime },
@@ -504,6 +564,7 @@ extension OutputDevices {
             onDiscoveredTrackIdentifier: { [weak self] in self?.handleDiscoveredAppleMusicTrackIdentifier($0, expectedTrack: expectedTrack) },
             onRejected: { [weak self] rejectedBundleID, targetStatus, hasOtherAudioSource in
                 guard let self else { return }
+                RateSyncLog.switching.info("[PlaybackAuthority] rejected format write for \(rejectedBundleID, privacy: .public): targetStatus=\(String(describing: targetStatus), privacy: .public), hasOtherAudioSource=\(hasOtherAudioSource, privacy: .public)")
                 let status: PlayerPlaybackStatus
                 switch targetStatus { case .playing: status = .playing; case .paused: status = .paused; case .stopped: status = .stopped; case .unknown: status = .unknown }
                 self.resolvedPlaybackStatuses[rejectedBundleID] = status
@@ -517,7 +578,8 @@ extension OutputDevices {
 
     private func applyConfirmedFormat(
         _ suitableFormat: AudioStreamBasicDescription, to defaultDevice: AudioDevice,
-        sourceRate sampleRate: Double, sourceBitDepth: Int?, expectedTrack: MediaTrack?, generation: UInt64
+        sourceRate sampleRate: Double, sourceBitDepth: Int?, sourceFormatDate: Date, bundleID: String,
+        expectedTrack: MediaTrack?, generation: UInt64
     ) {
         let currentOutputBitDepth = coreAudioController.outputBitDepth(for: defaultDevice)
         let sampleRateChanged = suitableFormat.mSampleRate != (defaultDevice.nominalSampleRate ?? previousSampleRate)
@@ -549,7 +611,8 @@ extension OutputDevices {
             completion: { [weak self] applied in
                 self?.recordFormatWrite(
                     applied, change: change, sourceRate: sampleRate, sourceBitDepth: sourceBitDepth,
-                    currentOutputBitDepth: currentOutputBitDepth, generation: generation
+                    currentOutputBitDepth: currentOutputBitDepth, generation: generation,
+                    sourceLogDate: sourceFormatDate, bundleID: bundleID
                 )
             }
         )

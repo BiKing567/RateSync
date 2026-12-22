@@ -16,11 +16,15 @@ public final class MediaController {
     public func startListening() { Self.listener = self }
     public func stopListening() {}
     public func getTrackInfo(_ onReceive: @escaping (TrackInfo?) -> Void) {
+        Self.getTrackInfoCallCount += 1
+        guard Self.getTrackInfoResponds else { return }
         onReceive(Self.nextTrackInfo?() ?? nil)
     }
 
     private static weak var listener: MediaController?
     public static var nextTrackInfo: (() -> TrackInfo?)?
+    public static var getTrackInfoResponds = true
+    public static var getTrackInfoCallCount = 0
 
     public static func emit(_ track: TrackInfo?) {
         guard let callback = listener?.onTrackInfoReceived else {
@@ -164,6 +168,8 @@ enum MediaRemoteNotificationReplay {
             directTrackVerifier: { bundleID, expectedPID, completion in
                 if bundleID == music && expectedPID == 300 {
                     completion(track("Direct Music First", music, 300))
+                } else if bundleID == netease && expectedPID == 400 {
+                    completion(track("NetEase Timeout", netease, 400, playing: true))
                 } else {
                     completion(nil)
                 }
@@ -185,6 +191,54 @@ enum MediaRemoteNotificationReplay {
             }
             MediaController.nextTrackInfo = nil
             print("PASS getTrackInfo fallback delivers paused NetEase notification with artwork when in-process probe returns nil")
+
+            MediaController.nextTrackInfo = {
+                track("NetEase Verified", netease, 400, playing: true, artist: "Artist")
+            }
+            let malformedCallCount = MediaController.getTrackInfoCallCount
+            notify(track("NetEase Verified", netease, 400, playing: true, artist: "Artist"))(
+                track("   ", netease, 400, playing: true)
+            )
+            expect(directOutput, "\(netease):NetEase Verified:Optional(true)")
+            guard MediaController.getTrackInfoCallCount == malformedCallCount + 1 else {
+                fatalError("Malformed in-process snapshot must fall back to getTrackInfo")
+            }
+            MediaController.nextTrackInfo = nil
+            print("PASS malformed/empty-title in-process snapshot falls back to getTrackInfo")
+
+            let bilibiliCallCount = MediaController.getTrackInfoCallCount
+            MediaController.nextTrackInfo = {
+                track("Should Not Be Used", spotify, 100, playing: true)
+            }
+            notify(track("Direct Music First", music, 300))(
+                track("Video on second output", bilibili, 200)
+            )
+            expect(directOutput, "\(music):Direct Music First:Optional(true)")
+            guard MediaController.getTrackInfoCallCount == bilibiliCallCount else {
+                fatalError("Valid mismatched in-process snapshot must skip getTrackInfo")
+            }
+            MediaController.nextTrackInfo = nil
+            print("PASS valid mismatched Bilibili snapshot skips getTrackInfo and uses directTrackVerifier")
+
+            let timeoutCallCount = MediaController.getTrackInfoCallCount
+            MediaController.getTrackInfoResponds = false
+            notify(track("NetEase Timeout", netease, 400, playing: true))(
+                track("", netease, 400, playing: true)
+            )
+            expect(directOutput, "\(netease):NetEase Timeout:Optional(true)")
+            guard MediaController.getTrackInfoCallCount == timeoutCallCount + 1 else {
+                fatalError("Malformed in-process snapshot must call getTrackInfo once before timeout")
+            }
+            MediaController.getTrackInfoResponds = true
+            MediaController.nextTrackInfo = {
+                track("NetEase Recovered", netease, 400, playing: true)
+            }
+            notify(track("NetEase Recovered", netease, 400, playing: true))(
+                track("", netease, 400, playing: true)
+            )
+            expect(directOutput, "\(netease):NetEase Recovered:Optional(true)")
+            MediaController.nextTrackInfo = nil
+            print("PASS getTrackInfo timeout does not wedge delivery and later requests succeed")
         }
 
         let artworkOutput = OutputDevices()

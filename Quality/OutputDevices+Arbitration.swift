@@ -77,10 +77,25 @@ extension OutputDevices {
             }
 
             if !isSameSong {
+                if let consumedDate = self.currentTrackAudioQueueLogDateByPlayer[bundleID] {
+                    if let previousDate = self.previousTrackAudioQueueLogDateByPlayer[bundleID] {
+                        self.previousTrackAudioQueueLogDateByPlayer[bundleID] = max(previousDate, consumedDate)
+                    } else {
+                        self.previousTrackAudioQueueLogDateByPlayer[bundleID] = consumedDate
+                    }
+                }
+                self.currentTrackAudioQueueLogDateByPlayer.removeValue(forKey: bundleID)
                 self.confirmedPlayerFormats.removeValue(forKey: bundleID)
                 self.confirmedPlayerTrackIdentifiers.removeValue(forKey: bundleID)
                 if bundleID == PlayerProfile.appleMusic.bundleIdentifier {
                     self.appleMusicState.clearEvidence(clearRateBoundTrack: true, resetAtmosLatches: true, minimumLogDate: .some(nil))
+                }
+                if let previousStartedAt = self.trackStartedAtByPlayer[bundleID], previousStartedAt < receivedAt {
+                    if let existing = self.previousTrackStartedAtByPlayer[bundleID] {
+                        self.previousTrackStartedAtByPlayer[bundleID] = max(existing, previousStartedAt)
+                    } else {
+                        self.previousTrackStartedAtByPlayer[bundleID] = previousStartedAt
+                    }
                 }
                 self.trackStartedAtByPlayer[bundleID] = receivedAt
                 self.lastTrackChangeDatesByPlayer[bundleID] = receivedAt.addingTimeInterval(-0.5)
@@ -98,8 +113,20 @@ extension OutputDevices {
                 forControlledDeviceID: controlledDeviceID, playerBundleIdentifier: bundleID, processes: processes
             )
             let isCurrentPlayer = (self.currentTrack.flatMap { Self.resolveBundleIdentifier(track: $0) } == bundleID)
+            let isTransientTransitionPause = PlayerTrackInfoPolicy.isTransientTransitionPause(
+                isPlaying: trackInfo.payload.isPlaying,
+                isSameSong: isSameSong,
+                shouldAccept: shouldAccept,
+                bundleIdentifier: bundleID,
+                hasActiveCoreAudioOutput: self.hasActiveCoreAudioOutput(
+                    for: newMediaTrack, on: self.controlledOutputDevice, in: processes
+                )
+            )
 
-            if trackInfo.payload.isPlaying == false {
+            if PlayerTrackInfoPolicy.shouldPauseForStopEvent(
+                isPlaying: trackInfo.payload.isPlaying,
+                isTransientTransitionPause: isTransientTransitionPause
+            ) {
                 self.cancelArbitrationStabilization(reason: "player \(bundleID) reported pause/stop")
                 self.resolvedPlaybackStatuses[bundleID] = .paused
                 if self.arbitrationConfirmedSinglePlayer == bundleID { self.arbitrationConfirmedSinglePlayer = nil }
@@ -111,6 +138,9 @@ extension OutputDevices {
                     self.invalidatePendingFormatWrites(reason: "player \(bundleID) paused or stopped")
                 }
             } else if shouldAccept {
+                if isTransientTransitionPause {
+                    RateSyncLog.switching.info("[Probe] ignoring transient paused transition for \(bundleID, privacy: .public) while CoreAudio output remains active")
+                }
                 let multiActive = activePlayers.count > 1 || self.isMultiPlayerConflictActiveOnProcessQueue || self.arbitrationTracker.isStabilizationScheduled
                 if !multiActive { self.handleTrackDidChange(trackInfo, eventDate: receivedAt) }
             } else {
@@ -486,7 +516,7 @@ extension OutputDevices {
 
         let candidates = conflictPlaybackPIDs(in: processes, on: deviceID)
         guard candidates.count >= 2 else { return }
-        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        let deadline = ProcessInfo.processInfo.systemUptime + 4.0
         let queryGeneration = arbitrationTracker.queryGeneration
         let trackGeneration = currentTrackGeneration
         let outputPIDs = PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: processes, on: deviceID)

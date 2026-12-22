@@ -83,7 +83,9 @@ final class CoreAudioProcessMonitor: AudioProcessMonitoring {
             bundleIdentifier = NSRunningApplication(processIdentifier: pidVal)?.bundleIdentifier
         }
         let metadata = (pid: pidVal, bundleIdentifier: bundleIdentifier)
-        processCacheLock.withLock { cachedProcessMetadata[pidObj] = metadata }
+        if let bundleIdentifier, !bundleIdentifier.isEmpty {
+            processCacheLock.withLock { cachedProcessMetadata[pidObj] = metadata }
+        }
         return metadata
     }
 
@@ -181,32 +183,54 @@ struct PlayerTrackRecord {
     }
 }
 
+struct PlayerRunningApplication {
+    let processIdentifier: pid_t
+    let launchDate: Date?
+}
+
 final class PlayerPlaybackStatusResolver {
     typealias SpotifyPlaybackState = SpotifyPlaybackStateSnapshot
+    typealias LiveSnapshotProvider = (@escaping (MediaRemoteSampleRateProbe.NowPlayingSnapshot?) -> Void) -> Void
 
     static let defaultMaxCacheAge: TimeInterval = 15.0
 
     private let appleMusic: AppleMusicService
+    private let liveSnapshotProvider: LiveSnapshotProvider
+    private let runningAppLookup: (String) -> PlayerRunningApplication?
+    private let runningAppByPIDLookup: (pid_t, String) -> PlayerRunningApplication?
     private let statusQueue = DispatchQueue(label: "com.biking.RateSync.playerPlaybackStatusResolver", qos: .userInitiated)
     private var compiledSpotifyPlaybackScript: NSAppleScript?
 
-    init(appleMusic: AppleMusicService) {
+    init(
+        appleMusic: AppleMusicService,
+        liveSnapshotProvider: @escaping LiveSnapshotProvider = { completion in
+            MediaRemoteSampleRateProbe.fetchLiveNowPlayingSnapshot(includeArtwork: false, completion: completion)
+        },
+        runningAppLookup: ((String) -> PlayerRunningApplication?)? = nil,
+        runningAppByPIDLookup: ((pid_t, String) -> PlayerRunningApplication?)? = nil
+    ) {
         self.appleMusic = appleMusic
-    }
-
-    private static func runningApp(pid: pid_t, bundleIdentifier: String) -> (app: NSRunningApplication, launchDate: Date)? {
-        guard pid > 0,
-              let app = NSRunningApplication(processIdentifier: pid),
-              !app.isTerminated,
-              app.bundleIdentifier == bundleIdentifier,
-              let launchDate = app.launchDate else {
-            return nil
+        self.liveSnapshotProvider = liveSnapshotProvider
+        self.runningAppLookup = runningAppLookup ?? { bundleIdentifier in
+            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first else {
+                return nil
+            }
+            return PlayerRunningApplication(processIdentifier: app.processIdentifier, launchDate: app.launchDate)
         }
-        return (app, launchDate)
+        self.runningAppByPIDLookup = runningAppByPIDLookup ?? { pid, bundleIdentifier in
+            guard pid > 0,
+                  let app = NSRunningApplication(processIdentifier: pid),
+                  !app.isTerminated,
+                  app.bundleIdentifier == bundleIdentifier,
+                  let launchDate = app.launchDate else {
+                return nil
+            }
+            return PlayerRunningApplication(processIdentifier: pid, launchDate: launchDate)
+        }
     }
 
-    private static func isProcessInstanceValid(pid: pid_t, bundleIdentifier: String, launchDate: Date) -> Bool {
-        runningApp(pid: pid, bundleIdentifier: bundleIdentifier)?.launchDate == launchDate
+    private func isProcessInstanceValid(pid: pid_t, bundleIdentifier: String, launchDate: Date) -> Bool {
+        runningAppByPIDLookup(pid, bundleIdentifier)?.launchDate == launchDate
     }
 
     private static func makePlayingTrackInfo(
@@ -241,7 +265,8 @@ final class PlayerPlaybackStatusResolver {
     ) {
         statusQueue.async { [weak self] in
             guard let self,
-                  let (_, launchDate) = Self.runningApp(pid: expectedPID, bundleIdentifier: bundleIdentifier) else {
+                  let runningApp = self.runningAppByPIDLookup(expectedPID, bundleIdentifier),
+                  let launchDate = runningApp.launchDate else {
                 completion(nil)
                 return
             }
@@ -249,7 +274,7 @@ final class PlayerPlaybackStatusResolver {
             switch bundleIdentifier {
             case PlayerProfile.appleMusic.bundleIdentifier:
                 self.appleMusic.fetchPlaybackState(allowCached: false) { state in
-                    guard Self.isProcessInstanceValid(pid: expectedPID, bundleIdentifier: bundleIdentifier, launchDate: launchDate),
+                    guard self.isProcessInstanceValid(pid: expectedPID, bundleIdentifier: bundleIdentifier, launchDate: launchDate),
                           let state, state.isPlaying else {
                         completion(nil)
                         return
@@ -262,7 +287,7 @@ final class PlayerPlaybackStatusResolver {
 
             case PlayerProfile.spotify.bundleIdentifier:
                 guard let spotifyState = self.querySpotifyPlaybackState(),
-                      Self.isProcessInstanceValid(pid: expectedPID, bundleIdentifier: bundleIdentifier, launchDate: launchDate),
+                      self.isProcessInstanceValid(pid: expectedPID, bundleIdentifier: bundleIdentifier, launchDate: launchDate),
                       spotifyState.status == .playing else {
                     completion(nil)
                     return
@@ -295,7 +320,8 @@ final class PlayerPlaybackStatusResolver {
                   record.trackInfo.payload.PID == nil || record.trackInfo.payload.PID == pid,
                   record.trackInfo.payload.bundleIdentifier == nil || record.trackInfo.payload.bundleIdentifier == bundleIdentifier,
                   activeProcessIDs.contains(pid),
-                  let (app, launchDate) = Self.runningApp(pid: pid, bundleIdentifier: bundleIdentifier) else {
+                  let app = self.runningAppByPIDLookup(pid, bundleIdentifier),
+                  let launchDate = app.launchDate else {
                 completion(.unknown)
                 return
             }
@@ -309,7 +335,7 @@ final class PlayerPlaybackStatusResolver {
             switch bundleIdentifier {
             case PlayerProfile.appleMusic.bundleIdentifier:
                 self.appleMusic.fetchPlaybackState(allowCached: false) { state in
-                    guard Self.isProcessInstanceValid(pid: pid, bundleIdentifier: bundleIdentifier, launchDate: launchDate),
+                    guard self.isProcessInstanceValid(pid: pid, bundleIdentifier: bundleIdentifier, launchDate: launchDate),
                           let state else {
                         completion(.unknown)
                         return
@@ -330,7 +356,7 @@ final class PlayerPlaybackStatusResolver {
 
             case PlayerProfile.spotify.bundleIdentifier:
                 guard let spotifyState = self.querySpotifyPlaybackState(),
-                      Self.isProcessInstanceValid(pid: pid, bundleIdentifier: bundleIdentifier, launchDate: launchDate) else {
+                      self.isProcessInstanceValid(pid: pid, bundleIdentifier: bundleIdentifier, launchDate: launchDate) else {
                     completion(.unknown)
                     return
                 }
@@ -346,7 +372,7 @@ final class PlayerPlaybackStatusResolver {
                     expectedTrackIdentifier: expectedTrackIdentifier, requiresLiveEvidence: true,
                     maxFreshness: Self.defaultMaxCacheAge
                 ) { status in
-                    completion(Self.isProcessInstanceValid(pid: pid, bundleIdentifier: bundleIdentifier, launchDate: launchDate) ? status : .unknown)
+                    completion(self.isProcessInstanceValid(pid: pid, bundleIdentifier: bundleIdentifier, launchDate: launchDate) ? status : .unknown)
                 }
             }
         }
@@ -364,7 +390,7 @@ final class PlayerPlaybackStatusResolver {
     ) {
         statusQueue.async { [weak self] in
             guard let self else { completion(.unknown); return }
-            guard let runningApp = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first else {
+            guard let runningApp = self.runningAppLookup(bundleIdentifier) else {
                 completion(.stopped)
                 return
             }
@@ -426,7 +452,7 @@ final class PlayerPlaybackStatusResolver {
 
     private func resolveCachedTrackFromLivePlayback(
         _ record: PlayerTrackRecord,
-        runningApp: NSRunningApplication,
+        runningApp: PlayerRunningApplication,
         activeProcessIDs: Set<pid_t>,
         expectedTrackIdentifier: String?,
         requiresLiveEvidence: Bool,
@@ -449,7 +475,7 @@ final class PlayerPlaybackStatusResolver {
             playerTrackID: expectedTrackIdentifier ?? record.trackIdentifier,
             title: cached.title, artist: cached.artist, album: cached.album, durationMicros: cached.durationMicros
         )
-        MediaRemoteSampleRateProbe.fetchNowPlayingSnapshot(includeArtwork: false) { snapshot in
+        liveSnapshotProvider { snapshot in
             let live = snapshot?.trackInfo.payload
             let liveIdentity = PlayerTrackIdentity(
                 playerTrackID: snapshot?.trackIdentifier,

@@ -20,29 +20,9 @@ enum EntryType: String {
 }
 
 class Console {
-    private static let storeLock = NSLock()
-    private static var cachedLocalStore: OSLogStore?
-
-    private static func localStore() throws -> OSLogStore {
-        storeLock.lock()
-        defer { storeLock.unlock() }
-        if let cachedLocalStore {
-            return cachedLocalStore
-        }
-        let store = try OSLogStore.local()
-        cachedLocalStore = store
-        return store
-    }
-
-    private static func invalidateLocalStore() {
-        storeLock.lock()
-        cachedLocalStore = nil
-        storeLock.unlock()
-    }
-
     static func canAccessLocalStore() -> Bool {
         do {
-            _ = try localStore()
+            _ = try OSLogStore.local()
             return true
         } catch {
             return false
@@ -56,7 +36,7 @@ class Console {
     static func getRecentEntries(types: [EntryType], process: String, durationSeconds: TimeInterval) throws -> [SimpleConsole] {
         var messages = [SimpleConsole]()
         try autoreleasepool {
-            let store = try localStore()
+            let store = try OSLogStore.local()
             let duration = store.position(timeIntervalSinceEnd: -durationSeconds)
             let subsystems = types.map(\.rawValue)
             let predicate = NSPredicate(format: "(subsystem IN %@) AND (process = %@)", argumentArray: [subsystems, process])
@@ -64,8 +44,7 @@ class Console {
             do {
                 entries = try store.getEntries(with: [], at: duration, matching: predicate)
             } catch {
-                invalidateLocalStore()
-                let freshStore = try localStore()
+                let freshStore = try OSLogStore.local()
                 let freshDuration = freshStore.position(timeIntervalSinceEnd: -durationSeconds)
                 entries = try freshStore.getEntries(with: [], at: freshDuration, matching: predicate)
             }

@@ -118,9 +118,6 @@ final class PlaybackWriteConfirmationCoordinator {
             sampleRate: request.sourceSampleRate,
             bitDepth: request.sourceBitDepth
         )
-        environment.scheduleAfter(request.timeout) { [weak self] in
-            if self?.pendingCheck?.id == id { self?.pendingCheck = nil }
-        }
 
         let session = ConfirmationSession(
             id: id,
@@ -133,6 +130,11 @@ final class PlaybackWriteConfirmationCoordinator {
             queryGeneration: environment.currentQueryGeneration(),
             deadline: environment.now() + request.timeout
         )
+        environment.scheduleAfter(request.timeout) { [weak self] in
+            guard let self, self.pendingCheck?.id == id else { return }
+            self.pendingCheck = nil
+            environment.onRejected(request.bundleID, .unknown, session.hasOtherAudioSource)
+        }
         read(activePlayers, keeping: [:], phase: .initial, session: session)
     }
 

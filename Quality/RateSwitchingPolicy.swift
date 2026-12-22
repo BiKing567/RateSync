@@ -921,6 +921,69 @@ enum LogStatsCachePolicy {
     }
 }
 
+/// Selects a safe lookback window for AudioQueue logs written while the next
+/// track was being prebuffered, without re-consuming logs already applied to
+/// the previous track.
+enum AudioQueueLogBoundaryPolicy {
+    static let prebufferedLookbackWindow: TimeInterval = 15.0
+
+    static func prebufferedFallbackSince(
+        trackChangeBoundary: Date?,
+        previousTrackConsumedLogDate: Date?,
+        previousTrackStartedAt: Date? = nil,
+        maxLookback: TimeInterval = prebufferedLookbackWindow
+    ) -> Date? {
+        guard let trackChangeBoundary else { return nil }
+        let earliest = trackChangeBoundary.addingTimeInterval(-maxLookback)
+        var candidate = earliest
+        if let previousTrackStartedAt {
+            candidate = max(candidate, previousTrackStartedAt)
+        }
+        if let previousTrackConsumedLogDate {
+            let afterPrevious = previousTrackConsumedLogDate.addingTimeInterval(0.001)
+            candidate = max(candidate, afterPrevious)
+        }
+        guard candidate < trackChangeBoundary else { return nil }
+        return candidate
+    }
+}
+
+enum ActiveCoreAudioOutputPolicy {
+    static func hasActiveOutput(
+        in processes: [AudioProcessSnapshot],
+        on deviceID: AudioObjectID?,
+        pid: pid_t?,
+        bundleIdentifier: String?
+    ) -> Bool {
+        guard let deviceID else { return false }
+        return processes.contains { process in
+            guard process.isRunningOutput, process.outputDeviceIDs.contains(deviceID) else { return false }
+            if let pid, process.pid == pid { return true }
+            return bundleIdentifier.map { process.bundleIdentifier == $0 } ?? false
+        }
+    }
+}
+
+enum PlayerTrackInfoPolicy {
+    static func isTransientTransitionPause(
+        isPlaying: Bool?,
+        isSameSong: Bool,
+        shouldAccept: Bool,
+        bundleIdentifier: String,
+        hasActiveCoreAudioOutput: Bool
+    ) -> Bool {
+        isPlaying == false
+            && !isSameSong
+            && shouldAccept
+            && bundleIdentifier != PlayerProfile.appleMusic.bundleIdentifier
+            && hasActiveCoreAudioOutput
+    }
+
+    static func shouldPauseForStopEvent(isPlaying: Bool?, isTransientTransitionPause: Bool) -> Bool {
+        isPlaying == false && !isTransientTransitionPause
+    }
+}
+
 enum DeviceFormatVerification {
     static func isSampleRateApplied(targetRate: Float64, nominalRate: Float64?, rateSetOk: Bool) -> Bool {
         guard rateSetOk, let nominalRate else { return false }
