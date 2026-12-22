@@ -6,6 +6,46 @@
         <description>RateSync 更新清单</description>
         <language>zh-cn</language>
         <item>
+            <title>RateSync 3.3.0 Beta 5（预发布测试版）</title>
+            <pubDate>Tue, 22 Dec 2026 10:17:52 +0000</pubDate>
+            <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
+            <description xml:lang="zh-Hans" sparkle:format="markdown"><![CDATA[
+RateSync 3.3.0 Beta 5（构建 53）重点修复网易云音乐与 QQ 音乐在 macOS 15.4+（含 27.x）下无法切换采样率及连播/切歌卡在旧采样率的问题，并加固实况核验与小组件封面逻辑（暂不分流，面向测试版与稳定版用户统一推送）：
+
+#### 核心修复
+
+- **解除 `OSLogStore` 启动快照冻结**：改为按需创建新鲜日志存储并保留单次瞬时失败重试，恢复启动后网易云、QQ 音乐及位深系统日志的实时可见性。
+- **打通 macOS 15.4+ 实况播放状态核验**：为播放状态解析器补充 `MediaRemoteAdapter get` 回退通道（含 0.2 秒并发合并与超时保护），解决网易云与 QQ 音乐在写入前确认中被 100% 拒写的问题。
+- **修复顺序连播/切歌预缓冲卡死**：新增基于曲目观测水位与前曲起始地板的 15 秒预缓冲回看（单次日志扫描），防前曲未消费日志倒灌，并在切歌瞬时暂停但 CoreAudio 仍活跃时不再误锁死探测。
+
+#### 稳定性加固
+
+- 对齐通知回退、写入确认（4.5 秒）与多播放器冲突确认（4.0 秒）超时预算，协调器超时显式上报拒绝；CoreAudio 进程元数据不再永久缓存空应用标识；小组件封面保留增加合法性校验与专辑区分。
+
+这是预发布测试版，暂不分流推送；欢迎通过 GitHub Issues 反馈使用体验！
+
+[查看 GitHub 完整说明](https://github.com/BiKing567/RateSync/releases/tag/v3.3.0-beta.5)
+]]></description>
+            <description xml:lang="en" sparkle:format="markdown"><![CDATA[
+RateSync 3.3.0 Beta 5 (build 53) fixes NetEase Cloud Music and QQ Music failing to switch sample rates on macOS 15.4+ (including 27.x) and getting stuck on subsequent tracks, while hardening live verification and widget artwork preservation (delivered to all channels without channel splitting for this beta):
+
+#### Key Fixes
+
+- **Fixed Frozen `OSLogStore` Launch Snapshot**: Opens a fresh `OSLogStore.local()` per query with single transient-error retry so post-launch NetEase/QQ AudioQueue logs and bit-depth logs remain live.
+- **Restored Live Playback Verification on macOS 15.4+**: Added `MediaRemoteAdapter get` fallback (with 0.2 s freshness-bounded coalescing and timeout guards) to playback status resolution, resolving 100% write rejections on restricted macOS versions.
+- **Fixed Subsequent Tracks Stuck on Previous Rate**: Added a 15 s prebuffered AudioQueue lookback guarded by observed-log and previous-track-start floors in a single OSLog scan, and stopped latching probing paused on transient track-transition pause events while CoreAudio output remains active.
+
+#### Hardening
+
+- Aligned notification fallback, write-confirmation (4.5 s), and multi-player conflict (4.0 s) timeouts with explicit coordinator timeout rejection; stopped caching empty CoreAudio bundle IDs; hardened widget artwork preservation with album matching.
+
+This is a pre-release beta delivered across all channels for this release. Please report any issues via GitHub Issues!
+
+[View full release notes on GitHub](https://github.com/BiKing567/RateSync/releases/tag/v3.3.0-beta.5)
+]]></description>
+            <enclosure url="https://github.com/BiKing567/RateSync/releases/download/v3.3.0-beta.5/RateSync-3.3.0-beta.5.dmg" sparkle:version="53" sparkle:shortVersionString="3.3.0" sparkle:edSignature="mJ9tUDXlEOT77OHoJT+wV1XlE1jq8C/1/gBXGJ3M3ggPYtxgj0PV3ptZwGRhhJyEEDUgWXkVEYBbZ55XTbiMAw==" length="5578513" type="application/octet-stream"/>
+        </item>
+        <item>
             <title>RateSync 3.3.0 Beta 4（预发布测试版）</title>
             <pubDate>Fri, 18 Dec 2026 15:48:30 +0000</pubDate>
             <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
