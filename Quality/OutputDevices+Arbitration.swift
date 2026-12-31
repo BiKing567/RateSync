@@ -151,14 +151,19 @@ extension OutputDevices {
         }
     }
 
-    func evaluateMultiPlayerActivity() {
+    func evaluateMultiPlayerActivity(fromProcessActivityChanged: Bool = false) {
         processQueue.async { [weak self] in
             guard let self, let controlledDeviceID = self.controlledOutputDevice?.id else { return }
             let processes = self.audioProcessMonitor.currentAudioProcesses()
             let activeOutputPlayers = MultiPlayerArbitrationPolicy.registeredPlayersWithActiveOutput(
                 processes: processes, controlledDeviceID: controlledDeviceID
             )
-            self.evaluateMultiPlayerActivityInternal(controlledDeviceID: controlledDeviceID, processes: processes, activeOutputPlayers: activeOutputPlayers)
+            self.evaluateMultiPlayerActivityInternal(
+                controlledDeviceID: controlledDeviceID,
+                processes: processes,
+                activeOutputPlayers: activeOutputPlayers,
+                fromProcessActivityChanged: fromProcessActivityChanged
+            )
         }
     }
 
@@ -167,8 +172,16 @@ extension OutputDevices {
         processes: [AudioProcessSnapshot],
         activeOutputPlayers: Set<String>,
         requiresLiveEvidence: Bool = false,
-        fromSteadyStatePolling: Bool = false
+        fromSteadyStatePolling: Bool = false,
+        fromProcessActivityChanged: Bool = false
     ) {
+        let outputSnapshot = PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: processes)
+        if fromProcessActivityChanged,
+           arbitrationStartedOutputSnapshot == outputSnapshot,
+           isArbitrationPending || arbitrationEvaluatedAt != nil || outputSnapshot.processes.isEmpty {
+            return
+        }
+
         if let op = dacSwitch {
             if dacContextIsCurrent(op, processes: processes) { return }
             cancelDACSwitch()
@@ -181,6 +194,7 @@ extension OutputDevices {
         let evaluatedAt = Date()
         let outputPIDs = PlaybackWriteAuthorityPolicy.activeOutputPIDs(in: processes, on: controlledDeviceID)
         let outputChanged = arbitrationEvaluatedDeviceID == controlledDeviceID && arbitrationEvaluatedOutputPIDs != outputPIDs
+        arbitrationStartedOutputSnapshot = outputSnapshot
         let queryGen = arbitrationTracker.beginQuery()
         let previousActivePlayers = arbitrationTracker.lastKnownActivePlayers
         let playersChanged = arbitrationTracker.updateActiveOutputPlayers(activeOutputPlayers)
@@ -735,6 +749,10 @@ extension OutputDevices {
         renewTimer()
         guard let track = trackSnapshot else { return }
         trackFormatCache.remove(track)
+        if PlayerProfile.profile(for: bundleIdentifier)?.formatDetection == .cogHTTP {
+            switchLatestSampleRate(for: track, generation: currentTrackGeneration)
+            return
+        }
         if let confirmed, confirmed.track == track {
             RateSyncLog.switching.info("[MultiPlayer] restoring preserved format \(confirmed.sampleRate, privacy: .public) Hz / \(confirmed.sourceBitDepth.map { "\($0)bit" } ?? "nil", privacy: .public) for \(bundleIdentifier, privacy: .public)")
             let stat = CMPlayerStats(

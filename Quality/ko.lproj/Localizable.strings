@@ -21,6 +21,7 @@
 "Spotify" = "Spotify";
 "NetEase Music" = "NetEase Music";
 "QQ Music" = "QQ Music";
+"Cog" = "Cog";
 
 /* Multi-player conflict */
 "Multiple players active, output 48 kHz" = "여러 플레이어 활성화됨, 48 kHz 출력";

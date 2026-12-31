@@ -1865,7 +1865,101 @@ final class SwitchingSupportTests: XCTestCase {
     func testMonitoringSourcesExposeTheirLocalizationKeys() {
         XCTAssertEqual(
             PlayerProfile.monitoringSources.map(\.localizationKey),
-            ["Apple Music", "Spotify", "NetEase Music", "QQ Music"]
+            ["Apple Music", "Spotify", "NetEase Music", "QQ Music", "Cog"]
+        )
+    }
+
+    func testRegistersCogProfileAndBundleIdentifier() {
+        let profile = PlayerProfile.profile(for: "org.cogx.cog")
+
+        XCTAssertEqual(profile, .cog)
+        XCTAssertEqual(profile?.processName, "Cog")
+        XCTAssertEqual(profile?.formatDetection, .cogHTTP)
+        XCTAssertTrue(PlayerProfile.registeredBundleIdentifiers.contains("org.cogx.cog"))
+        XCTAssertEqual(PlayerProfile.bundleIdentifier(forProcessName: "Cog"), "org.cogx.cog")
+    }
+
+    func testCogFormatProbeParsesMatchingSharedPCMFormat() {
+        let format = CogFormatProbe.parse(
+            info: cogTrackInfo(),
+            signal: cogSignal()
+        )
+
+        XCTAssertEqual(format, CogFormatProbe.Format(sampleRate: 96_000, bitDepth: 24))
+    }
+
+    func testCogFormatProbeAllowsMissingTrackBitDepth() {
+        let format = CogFormatProbe.parse(
+            info: cogTrackInfo(bitDepth: nil),
+            signal: cogSignal()
+        )
+
+        XCTAssertEqual(format, CogFormatProbe.Format(sampleRate: 96_000, bitDepth: nil))
+    }
+
+    func testCogFormatProbeRejectsExclusiveOutput() {
+        XCTAssertNil(
+            CogFormatProbe.parse(
+                info: cogTrackInfo(),
+                signal: cogSignal(exclusive: true)
+            )
+        )
+    }
+
+    func testCogFormatProbeRejectsMissingFormatFields() {
+        XCTAssertNil(
+            CogFormatProbe.parse(
+                info: cogTrackInfo(sampleRate: nil),
+                signal: cogSignal()
+            )
+        )
+        XCTAssertNil(
+            CogFormatProbe.parse(
+                info: cogTrackInfo(),
+                signal: cogSignal(includeSourceFormat: false)
+            )
+        )
+        XCTAssertNil(
+            CogFormatProbe.parse(
+                info: cogTrackInfo(),
+                signal: cogSignal(bitsPerChannel: nil)
+            )
+        )
+    }
+
+    func testCogFormatProbeRejectsMismatchedFormats() {
+        XCTAssertNil(
+            CogFormatProbe.parse(
+                info: cogTrackInfo(sampleRate: 44_100),
+                signal: cogSignal(sampleRate: 96_000)
+            )
+        )
+        XCTAssertNil(
+            CogFormatProbe.parse(
+                info: cogTrackInfo(bitDepth: 16),
+                signal: cogSignal(bitsPerChannel: 24)
+            )
+        )
+    }
+
+    func testCogFormatProbeRejectsDSDAndDoP() {
+        XCTAssertNil(
+            CogFormatProbe.parse(
+                info: cogTrackInfo(sampleRate: 2_822_400, bitDepth: 1, codec: "DSD64"),
+                signal: cogSignal(sampleRate: 2_822_400, bitsPerChannel: 1)
+            )
+        )
+        XCTAssertNil(
+            CogFormatProbe.parse(
+                info: cogTrackInfo(codec: "DSD64"),
+                signal: cogSignal(formatID: "dsd ")
+            )
+        )
+        XCTAssertNil(
+            CogFormatProbe.parse(
+                info: cogTrackInfo(),
+                signal: cogSignal(dop: true)
+            )
         )
     }
 
@@ -4234,6 +4328,55 @@ final class SwitchingSupportTests: XCTestCase {
         )
         XCTAssertTrue(newTrack.shouldPersist)
         XCTAssertNil(newTrack.artworkBase64)
+    }
+
+    private func cogTrackInfo(
+        sampleRate: Double? = 96_000,
+        bitDepth: Int? = 24,
+        codec: String? = "FLAC"
+    ) -> Data {
+        var object: [String: Any] = [
+            "title": "Fixture",
+            "encoding": "lossless"
+        ]
+        if let sampleRate { object["sample_rate"] = sampleRate }
+        if let bitDepth { object["bits_per_sample"] = bitDepth }
+        if let codec { object["codec"] = codec }
+        return try! JSONSerialization.data(withJSONObject: object)
+    }
+
+    private func cogSignal(
+        sampleRate: Double? = 96_000,
+        bitsPerChannel: Int? = 24,
+        exclusive: Bool = false,
+        dop: Bool = false,
+        formatID: String = "lpcm",
+        verdict: String = "bit_perfect",
+        includeSourceFormat: Bool = true
+    ) -> Data {
+        var source: [String: Any] = [
+            "description": "24-bit",
+            "format_id": formatID,
+            "float": false
+        ]
+        if let sampleRate { source["sample_rate"] = sampleRate }
+        if let bitsPerChannel { source["bits_per_channel"] = bitsPerChannel }
+
+        var status: [String: Any] = [
+            "dop": dop,
+            "exclusive": exclusive,
+            "modifications": []
+        ]
+        if includeSourceFormat { status["sourceFormat"] = source }
+
+        let payload: [String: Any] = [
+            "verdict": verdict,
+            "summary": "Bit perfect · 24-bit · 96 kHz",
+            "description": "Fixture",
+            "stages": [],
+            "status": status
+        ]
+        return try! JSONSerialization.data(withJSONObject: payload)
     }
 
 }

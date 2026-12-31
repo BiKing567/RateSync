@@ -91,6 +91,7 @@ class OutputDevices: ObservableObject {
     var arbitrationEvaluatedAt: Date?
     var arbitrationEvaluatedOutputPIDs: Set<pid_t> = []
     var arbitrationEvaluatedDeviceID: AudioObjectID?
+    var arbitrationStartedOutputSnapshot: PlaybackOutputSnapshot?
     var isArbitrationPending: Bool = false
     var arbitrationConfirmedSinglePlayer: String?
     var confirmedPlayerTrackIdentifiers: [String: String] = [:]
@@ -200,6 +201,8 @@ class OutputDevices: ObservableObject {
     var formatProbeBudget = FormatProbeBudget()
     var cachedMediaRemoteSampleRate: Double?
     var cachedBitDepthEvidence: TrackFormatResolutionPolicy.BitDepthEvidence?
+    var cogFormatProbeGeneration: UInt64?
+    static let cogFormatProbeRetryDelays: [TimeInterval] = [0.25, 0.75]
 
     func resetNonAppleMusicProbeWindow() {
         formatProbeBudget.resetForNewWindow()
@@ -246,7 +249,9 @@ class OutputDevices: ObservableObject {
         activeSelectedOutputDevice = selectedOutputDevice
         processQueue.async { [weak self] in self?.refreshCurrentOutputFormat() }
 
-        audioProcessMonitor.onProcessActivityChanged = { [weak self] in self?.evaluateMultiPlayerActivity() }
+        audioProcessMonitor.onProcessActivityChanged = { [weak self] in
+            self?.evaluateMultiPlayerActivity(fromProcessActivityChanged: true)
+        }
         audioProcessMonitor.startMonitoring()
 
         coreAudioController.observeDeviceEvents(
@@ -549,6 +554,10 @@ class OutputDevices: ObservableObject {
         }
 
         let bundleID = Self.resolveBundleIdentifier(track: requestTrack)
+        if let profile = PlayerProfile.profile(for: bundleID), profile.formatDetection == .cogHTTP {
+            probeCogFormat(expectedTrack: requestTrack, generation: requestGeneration)
+            return
+        }
         if let profile = PlayerProfile.profile(for: bundleID), profile.formatDetection == .audioQueueLogs {
             RateSyncLog.switching.info("[FastPath] \(profile.bundleIdentifier, privacy: .public) -> direct AudioQueue chain")
             runLogChain(expectedTrack: requestTrack, generation: requestGeneration, recursion: recursion)
@@ -575,6 +584,54 @@ class OutputDevices: ObservableObject {
                 self.recordMediaRemoteBitDepthEvidence(validDepth, at: now)
                 self.formatProbeBudget.recordMediaRemoteAttempt(hasSampleRate: validRate != nil, hasBitDepth: validDepth != nil, now: now)
                 self.applyMediaRemoteProbe(sampleRate: validRate, reportedBitDepth: validDepth, expectedTrack: requestTrack, generation: requestGeneration, recursion: recursion)
+            }
+        }
+    }
+
+    private func probeCogFormat(expectedTrack: MediaTrack, generation: UInt64) {
+        guard cogFormatProbeGeneration != generation else { return }
+        cogFormatProbeGeneration = generation
+        attemptCogFormatProbe(expectedTrack: expectedTrack, generation: generation, retryAttempt: 0)
+    }
+
+    private func attemptCogFormatProbe(expectedTrack: MediaTrack, generation: UInt64, retryAttempt: Int) {
+        guard isExpectedTrackCurrent(expectedTrack, generation: generation) else {
+            if cogFormatProbeGeneration == generation { cogFormatProbeGeneration = nil }
+            return
+        }
+        guard dacSwitch == nil, !coreAudioController.isDirectWritePending else {
+            if cogFormatProbeGeneration == generation { cogFormatProbeGeneration = nil }
+            return
+        }
+
+        CogFormatProbe.fetch { [weak self] format in
+            guard let self else { return }
+            self.processQueue.async { [self] in
+                guard self.isExpectedTrackCurrent(expectedTrack, generation: generation),
+                      self.cogFormatProbeGeneration == generation else { return }
+
+                guard let format else {
+                    let delays = Self.cogFormatProbeRetryDelays
+                    guard retryAttempt < delays.count else {
+                        self.cogFormatProbeGeneration = nil
+                        return
+                    }
+                    self.processQueue.asyncAfter(deadline: .now() + delays[retryAttempt]) { [weak self] in
+                        self?.attemptCogFormatProbe(
+                            expectedTrack: expectedTrack, generation: generation, retryAttempt: retryAttempt + 1
+                        )
+                    }
+                    return
+                }
+
+                self.cogFormatProbeGeneration = nil
+                guard let sampleRate = TrackFormatResolutionPolicy.validSampleRate(format.sampleRate) else { return }
+                let bitDepth = TrackFormatResolutionPolicy.validBitDepth(format.bitDepth)
+                self.applyStats(
+                    [CMPlayerStats(sampleRate: sampleRate, bitDepth: bitDepth, date: Date())],
+                    source: .mediaRemoteProbe, expectedTrack: expectedTrack,
+                    generation: generation, recursion: retryAttempt > 0
+                )
             }
         }
     }

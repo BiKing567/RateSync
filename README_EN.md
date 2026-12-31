@@ -60,7 +60,9 @@ brew install --cask BiKing567/ratesync/ratesync
 
 ## App details
 
-RateSync runs resident in the menu bar. It monitors the playback state of multiple music apps (Apple Music, Spotify, NetEase Cloud Music, QQ Music) in real time via the MediaRemote framework, and automatically switches the sample rate and bit depth of your audio output device to match the currently playing song.
+RateSync runs resident in the menu bar. It monitors the playback state of multiple music apps (Apple Music, Spotify, NetEase Cloud Music, QQ Music, Cog) in real time via the MediaRemote framework, and automatically switches the sample rate and bit depth of your audio output device to match the currently playing song.
+
+For PCM playback in Cog v4098, enable Remote Control and its HTTP server in Cog. Keep port `7391` and allow tokenless access from localhost. LAN access can stay off. RateSync switches only in shared mode when the track and audio engine report the same source sample rate. In exclusive mode, Cog controls the device.
 
 The screenshot below shows the monitoring-source picker, where you can choose which music apps to monitor:
 

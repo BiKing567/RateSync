@@ -4,6 +4,7 @@ struct PlayerProfile: Equatable, Identifiable {
     enum FormatDetection: Equatable {
         case mediaRemoteThenLogs
         case audioQueueLogs
+        case cogHTTP
     }
 
     let bundleIdentifier: String
@@ -42,8 +43,15 @@ struct PlayerProfile: Equatable, Identifiable {
         formatDetection: .audioQueueLogs,
         fallbackSampleRate: nil
     )
+    static let cog = PlayerProfile(
+        bundleIdentifier: "org.cogx.cog",
+        localizationKey: "Cog",
+        processName: "Cog",
+        formatDetection: .cogHTTP,
+        fallbackSampleRate: nil
+    )
 
-    static let monitoringSources = [appleMusic, spotify, neteaseMusic, qqMusic]
+    static let monitoringSources = [appleMusic, spotify, neteaseMusic, qqMusic, cog]
     static let registeredBundleIdentifiers: Set<String> = Set(monitoringSources.map(\.bundleIdentifier))
 
     static func profile(for bundleIdentifier: String?) -> PlayerProfile? {

@@ -21,6 +21,7 @@
 "Spotify" = "Spotify";
 "NetEase Music" = "網易雲音樂";
 "QQ Music" = "QQ 音樂";
+"Cog" = "Cog";
 
 /* Multi-player conflict */
 "Multiple players active, output 48 kHz" = "多個播放器同時播放，輸出 48 kHz";

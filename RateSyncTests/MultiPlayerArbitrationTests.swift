@@ -40,6 +40,38 @@ final class MultiPlayerArbitrationTests: XCTestCase {
         XCTAssertTrue(result.contains("com.spotify.client"))
     }
 
+    func testCogParticipatesInRegisteredOutputAndMultiPlayerArbitration() {
+        let cog = PlayerProfile.cog.bundleIdentifier
+        let processes = [
+            AudioProcessSnapshot(
+                pid: 151,
+                bundleIdentifier: cog,
+                isRunningOutput: true,
+                outputDeviceIDs: [controlledDeviceID]
+            ),
+            AudioProcessSnapshot(
+                pid: 152,
+                bundleIdentifier: "com.spotify.client",
+                isRunningOutput: true,
+                outputDeviceIDs: [controlledDeviceID]
+            )
+        ]
+
+        let active = MultiPlayerArbitrationPolicy.registeredPlayersWithActiveOutput(
+            processes: processes,
+            controlledDeviceID: controlledDeviceID
+        )
+        XCTAssertEqual(active, [cog, "com.spotify.client"])
+
+        let action = MultiPlayerArbitrationPolicy.evaluate(
+            activeOutputPlayers: active,
+            playbackStatuses: [cog: .playing, "com.spotify.client": .playing],
+            supportedSampleRates: [44_100, 48_000, 96_000],
+            previousWasMultiPlayer: false
+        )
+        XCTAssertEqual(action, .multiPlayerConflict(targetRate: 48_000, isSupportedByDevice: true))
+    }
+
     func testIgnoresNonRegisteredProcesses() {
         let processes = [
             AudioProcessSnapshot(
@@ -2019,5 +2051,132 @@ final class MultiPlayerArbitrationTests: XCTestCase {
             nowUptime: ProcessInfo.processInfo.systemUptime
         ))
         XCTAssertGreaterThanOrEqual(lock.withLock { lastSession?.stopCount ?? 0 }, 1)
+    }
+
+    // MARK: - Playback Output Snapshots
+
+    func testPlaybackOutputIgnoresIdleProcessLifecycleAndRepeatedNotifications() {
+        let cog = AudioProcessSnapshot(
+            pid: 701, bundleIdentifier: PlayerProfile.cog.bundleIdentifier,
+            isRunningOutput: true, outputDeviceIDs: [controlledDeviceID]
+        )
+        let initial = PlaybackOutputSnapshot(
+            deviceID: controlledDeviceID,
+            processes: [cog, idleAudioProcess(pid: 800)]
+        )
+
+        XCTAssertEqual(
+            initial.processes,
+            Set([PlaybackOutputSnapshot.OutputProcess(pid: 701, bundleIdentifier: PlayerProfile.cog.bundleIdentifier)])
+        )
+        XCTAssertEqual(
+            PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [idleAudioProcess(pid: 801), cog, idleAudioProcess(pid: 802)]),
+            initial
+        )
+        XCTAssertEqual(
+            PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [cog, idleAudioProcess(pid: 803), idleAudioProcess(pid: 804)]),
+            initial
+        )
+        XCTAssertTrue(PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [idleAudioProcess(pid: 801)]).processes.isEmpty)
+    }
+
+    func testPlaybackOutputStabilizesOrderWithoutDroppingActivePlayers() {
+        let cog = AudioProcessSnapshot(pid: 711, bundleIdentifier: PlayerProfile.cog.bundleIdentifier, isRunningOutput: true, outputDeviceIDs: [controlledDeviceID])
+        let music = AudioProcessSnapshot(pid: 710, bundleIdentifier: PlayerProfile.appleMusic.bundleIdentifier, isRunningOutput: true, outputDeviceIDs: [controlledDeviceID])
+        let qqMusic = AudioProcessSnapshot(pid: 709, bundleIdentifier: PlayerProfile.qqMusic.bundleIdentifier, isRunningOutput: true, outputDeviceIDs: [controlledDeviceID])
+        let first = PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [cog, music, qqMusic])
+        let second = PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [qqMusic, cog, music, qqMusic, cog])
+
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(
+            first.processes,
+            Set([
+                PlaybackOutputSnapshot.OutputProcess(pid: 709, bundleIdentifier: PlayerProfile.qqMusic.bundleIdentifier),
+                PlaybackOutputSnapshot.OutputProcess(pid: 710, bundleIdentifier: PlayerProfile.appleMusic.bundleIdentifier),
+                PlaybackOutputSnapshot.OutputProcess(pid: 711, bundleIdentifier: PlayerProfile.cog.bundleIdentifier)
+            ])
+        )
+    }
+
+    func testPlaybackOutputSeparatesDevicesAndUsesTheirActualOutputs() {
+        let process = AudioProcessSnapshot(
+            pid: 721, bundleIdentifier: PlayerProfile.cog.bundleIdentifier,
+            isRunningOutput: true, outputDeviceIDs: [controlledDeviceID, otherDeviceID]
+        )
+        let onControlledDevice = PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [process])
+        let onOtherDevice = PlaybackOutputSnapshot(deviceID: otherDeviceID, processes: [process])
+        let expected = Set([PlaybackOutputSnapshot.OutputProcess(pid: 721, bundleIdentifier: PlayerProfile.cog.bundleIdentifier)])
+
+        XCTAssertNotEqual(onControlledDevice, onOtherDevice)
+        XCTAssertEqual(onControlledDevice.processes, expected)
+        XCTAssertEqual(onOtherDevice.processes, expected)
+        XCTAssertTrue(PlaybackOutputSnapshot(deviceID: 777, processes: [process]).processes.isEmpty)
+    }
+
+    func testPlaybackOutputDistinguishesSamePIDWithDifferentBundlesAndMissingBundle() {
+        let cog = AudioProcessSnapshot(pid: 731, bundleIdentifier: PlayerProfile.cog.bundleIdentifier, isRunningOutput: true, outputDeviceIDs: [controlledDeviceID])
+        let unregistered = AudioProcessSnapshot(pid: 731, bundleIdentifier: "com.example.unregistered", isRunningOutput: true, outputDeviceIDs: [controlledDeviceID])
+        let missingBundle = AudioProcessSnapshot(pid: 731, bundleIdentifier: nil, isRunningOutput: true, outputDeviceIDs: [controlledDeviceID])
+        let snapshot = PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [cog, unregistered, missingBundle, cog])
+
+        XCTAssertEqual(
+            snapshot.processes,
+            Set([
+                PlaybackOutputSnapshot.OutputProcess(pid: 731, bundleIdentifier: PlayerProfile.cog.bundleIdentifier),
+                PlaybackOutputSnapshot.OutputProcess(pid: 731, bundleIdentifier: "com.example.unregistered"),
+                PlaybackOutputSnapshot.OutputProcess(pid: 731, bundleIdentifier: nil)
+            ])
+        )
+        XCTAssertNotEqual(
+            PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [cog]),
+            PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [unregistered])
+        )
+        XCTAssertNotEqual(
+            PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [cog]),
+            PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [missingBundle])
+        )
+        XCTAssertEqual(
+            PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [missingBundle, cog, unregistered]),
+            snapshot
+        )
+    }
+
+    func testPlaybackOutputTracksRealPauseResumeAndDeviceChanges() {
+        let paused = AudioProcessSnapshot(
+            pid: 741, bundleIdentifier: PlayerProfile.cog.bundleIdentifier,
+            isRunningOutput: false, outputDeviceIDs: []
+        )
+        let playing = AudioProcessSnapshot(
+            pid: 741, bundleIdentifier: PlayerProfile.cog.bundleIdentifier,
+            isRunningOutput: true, outputDeviceIDs: [controlledDeviceID]
+        )
+        let resumed = AudioProcessSnapshot(
+            pid: 741, bundleIdentifier: PlayerProfile.cog.bundleIdentifier,
+            isRunningOutput: true, outputDeviceIDs: [controlledDeviceID]
+        )
+        let movedDevice = AudioProcessSnapshot(
+            pid: 741, bundleIdentifier: PlayerProfile.cog.bundleIdentifier,
+            isRunningOutput: true, outputDeviceIDs: [otherDeviceID]
+        )
+        let expected = Set([PlaybackOutputSnapshot.OutputProcess(pid: 741, bundleIdentifier: PlayerProfile.cog.bundleIdentifier)])
+
+        let pausedSnapshot = PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [paused, idleAudioProcess(pid: 801)])
+        let playingSnapshot = PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [playing])
+
+        XCTAssertTrue(pausedSnapshot.processes.isEmpty)
+        XCTAssertNotEqual(pausedSnapshot, playingSnapshot)
+        XCTAssertEqual(playingSnapshot.processes, expected)
+        XCTAssertEqual(PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [resumed]), playingSnapshot)
+        XCTAssertTrue(PlaybackOutputSnapshot(deviceID: controlledDeviceID, processes: [movedDevice]).processes.isEmpty)
+        XCTAssertEqual(PlaybackOutputSnapshot(deviceID: otherDeviceID, processes: [movedDevice]).processes, expected)
+    }
+
+    private func idleAudioProcess(pid: pid_t) -> AudioProcessSnapshot {
+        AudioProcessSnapshot(
+            pid: pid,
+            bundleIdentifier: PlayerProfile.cog.bundleIdentifier,
+            isRunningOutput: false,
+            outputDeviceIDs: []
+        )
     }
 }

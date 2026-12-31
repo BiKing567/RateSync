@@ -94,6 +94,8 @@
 		BFA000512E10000100320001 /* AppleMusicService.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFA000022E10000100320001 /* AppleMusicService.swift */; };
 		BFA000522E10000100320001 /* MediaRemoteSampleRateProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF5A88A02E0F00000032F001 /* MediaRemoteSampleRateProbe.swift */; };
 		BFA000532E10000100320001 /* MediaRemoteAdapter in RateSyncTests Frameworks */ = {isa = PBXBuildFile; productRef = BFA000542E10000100320001 /* MediaRemoteAdapter */; };
+		BFA001012E30000100320001 /* CogFormatProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFA001002E30000100320001 /* CogFormatProbe.swift */; };
+		BFA001022E30000100320001 /* CogFormatProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFA001002E30000100320001 /* CogFormatProbe.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -204,6 +206,7 @@
 		BFA000472E10000100320001 /* ja */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ja; path = ja.lproj/Localizable.strings; sourceTree = "<group>"; };
 		BFA000482E10000100320001 /* ko */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ko; path = ko.lproj/Localizable.strings; sourceTree = "<group>"; };
 		BFA000492E10000100320001 /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		BFA001002E30000100320001 /* CogFormatProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CogFormatProbe.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -307,6 +310,7 @@
 				BFA000192E10000100320001 /* PlayerProfile.swift */,
 				BFA0001C2E10000100320001 /* OneShotCompletion.swift */,
 				BFA000222E10000100320001 /* SharedAudioFormat.swift */,
+				BFA001002E30000100320001 /* CogFormatProbe.swift */,
 				1293436A28131591002E19A8 /* CurrentUser.swift */,
 				1254A79B2813FB9400241107 /* Defaults.swift */,
 				1234F50D281E8F07007EC9F5 /* MediaTrack.swift */,
@@ -551,6 +555,7 @@
 				BFF000072E10000100320001 /* AppleMusicSessionState.swift in Sources */,
 				BFF000092E10000100320001 /* CoreAudioDeviceController.swift in Sources */,
 				A1B2C3D42E20000800320001 /* CoreAudioHAL.swift in Sources */,
+				BFA001012E30000100320001 /* CogFormatProbe.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -586,6 +591,7 @@
 				BFA000502E10000100320001 /* AudioProcessMonitor.swift in Sources */,
 				BFA000512E10000100320001 /* AppleMusicService.swift in Sources */,
 				BFA000522E10000100320001 /* MediaRemoteSampleRateProbe.swift in Sources */,
+				BFA001022E30000100320001 /* CogFormatProbe.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

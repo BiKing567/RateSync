@@ -60,7 +60,9 @@ brew install --cask BiKing567/ratesync/ratesync
 
 ## 应用详情
 
-RateSync 以菜单栏应用的形式常驻运行。它通过 MediaRemote 框架实时监测来自多个音乐应用（Apple Music、Spotify、网易云音乐、QQ音乐）的播放状态，并自动将音频输出设备的采样率和位深度切换到与当前播放歌曲一致的参数。
+RateSync 以菜单栏应用的形式常驻运行。它通过 MediaRemote 框架实时监测来自多个音乐应用（Apple Music、Spotify、网易云音乐、QQ音乐、Cog）的播放状态，并自动将音频输出设备的采样率和位深度切换到与当前播放歌曲一致的参数。
+
+使用 Cog v4098 播放普通 PCM 音频时，请在 Cog 的 Remote Control 设置中开启远程控制和 HTTP 服务，保留默认端口 `7391` 和本机免令牌访问。无需开启局域网访问。RateSync 只在共享输出且曲目与音频引擎报告的源采样率一致时切换。独占模式下由 Cog 管理设备。
 
 下图展示了监听来源选择功能，你可以选择需要监控的音乐应用：
 

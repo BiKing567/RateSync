@@ -431,7 +431,8 @@ final class PlayerPlaybackStatusResolver {
                     completion(cachedStatus ?? .unknown)
                 }
 
-            case PlayerProfile.neteaseMusic.bundleIdentifier, PlayerProfile.qqMusic.bundleIdentifier:
+            case PlayerProfile.neteaseMusic.bundleIdentifier, PlayerProfile.qqMusic.bundleIdentifier,
+                 PlayerProfile.cog.bundleIdentifier:
                 if let cachedStatus {
                     completion(cachedStatus)
                 } else if let record = latestRecord, record.bundleIdentifier == bundleIdentifier {

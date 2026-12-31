@@ -1412,6 +1412,27 @@ struct AudioProcessSnapshot: Equatable {
     let outputDeviceIDs: [AudioObjectID]
 }
 
+struct PlaybackOutputSnapshot: Equatable {
+    struct OutputProcess: Hashable {
+        let pid: pid_t
+        let bundleIdentifier: String?
+    }
+
+    let deviceID: AudioObjectID
+    let processes: Set<OutputProcess>
+
+    init(deviceID: AudioObjectID, processes: [AudioProcessSnapshot]) {
+        self.deviceID = deviceID
+        self.processes = Set(processes.lazy
+            .filter { process in
+                process.isRunningOutput && process.outputDeviceIDs.contains(deviceID)
+            }
+            .map { process in
+                OutputProcess(pid: process.pid, bundleIdentifier: process.bundleIdentifier)
+            })
+    }
+}
+
 enum MultiPlayerArbitrationAction: Equatable {
     case keepCurrent(reason: String)
     case singlePlayer(bundleIdentifier: String, isTransitionFromMultiPlayer: Bool)
@@ -1420,7 +1441,7 @@ enum MultiPlayerArbitrationAction: Equatable {
 
 enum MultiPlayerArbitrationPolicy {
     static let registeredBundleIdentifiers: Set<String> = [
-        "com.apple.Music", "com.spotify.client", "com.netease.163music", "com.tencent.QQMusicMac"
+        "com.apple.Music", "com.spotify.client", "com.netease.163music", "com.tencent.QQMusicMac", "org.cogx.cog"
     ]
 
     static func registeredPlayersWithActiveOutput(
