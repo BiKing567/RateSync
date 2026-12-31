@@ -6,6 +6,44 @@
         <description>RateSync 更新清单</description>
         <language>zh-cn</language>
         <item>
+            <title>RateSync 3.3.0 Beta 6（预发布测试版）</title>
+            <pubDate>Thu, 31 Dec 2026 14:34:52 +0000</pubDate>
+            <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
+            <description xml:lang="zh-Hans" sparkle:format="markdown"><![CDATA[
+RateSync 3.3.0 Beta 6（构建 54）新增 Cog v4098 共享播放支持，并减少空闲音频进程变化造成的切换延迟。感谢 [@ryli](https://github.com/ryli) 在 [Issue #7](https://github.com/BiKing567/RateSync/issues/7) 中提出适配建议：
+
+#### 新增支持（Cog v4098）
+
+- **启用 Cog 共享播放**：在 Cog 的 Remote Control 设置中开启远程控制与 HTTP 服务，保留默认端口 `7391`，并允许本机免令牌访问，无需开启局域网访问。普通 PCM 仅在共享输出且曲目与音频引擎报告的源采样率一致时切换；独占模式由 Cog 管理设备，DSD 与 DoP 不参与自动切换。
+- **减少空闲音频进程造成的延迟**：多播放器仲裁仅关注受控输出设备上实际输出音频的进程，忽略空闲进程的启停及重复通知。
+
+#### 验证与安装说明
+
+- 已通过 280 项单元测试、15 组写入回放场景及 6 轮 BlackHole 虚拟声卡验证；尚未验证外接 DAC 或位完美输出。
+- 此测试版使用 Apple Development 证书签名，未经 Apple 公证。首次从 DMG 安装时，macOS 可能阻止打开应用。
+- 本次延续暂不分流推送策略，稳定版与测试版用户均可通过应用内更新接收。欢迎通过 GitHub Issues 反馈 Cog 与外接解码器的使用体验。
+
+[查看 GitHub 完整说明](https://github.com/BiKing567/RateSync/releases/tag/v3.3.0-beta.6)
+]]></description>
+            <description xml:lang="en" sparkle:format="markdown"><![CDATA[
+RateSync 3.3.0 Beta 6 (build 54) adds Cog v4098 shared playback support and reduces switching delays from idle audio process changes. Thanks to [@ryli](https://github.com/ryli) for requesting Cog support in [Issue #7](https://github.com/BiKing567/RateSync/issues/7):
+
+#### New Support (Cog v4098)
+
+- **Cog Shared Playback**: In Cog's Remote Control settings, enable Remote Control and its HTTP server, keep the default port `7391`, and allow tokenless localhost access. LAN access can remain off. For standard PCM playback, RateSync switches only in shared mode when the track and audio engine report the same source sample rate. In exclusive mode, Cog manages the device. DSD and DoP playback do not participate in automatic switching.
+- **Reduced Idle-Process Delays**: Multi-player arbitration now considers only processes actively outputting audio on the controlled output device, ignoring idle app starts, quits, and duplicate notifications.
+
+#### Validation & Installation
+
+- Verified with 280 unit tests, 15 write-replay scenarios, and 6 BlackHole virtual-device runs; physical DACs and bit-perfect output were not verified.
+- This beta is signed with an Apple Development certificate and is not notarized by Apple. macOS may block the first launch from the DMG.
+- This release continues unified delivery across stable and beta channels. Please report your experience with Cog and external DACs via GitHub Issues.
+
+[View full release notes on GitHub](https://github.com/BiKing567/RateSync/releases/tag/v3.3.0-beta.6)
+]]></description>
+            <enclosure url="https://github.com/BiKing567/RateSync/releases/download/v3.3.0-beta.6/RateSync-3.3.0-beta.6.dmg" sparkle:version="54" sparkle:shortVersionString="3.3.0" sparkle:edSignature="Uam4ntT/Ql9JofEHWIG9OhB9rkGSUstXroQJUXcinbmmPBQh+iMHDDdxTTzUdRh1fToUkgdxfiDOIoAcHbhhBw==" length="5634412" type="application/octet-stream"/>
+        </item>
+        <item>
             <title>RateSync 3.3.0 Beta 5（预发布测试版）</title>
             <pubDate>Tue, 22 Dec 2026 10:17:52 +0000</pubDate>
             <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
